@@ -1,0 +1,17 @@
+node_modules/
+dist/
+dist-electron/
+build/
+release/
+*.tsbuildinfo
+.wrangler/
+.dev.vars
+.env
+.env.*
+!.env.example
+*.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.DS_Store
+Thumbs.db

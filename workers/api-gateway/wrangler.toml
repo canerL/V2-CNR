@@ -1,0 +1,30 @@
+name = "omni-commerce-api-gateway"
+main = "src/index.ts"
+compatibility_date = "2025-03-01"
+
+[vars]
+ENVIRONMENT = "development"
+ALLOWED_ORIGINS = ""
+
+# Cloudflare Secrets (kod icine yazilmaz, wrangler secret put ile eklenir):
+# - JWT_SECRET
+# - ENCRYPTION_KEY (32-byte base64url AES-256-GCM key)
+
+[[d1_databases]]
+binding = "DB"
+database_name = "omni-commerce-core"
+database_id = "f7b05a77-ece8-4b78-ab81-47aed74ef573"
+
+# Cloudflare Queues aktif edildiginde ac:
+# [[queues.producers]]
+# binding = "SYNC_QUEUE"
+# queue = "omni-commerce-sync-queue"
+
+# Yeni departman worker'lari gelistirildikce Service Binding olarak buraya eklenir:
+# [[services]]
+# binding = "CHANNEL_TSOFT"
+# service = "omni-commerce-channel-tsoft"
+#
+# [[services]]
+# binding = "CHANNEL_SHOPIFY"
+# service = "omni-commerce-channel-shopify"

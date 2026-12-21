@@ -1,0 +1,550 @@
+import { useCallback, useEffect, useState } from "react";
+import type {
+  CreateChannelConnectionInput,
+  CreateUserInput,
+  DepartmentCode,
+} from "@omni-commerce/shared-contracts";
+import { hashPasswordPbkdf2 } from "@omni-commerce/core-security";
+import { Sidebar } from "./components/Sidebar";
+import { OverviewPage } from "./components/OverviewPage";
+import { ChannelsPage } from "./components/ChannelsPage";
+import { OrdersPage } from "./components/OrdersPage";
+import { ProductsPage } from "./components/ProductsPage";
+import { SettingsPage } from "./components/SettingsPage";
+import { UsersPage } from "./components/UsersPage";
+import { LoginView } from "./components/LoginView";
+import { IconLogOut, IconMoon, IconPlus, IconSun } from "./components/Icons";
+import {
+  apiCreateChannel,
+  apiCreateUser,
+  apiDeleteChannel,
+  apiListChannels,
+  apiListUsers,
+  apiSetUserActive,
+  apiUpdateUserDepartments,
+} from "./utils/api";
+import type {
+  ChannelConnectionSummary,
+  GatewayStatus,
+  ManagedUser,
+  NavSection,
+  OrderRowView,
+  ProductRowView,
+  TenantProfile,
+  UpdateState,
+} from "./types/ui";
+
+declare global {
+  interface Window {
+    desktopBridge?: {
+      getVersion(): Promise<string>;
+      checkForUpdates(): Promise<{ readonly ok: boolean }>;
+      installUpdate(): Promise<{ readonly ok: boolean }>;
+      onUpdateStatus(cb: (payload: UpdateState) => void): () => void;
+    };
+  }
+}
+
+const SECTION_META: Record<NavSection, { readonly title: string; readonly subtitle: string }> = {
+  overview: { title: "Genel Bakış", subtitle: "Tüm kanallar, siparişler ve Cloudflare Worker durumu" },
+  channels: { title: "Kanallar & Entegrasyonlar", subtitle: "T-Soft, Shopify, pazaryeri ve muhasebe bağlantıları" },
+  orders: { title: "Siparişler", subtitle: "Standart veri modelinde birleşik sipariş akışı" },
+  products: { title: "Ürün & Stok", subtitle: "Kuruş hassasiyetli fiyat ve merkezi stok kontrolü" },
+  warehouse: { title: "Depo Yönetimi", subtitle: "Merkezi SKU, raf, mal kabul ve barkodlu sipariş toplama" },
+  accounting: { title: "Muhasebe & e-Fatura", subtitle: "Otomatik fatura kesimi ve ERP cari senkronizasyonu" },
+  users: { title: "Kullanıcılar & Departman Yetkileri", subtitle: "Yalnızca tam yetkili yönetici kullanıcı ekleyebilir" },
+  settings: { title: "Ayarlar & Güncelleme", subtitle: "Gateway, çoklu firma profilleri ve GitHub Releases" },
+};
+
+const INITIAL_TENANTS: readonly TenantProfile[] = [
+  { id: "tenant_default", code: "default-workspace", displayName: "Varsayılan Çalışma Alanı" },
+];
+
+/**
+ * Privacy Rule: Only non-sensitive UI preferences are stored in localStorage.
+ * User personal data (emails, phones, password hashes) and JWT tokens are NEVER persisted to localStorage.
+ */
+const STORAGE_KEYS = {
+  theme: "commerce_hub_theme",
+  gatewayUrl: "commerce_hub_gateway_url",
+  tenants: "commerce_hub_tenants",
+} as const;
+
+const LEGACY_KEYS = ["commerce_hub_users", "commerce_hub_users_v2", "commerce_hub_channels"] as const;
+
+function readStorageJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function App() {
+  const [activeSection, setActiveSection] = useState<NavSection>("overview");
+  const [theme, setTheme] = useState<"light" | "dark">(() =>
+    window.localStorage.getItem(STORAGE_KEYS.theme) === "dark" ? "dark" : "light",
+  );
+  const [version, setVersion] = useState<string>("0.1.0");
+  const [tenants, setTenants] = useState<readonly TenantProfile[]>(() =>
+    readStorageJson(STORAGE_KEYS.tenants, INITIAL_TENANTS),
+  );
+  const [activeTenantId, setActiveTenantId] = useState<string>(
+    () => readStorageJson(STORAGE_KEYS.tenants, INITIAL_TENANTS)[0]?.id ?? "tenant_default",
+  );
+  // Kept strictly in memory (RAM), never written to localStorage
+  const [users, setUsers] = useState<readonly ManagedUser[]>([]);
+  const [usersLoading, setUsersLoading] = useState<boolean>(false);
+  const [currentUser, setCurrentUser] = useState<ManagedUser | null>(null);
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [channels, setChannels] = useState<readonly ChannelConnectionSummary[]>([]);
+  const [channelsLoading, setChannelsLoading] = useState<boolean>(false);
+  const [orders] = useState<readonly OrderRowView[]>([]);
+  const [products] = useState<readonly ProductRowView[]>([]);
+  const [gatewayUrl, setGatewayUrl] = useState<string>(
+    () => window.localStorage.getItem(STORAGE_KEYS.gatewayUrl) ?? "",
+  );
+  const [gatewayStatus, setGatewayStatus] = useState<GatewayStatus>({
+    state: "idle",
+    message: "Ayarlar sekmesinden Cloudflare Gateway adresini girin.",
+  });
+  const [updateState, setUpdateState] = useState<UpdateState>({
+    status: "idle",
+    detail: "GitHub Releases bağlantısı hazır.",
+  });
+
+  const isLiveMode = Boolean(sessionToken && gatewayUrl.trim());
+
+  // Purge any legacy user PII / local channel keys from localStorage on startup
+  useEffect(() => {
+    for (const legacyKey of LEGACY_KEYS) {
+      window.localStorage.removeItem(legacyKey);
+    }
+  }, []);
+
+  // In-memory only bootstrap admin for offline preview (when no live Gateway URL is configured)
+  useEffect(() => {
+    if (gatewayUrl.trim() || users.length > 0) return;
+    let cancelled = false;
+    void hashPasswordPbkdf2("Admin123!").then(({ hashHex, saltHex }) => {
+      if (cancelled) return;
+      const defaultAdmin: ManagedUser = {
+        id: "usr_super_admin",
+        tenantId: "tenant_default",
+        username: "admin",
+        fullName: "Sistem Yöneticisi",
+        email: "admin@platform.local",
+        phoneE164: "+905550000000",
+        role: "super_admin",
+        departments: [
+          "overview",
+          "channels",
+          "orders",
+          "products",
+          "warehouse",
+          "accounting",
+          "users",
+          "settings",
+        ],
+        isActive: true,
+        createdAtIso: new Date().toISOString(),
+        passwordHash: hashHex,
+        passwordSalt: saltHex,
+      };
+      setUsers([defaultAdmin]);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [gatewayUrl, users.length]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    window.localStorage.setItem(STORAGE_KEYS.theme, theme);
+  }, [theme]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.tenants, JSON.stringify(tenants));
+  }, [tenants]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.gatewayUrl, gatewayUrl);
+  }, [gatewayUrl]);
+
+  useEffect(() => {
+    if (!window.desktopBridge) return;
+    void window.desktopBridge.getVersion().then(setVersion);
+    return window.desktopBridge.onUpdateStatus(setUpdateState);
+  }, []);
+
+  const refreshLiveUsers = useCallback(async (): Promise<void> => {
+    if (!sessionToken || !gatewayUrl.trim() || currentUser?.role !== "super_admin") return;
+    setUsersLoading(true);
+    try {
+      const res = await apiListUsers(gatewayUrl, sessionToken);
+      if (res.ok && res.data) {
+        setUsers(res.data);
+      }
+    } finally {
+      setUsersLoading(false);
+    }
+  }, [gatewayUrl, sessionToken, currentUser?.role]);
+
+  const refreshLiveChannels = useCallback(async (): Promise<void> => {
+    if (!sessionToken || !gatewayUrl.trim()) return;
+    setChannelsLoading(true);
+    try {
+      const res = await apiListChannels(gatewayUrl, sessionToken);
+      if (res.ok && res.data) {
+        setChannels(res.data);
+      }
+    } finally {
+      setChannelsLoading(false);
+    }
+  }, [gatewayUrl, sessionToken]);
+
+  // Hydrate live data from Cloudflare D1 immediately after live 2FA login
+  useEffect(() => {
+    if (!isLiveMode) return;
+    setGatewayStatus({ state: "online", message: "Canlı Cloudflare API Gateway bağlı." });
+    void refreshLiveChannels();
+    if (currentUser?.role === "super_admin") {
+      void refreshLiveUsers();
+    }
+  }, [isLiveMode, currentUser?.role, refreshLiveChannels, refreshLiveUsers]);
+
+  async function handleLogout(): Promise<void> {
+    const trimmed = gatewayUrl.trim().replace(/\/$/, "");
+    if (trimmed && sessionToken) {
+      try {
+        await fetch(`${trimmed}/api/v1/auth/logout`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${sessionToken}` },
+          signal: AbortSignal.timeout(5000),
+        });
+      } catch {
+        // Proceed with local session clear even if network is offline
+      }
+    }
+    setSessionToken(null);
+    setCurrentUser(null);
+    setChannels([]);
+    if (trimmed) {
+      setUsers([]);
+    }
+  }
+
+  if (!currentUser) {
+    return (
+      <LoginView
+        users={users}
+        gatewayUrl={gatewayUrl}
+        onGatewayUrlChange={setGatewayUrl}
+        onAuthenticated={(user, token) => {
+          setCurrentUser(user);
+          setSessionToken(token ?? null);
+          setActiveTenantId(user.tenantId);
+          setActiveSection(user.departments[0] ?? "overview");
+        }}
+      />
+    );
+  }
+
+  const allowedDepartments = currentUser.departments;
+  const effectiveSection: NavSection = allowedDepartments.includes(activeSection)
+    ? activeSection
+    : (allowedDepartments[0] ?? "overview");
+
+  const tenantChannels = isLiveMode ? channels : channels.filter((c) => c.tenantId === activeTenantId);
+  const tenantOrders = orders.filter((o) => o.tenantId === activeTenantId);
+  const tenantProducts = products.filter((p) => p.tenantId === activeTenantId);
+  const tenantUsers = isLiveMode ? users : users.filter((u) => u.tenantId === activeTenantId);
+
+  async function checkGateway(): Promise<void> {
+    const trimmed = gatewayUrl.trim().replace(/\/$/, "");
+    if (!trimmed) {
+      setGatewayStatus({ state: "offline", message: "Lütfen geçerli bir Gateway URL girin." });
+      return;
+    }
+
+    setGatewayStatus({ state: "checking", message: "Gateway yanıtı bekleniyor..." });
+    try {
+      const response = await fetch(`${trimmed}/health`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!response.ok) {
+        setGatewayStatus({ state: "offline", message: `HTTP ${response.status} yanıtı döndü.` });
+        return;
+      }
+      const json = (await response.json()) as { ok?: boolean; service?: string };
+      if (json.ok) {
+        setGatewayStatus({
+          state: "online",
+          message: `Bağlantı sağlıklı (${json.service ?? "api-gateway"}).`,
+        });
+      } else {
+        setGatewayStatus({ state: "offline", message: "Gateway geçersiz yanıt döndü." });
+      }
+    } catch (error) {
+      setGatewayStatus({
+        state: "offline",
+        message: error instanceof Error ? error.message : "Bağlantı kurulamadı.",
+      });
+    }
+  }
+
+  function handleAddTenant(displayName: string): void {
+    const slug = displayName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+    const nextTenant: TenantProfile = {
+      id: `tenant_${Date.now()}`,
+      code: slug || `tenant-${Date.now()}`,
+      displayName,
+    };
+    setTenants((prev) => [...prev, nextTenant]);
+    setActiveTenantId(nextTenant.id);
+  }
+
+  async function handleCreateUser(input: CreateUserInput): Promise<string | null> {
+    if (isLiveMode && sessionToken) {
+      const res = await apiCreateUser(gatewayUrl, sessionToken, input);
+      if (!res.ok || !res.data) {
+        return res.errorMessage ?? "Kullanıcı oluşturulamadı.";
+      }
+      setUsers((prev) => [...prev, res.data!]);
+      return null;
+    }
+
+    const { hashHex, saltHex } = await hashPasswordPbkdf2(input.password);
+    const localUser: ManagedUser = {
+      id: `usr_${Date.now()}`,
+      tenantId: activeTenantId,
+      username: input.username,
+      fullName: input.fullName,
+      ...(input.email ? { email: input.email } : {}),
+      ...(input.phoneE164 ? { phoneE164: input.phoneE164 } : {}),
+      role: input.role,
+      departments: [...input.departments],
+      isActive: true,
+      createdAtIso: new Date().toISOString(),
+      passwordHash: hashHex,
+      passwordSalt: saltHex,
+    };
+    setUsers((prev) => [...prev, localUser]);
+    return null;
+  }
+
+  async function handleToggleDepartment(userId: string, dept: DepartmentCode): Promise<string | null> {
+    const target = users.find((u) => u.id === userId);
+    if (!target || target.role === "super_admin") return null;
+
+    const exists = target.departments.includes(dept);
+    const nextDepts: DepartmentCode[] = exists
+      ? target.departments.filter((d) => d !== dept)
+      : [...target.departments, dept];
+    const safeDepts: DepartmentCode[] = nextDepts.length > 0 ? nextDepts : ["overview"];
+
+    if (isLiveMode && sessionToken) {
+      const res = await apiUpdateUserDepartments(gatewayUrl, sessionToken, userId, safeDepts);
+      if (!res.ok) {
+        return res.errorMessage ?? "Departman yetkileri güncellenemedi.";
+      }
+    }
+
+    setUsers((prev) => prev.map((u) => (u.id === userId ? { ...u, departments: safeDepts } : u)));
+    return null;
+  }
+
+  async function handleToggleActive(userId: string): Promise<string | null> {
+    const target = users.find((u) => u.id === userId);
+    if (!target) return null;
+    const nextActive = !target.isActive;
+
+    if (isLiveMode && sessionToken) {
+      const res = await apiSetUserActive(gatewayUrl, sessionToken, userId, nextActive);
+      if (!res.ok) {
+        return res.errorMessage ?? "Kullanıcı durumu güncellenemedi.";
+      }
+    }
+
+    setUsers((prev) => prev.map((u) => (u.id === userId ? { ...u, isActive: nextActive } : u)));
+    return null;
+  }
+
+  async function handleCreateChannel(input: CreateChannelConnectionInput): Promise<string | null> {
+    if (isLiveMode && sessionToken) {
+      const res = await apiCreateChannel(gatewayUrl, sessionToken, input);
+      if (!res.ok || !res.data) {
+        return res.errorMessage ?? "Kanal eklenemedi.";
+      }
+      setChannels((prev) => [res.data!, ...prev]);
+      return null;
+    }
+
+    const localChannel: ChannelConnectionSummary = {
+      id: `conn_${Date.now()}`,
+      tenantId: activeTenantId,
+      providerCode: input.providerCode,
+      label: input.label,
+      category: input.category,
+      status: "pending",
+      lastSyncText: "Yerel önizleme",
+    };
+    setChannels((prev) => [localChannel, ...prev]);
+    return null;
+  }
+
+  async function handleRemoveChannel(channelId: string): Promise<string | null> {
+    if (isLiveMode && sessionToken) {
+      const res = await apiDeleteChannel(gatewayUrl, sessionToken, channelId);
+      if (!res.ok) {
+        return res.errorMessage ?? "Kanal kaldırılamadı.";
+      }
+    }
+    setChannels((prev) => prev.filter((c) => c.id !== channelId));
+    return null;
+  }
+
+  const currentMeta = SECTION_META[effectiveSection];
+
+  return (
+    <div className="app-shell">
+      <Sidebar
+        activeSection={effectiveSection}
+        allowedDepartments={allowedDepartments}
+        onSelect={setActiveSection}
+        version={version}
+        channelCount={tenantChannels.length}
+        gatewayOnline={gatewayStatus.state === "online"}
+      />
+
+      <div className="main-area">
+        <header className="topbar">
+          <div>
+            <h2 className="topbar-title">{currentMeta.title}</h2>
+            <p className="topbar-subtitle">{currentMeta.subtitle}</p>
+          </div>
+          <div className="topbar-right">
+            {currentUser.role === "super_admin" && !isLiveMode && (
+              <select
+                className="tenant-select"
+                aria-label="Aktif firma seçimi"
+                value={activeTenantId}
+                onChange={(e) => setActiveTenantId(e.target.value)}
+              >
+                {tenants.map((tenant) => (
+                  <option key={tenant.id} value={tenant.id}>
+                    {tenant.displayName}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <span className="badge badge-neutral">{currentUser.fullName}</span>
+
+            <button
+              type="button"
+              className="icon-btn"
+              title={theme === "light" ? "Koyu temaya geç" : "Açık temaya geç"}
+              onClick={() => setTheme((prev) => (prev === "light" ? "dark" : "light"))}
+            >
+              {theme === "light" ? <IconMoon width={16} height={16} /> : <IconSun width={16} height={16} />}
+            </button>
+
+            {allowedDepartments.includes("channels") && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setActiveSection("channels")}
+              >
+                <IconPlus width={15} height={15} />
+                Kanal Ekle
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="icon-btn"
+              title="Çıkış Yap"
+              onClick={() => void handleLogout()}
+            >
+              <IconLogOut width={16} height={16} />
+            </button>
+          </div>
+        </header>
+
+        <main className="content">
+          {effectiveSection === "overview" && (
+            <OverviewPage
+              channels={tenantChannels}
+              orders={tenantOrders}
+              products={tenantProducts}
+              gatewayStatus={gatewayStatus}
+              onNavigate={setActiveSection}
+            />
+          )}
+          {effectiveSection === "channels" && (
+            <ChannelsPage
+              channels={tenantChannels}
+              isLiveMode={isLiveMode}
+              loading={channelsLoading}
+              onCreateChannel={handleCreateChannel}
+              onRemoveChannel={handleRemoveChannel}
+              onRefresh={refreshLiveChannels}
+            />
+          )}
+          {effectiveSection === "orders" && <OrdersPage orders={tenantOrders} />}
+          {effectiveSection === "products" && <ProductsPage products={tenantProducts} />}
+          {effectiveSection === "warehouse" && (
+            <section className="card">
+              <div className="empty-state">
+                <strong>Depo Departmanı Hazır</strong>
+                <span>
+                  <code>workers/warehouse-core</code> bağlandığında raf, barkodlu mal kabul ve sipariş toplama akışı bu ekranda çalışacaktır.
+                </span>
+              </div>
+            </section>
+          )}
+          {effectiveSection === "accounting" && (
+            <section className="card">
+              <div className="empty-state">
+                <strong>Muhasebe & e-Fatura Departmanı Hazır</strong>
+                <span>
+                  <code>workers/accounting-engine</code> bağlandığında otomatik e-Fatura/e-Arşiv ve ERP cari eşitleme bu ekranda çalışacaktır.
+                </span>
+              </div>
+            </section>
+          )}
+          {effectiveSection === "users" && currentUser.role === "super_admin" && (
+            <UsersPage
+              currentUserId={currentUser.id}
+              users={tenantUsers}
+              isLiveMode={isLiveMode}
+              loading={usersLoading}
+              onCreateUser={handleCreateUser}
+              onToggleDepartment={handleToggleDepartment}
+              onToggleActive={handleToggleActive}
+              onRefresh={refreshLiveUsers}
+            />
+          )}
+          {effectiveSection === "settings" && (
+            <SettingsPage
+              gatewayUrl={gatewayUrl}
+              gatewayStatus={gatewayStatus}
+              onGatewayUrlChange={setGatewayUrl}
+              onCheckGateway={checkGateway}
+              tenants={tenants}
+              onAddTenant={handleAddTenant}
+              updateState={updateState}
+              onCheckUpdates={() => void window.desktopBridge?.checkForUpdates()}
+              onInstallUpdate={() => void window.desktopBridge?.installUpdate()}
+            />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}

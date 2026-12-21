@@ -1,0 +1,6 @@
+{
+  "name": "@omni-commerce/core-db",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Versioned D1/SQLite schema migrations for multi-tenant commerce core"
+}

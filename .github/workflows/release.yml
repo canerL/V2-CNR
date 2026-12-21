@@ -1,0 +1,61 @@
+name: Release Desktop & Deploy Workers
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm run install:all
+      - run: npm run typecheck
+
+  deploy-workers:
+    name: Deploy Cloudflare Workers
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm --prefix packages/shared-contracts install
+      - run: npm --prefix workers/api-gateway install
+      - name: Deploy API Gateway Worker
+        working-directory: workers/api-gateway
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ]; then
+            npx wrangler deploy --keep-vars
+          else
+            echo "CLOUDFLARE_API_TOKEN tanimli degil, Worker deploy adimi atlandi."
+          fi
+
+  release-desktop:
+    name: Build & Publish Desktop App (Windows)
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm --prefix packages/shared-contracts install
+      - run: npm --prefix apps/desktop install
+      - name: Build and publish to GitHub Releases
+        working-directory: apps/desktop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm run release
