@@ -130,3 +130,37 @@ export interface ConnectOverviewStats {
   readonly recentErrorCount: number;
   readonly lastSync?: ErpSyncLogRow;
 }
+
+export interface ErpModelVariantRow {
+  readonly barcode: string;
+  readonly sizeCode: string;
+  readonly sizeName: string;
+  readonly stockQuantity: number;
+  readonly siteListMinor: number;
+  readonly siteSaleMinor: number;
+  readonly marketplaceListMinor: number;
+  readonly marketplaceSaleMinor: number;
+  readonly dealerMinor: number;
+  readonly lastSyncedAt: string;
+}
+
+export interface ErpGroupedModelRow {
+  readonly groupKey: string;
+  readonly connectionId: string;
+  readonly productCode: string;
+  readonly productName: string;
+  readonly colorCode: string;
+  readonly colorName: string;
+  readonly totalStock: number;
+  readonly variantCount: number;
+  readonly inStockVariantCount: number;
+  readonly siteListMinor: number;
+  readonly siteSaleMinor: number;
+  readonly marketplaceListMinor: number;
+  readonly marketplaceSaleMinor: number;
+  readonly dealerMinor: number;
+  readonly vatRateBps: number;
+  readonly currency: "TRY" | "USD" | "EUR" | "GBP";
+  readonly lastSyncedAt: string;
+  readonly variants: readonly ErpModelVariantRow[];
+}

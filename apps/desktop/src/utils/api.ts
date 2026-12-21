@@ -4,6 +4,7 @@ import type {
   CreateUserInput,
   DepartmentCode,
   ErpConnectionSummary,
+  ErpGroupedModelRow,
   ErpSkuStateRow,
   ErpSyncErrorRow,
   ErpSyncLogRow,
@@ -261,6 +262,39 @@ export async function apiConnectRunSync(
     { method: "POST" },
     60000,
   );
+}
+
+export async function apiConnectSetAutoSync(
+  gatewayUrl: string,
+  token: string,
+  connectionId: string,
+  enabled: boolean,
+  intervalMinutes = 5,
+): Promise<ApiCallResult<{ readonly connection?: ErpConnectionSummary; readonly autoSyncEnabled: boolean; readonly syncIntervalMinutes: number }>> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/connections/${encodeURIComponent(connectionId)}/auto-sync`,
+    { method: "POST", body: JSON.stringify({ enabled, intervalMinutes }) },
+  );
+}
+
+export async function apiConnectListModels(
+  gatewayUrl: string,
+  token: string,
+  connectionId: string,
+  q: string,
+  onlyInStock: boolean,
+): Promise<ApiCallResult<{ readonly models: readonly ErpGroupedModelRow[]; readonly totalModels: number; readonly totalSkus: number }>> {
+  const params = new URLSearchParams({
+    connectionId,
+    limit: "150",
+  });
+  if (q.trim()) params.set("q", q.trim());
+  if (onlyInStock) params.set("onlyInStock", "1");
+  return requestGateway(gatewayUrl, token, `/api/v1/connect/models?${params.toString()}`, {
+    method: "GET",
+  });
 }
 
 export async function apiConnectListProducts(

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useState, type FormEvent } from "react";
 import type {
   ConnectOverviewStats,
   ErpConnectionSummary,
+  ErpGroupedModelRow,
   ErpProviderCode,
   ErpSkuStateRow,
   ErpSyncErrorRow,
@@ -12,11 +13,13 @@ import {
   apiConnectListConnections,
   apiConnectListErrors,
   apiConnectListLogs,
+  apiConnectListModels,
   apiConnectListProducts,
   apiConnectLookupBarcode,
   apiConnectOverview,
   apiConnectRunSync,
   apiConnectSaveConnection,
+  apiConnectSetAutoSync,
   apiConnectTestConnection,
 } from "../utils/api";
 import { formatMinorMoney } from "../utils/format";
@@ -34,8 +37,12 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
   const [connections, setConnections] = useState<readonly ErpConnectionSummary[]>([]);
   const [selectedConnId, setSelectedConnId] = useState<string>("");
   const [overview, setOverview] = useState<ConnectOverviewStats | null>(null);
+  const [models, setModels] = useState<readonly ErpGroupedModelRow[]>([]);
+  const [modelsTotal, setModelsTotal] = useState<number>(0);
   const [products, setProducts] = useState<readonly ErpSkuStateRow[]>([]);
   const [productsTotal, setProductsTotal] = useState<number>(0);
+  const [productViewMode, setProductViewMode] = useState<"grouped" | "flat">("grouped");
+  const [expandedModels, setExpandedModels] = useState<Readonly<Record<string, boolean>>>({});
   const [logs, setLogs] = useState<readonly ErpSyncLogRow[]>([]);
   const [errors, setErrors] = useState<readonly ErpSyncErrorRow[]>([]);
 
@@ -46,6 +53,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
 
   const [loading, setLoading] = useState<boolean>(false);
   const [syncing, setSyncing] = useState<boolean>(false);
+  const [togglingCron, setTogglingCron] = useState<boolean>(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -100,16 +108,31 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
         }
 
         if (activeTab === "products" && targetConnId) {
-          const pRes = await apiConnectListProducts(
-            gatewayUrl,
-            sessionToken,
-            targetConnId,
-            productQuery,
-            onlyInStock,
-          );
-          if (pRes.ok && pRes.data) {
-            setProducts(pRes.data.items);
-            setProductsTotal(pRes.data.total);
+          if (productViewMode === "grouped") {
+            const mRes = await apiConnectListModels(
+              gatewayUrl,
+              sessionToken,
+              targetConnId,
+              productQuery,
+              onlyInStock,
+            );
+            if (mRes.ok && mRes.data) {
+              setModels(mRes.data.models);
+              setModelsTotal(mRes.data.totalModels);
+              setProductsTotal(mRes.data.totalSkus);
+            }
+          } else {
+            const pRes = await apiConnectListProducts(
+              gatewayUrl,
+              sessionToken,
+              targetConnId,
+              productQuery,
+              onlyInStock,
+            );
+            if (pRes.ok && pRes.data) {
+              setProducts(pRes.data.items);
+              setProductsTotal(pRes.data.total);
+            }
           }
         }
 
@@ -125,7 +148,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
         setLoading(false);
       }
     },
-    [activeTab, gatewayUrl, isLiveMode, onlyInStock, productQuery, selectedConnId, sessionToken],
+    [activeTab, gatewayUrl, isLiveMode, onlyInStock, productQuery, productViewMode, selectedConnId, sessionToken],
   );
 
   useEffect(() => {
@@ -139,7 +162,40 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
   useEffect(() => {
     if (!isLiveMode || !sessionToken) return;
     void refreshActiveTabData();
-  }, [activeTab, selectedConnId, onlyInStock, isLiveMode, sessionToken, refreshActiveTabData]);
+  }, [activeTab, selectedConnId, onlyInStock, productViewMode, isLiveMode, sessionToken, refreshActiveTabData]);
+
+  async function handleToggleAutoSync(conn: ErpConnectionSummary): Promise<void> {
+    if (!sessionToken) return;
+    setTogglingCron(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const nextEnabled = !conn.autoSyncEnabled;
+      const res = await apiConnectSetAutoSync(
+        gatewayUrl,
+        sessionToken,
+        conn.id,
+        nextEnabled,
+        conn.syncIntervalMinutes || 5,
+      );
+      if (!res.ok) {
+        setErrorMsg(res.errorMessage ?? "Otomatik Cron durumu güncellenemedi.");
+        return;
+      }
+      await loadConnections();
+      setNotice(
+        nextEnabled
+          ? `Otomatik ${conn.syncIntervalMinutes || 5} dakikalık Cron senkronizasyonu açıldı.`
+          : "Otomatik Cron senkronizasyonu durduruldu (manuel mod).",
+      );
+    } finally {
+      setTogglingCron(false);
+    }
+  }
+
+  function toggleModelRow(groupKey: string): void {
+    setExpandedModels((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  }
 
   function resetForm(): void {
     setEditingId(undefined);
@@ -474,11 +530,25 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
             <div className="section-header">
               <h3 className="section-title">Aktif Bağlantı & Otomatik Cron Durumu</h3>
               {activeConnection ? (
-                <span className={`badge ${activeConnection.autoSyncEnabled ? "badge-success" : "badge-neutral"}`}>
-                  {activeConnection.autoSyncEnabled
-                    ? `Otomatik Cron Aktif (${activeConnection.syncIntervalMinutes} dk)`
-                    : "Manuel Çekim Modu"}
-                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+                  <span className={`badge ${activeConnection.autoSyncEnabled ? "badge-success" : "badge-neutral"}`}>
+                    {activeConnection.autoSyncEnabled
+                      ? `Otomatik Cron Aktif (${activeConnection.syncIntervalMinutes} dk)`
+                      : "Manuel Çekim Modu"}
+                  </span>
+                  <button
+                    type="button"
+                    className={`btn ${activeConnection.autoSyncEnabled ? "btn-secondary" : "btn-primary"}`}
+                    disabled={togglingCron}
+                    onClick={() => void handleToggleAutoSync(activeConnection)}
+                  >
+                    {togglingCron
+                      ? "Güncelleniyor..."
+                      : activeConnection.autoSyncEnabled
+                        ? "Otomatik Cron'u Durdur"
+                        : `Otomatik ${activeConnection.syncIntervalMinutes || 5} dk Cron'u Aç`}
+                  </button>
+                </div>
               ) : (
                 <span className="badge badge-neutral">Bağlantı Yok</span>
               )}
@@ -845,13 +915,33 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
       {activeTab === "products" && (
         <section className="card">
           <div className="section-header">
-            <h3 className="section-title">ERP Ürün, Stok & Fiyat Listesi ({productsTotal})</h3>
+            <h3 className="section-title">
+              {productViewMode === "grouped"
+                ? `Model Bazlı Ürün & Beden Listesi (${modelsTotal} model · ${productsTotal} barkod)`
+                : `Düz Barkod Listesi (${productsTotal})`}
+            </h3>
             <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+              <div style={{ display: "inline-flex", gap: "4px" }}>
+                <button
+                  type="button"
+                  className={`btn ${productViewMode === "grouped" ? "btn-primary" : "btn-secondary"}`}
+                  onClick={() => setProductViewMode("grouped")}
+                >
+                  Model Bazlı
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${productViewMode === "flat" ? "btn-primary" : "btn-secondary"}`}
+                  onClick={() => setProductViewMode("flat")}
+                >
+                  Düz Barkod
+                </button>
+              </div>
               <input
                 className="input"
-                style={{ width: "240px" }}
+                style={{ width: "220px" }}
                 type="text"
-                placeholder="Barkod, ürün kodu, ad veya renk ara..."
+                placeholder="Model kodu, barkod, ad veya renk..."
                 value={productQuery}
                 onChange={(e) => setProductQuery(e.target.value)}
                 onKeyDown={(e) => {
@@ -877,7 +967,132 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
             </div>
           </div>
 
-          {products.length === 0 ? (
+          {productViewMode === "grouped" ? (
+            models.length === 0 ? (
+              <div className="empty-state">
+                <strong>Gösterilecek model kaydı bulunamadı</strong>
+                <span>Bağlantıyı seçip "Şimdi ERP'den Çek" butonuna bastığınızda modeller burada listelenir.</span>
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: "32px" }} />
+                      <th>Model Kodu / Adı</th>
+                      <th>Renk</th>
+                      <th>Bedenler</th>
+                      <th>Toplam Stok</th>
+                      <th>Site (Liste / Satış)</th>
+                      <th>Pazaryeri (Liste / Satış)</th>
+                      <th>Bayi</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {models.map((model) => {
+                      const isOpen = Boolean(expandedModels[model.groupKey]);
+                      return (
+                        <Fragment key={model.groupKey}>
+                          <tr
+                            style={{ cursor: "pointer" }}
+                            onClick={() => toggleModelRow(model.groupKey)}
+                          >
+                            <td style={{ textAlign: "center", fontWeight: 700, opacity: 0.7 }}>
+                              {isOpen ? "▾" : "▸"}
+                            </td>
+                            <td>
+                              <strong>{model.productCode || "-"}</strong>
+                              <div style={{ fontSize: "12px", opacity: 0.75 }}>{model.productName || "-"}</div>
+                            </td>
+                            <td>{model.colorName || model.colorCode || "-"}</td>
+                            <td>
+                              <div style={{ display: "flex", flexWrap: "wrap", gap: "4px", alignItems: "center" }}>
+                                <span className="badge badge-neutral">
+                                  {model.inStockVariantCount}/{model.variantCount} beden
+                                </span>
+                                {model.variants.slice(0, 6).map((v) => (
+                                  <span
+                                    key={v.barcode}
+                                    className={`badge ${v.stockQuantity > 0 ? "badge-success" : "badge-neutral"}`}
+                                    style={{ fontSize: "11px", padding: "2px 6px" }}
+                                  >
+                                    {v.sizeName || v.sizeCode || "STD"}: {v.stockQuantity}
+                                  </span>
+                                ))}
+                                {model.variants.length > 6 && (
+                                  <span style={{ fontSize: "11px", opacity: 0.7 }}>
+                                    +{model.variants.length - 6}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td>
+                              <span className={`badge ${model.totalStock > 0 ? "badge-success" : "badge-neutral"}`}>
+                                {model.totalStock}
+                              </span>
+                            </td>
+                            <td>
+                              {formatMinorMoney(model.siteListMinor, model.currency)} /{" "}
+                              <strong>{formatMinorMoney(model.siteSaleMinor, model.currency)}</strong>
+                            </td>
+                            <td>
+                              {formatMinorMoney(model.marketplaceListMinor, model.currency)} /{" "}
+                              <strong>{formatMinorMoney(model.marketplaceSaleMinor, model.currency)}</strong>
+                            </td>
+                            <td>{formatMinorMoney(model.dealerMinor, model.currency)}</td>
+                          </tr>
+                          {isOpen && (
+                            <tr>
+                              <td colSpan={8} style={{ padding: "10px 18px 16px 42px", background: "rgba(128,128,128,0.05)" }}>
+                                <table className="table" style={{ margin: 0 }}>
+                                  <thead>
+                                    <tr>
+                                      <th>Beden</th>
+                                      <th>Barkod</th>
+                                      <th>Stok</th>
+                                      <th>Site (Liste / Satış)</th>
+                                      <th>Pazaryeri (Liste / Satış)</th>
+                                      <th>Bayi</th>
+                                      <th>Son Çekim</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {model.variants.map((v) => (
+                                      <tr key={v.barcode}>
+                                        <td><strong>{v.sizeName || v.sizeCode || "-"}</strong></td>
+                                        <td><code>{v.barcode}</code></td>
+                                        <td>
+                                          <span className={`badge ${v.stockQuantity > 0 ? "badge-success" : "badge-neutral"}`}>
+                                            {v.stockQuantity}
+                                          </span>
+                                        </td>
+                                        <td>
+                                          {formatMinorMoney(v.siteListMinor, model.currency)} /{" "}
+                                          <strong>{formatMinorMoney(v.siteSaleMinor, model.currency)}</strong>
+                                        </td>
+                                        <td>
+                                          {formatMinorMoney(v.marketplaceListMinor, model.currency)} /{" "}
+                                          <strong>{formatMinorMoney(v.marketplaceSaleMinor, model.currency)}</strong>
+                                        </td>
+                                        <td>{formatMinorMoney(v.dealerMinor, model.currency)}</td>
+                                        <td style={{ fontSize: "12px", opacity: 0.75 }}>
+                                          {v.lastSyncedAt.replace("T", " ").slice(0, 19)}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )
+          ) : products.length === 0 ? (
             <div className="empty-state">
               <strong>Gösterilecek ürün kaydı bulunamadı</strong>
               <span>Bağlantıyı seçip "Şimdi ERP'den Çek" butonuna bastığınızda ürünler burada listelenir.</span>
