@@ -23,6 +23,7 @@ import {
   apiConnectTestConnection,
 } from "../utils/api";
 import { formatMinorMoney } from "../utils/format";
+import { CatalogEditModal } from "./CatalogEditModal";
 
 interface ConnectPageProps {
   readonly gatewayUrl: string;
@@ -48,6 +49,10 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
 
   const [productQuery, setProductQuery] = useState<string>("");
   const [onlyInStock, setOnlyInStock] = useState<boolean>(true);
+  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "passive">("all");
+  const [hasImageFilter, setHasImageFilter] = useState<"all" | "yes" | "no">("all");
+  const [dealerFilter, setDealerFilter] = useState<"all" | "active" | "passive">("all");
+  const [editingModel, setEditingModel] = useState<ErpGroupedModelRow | null>(null);
   const [barcodeInput, setBarcodeInput] = useState<string>("");
   const [barcodeMatches, setBarcodeMatches] = useState<readonly ErpSkuStateRow[] | null>(null);
 
@@ -115,6 +120,11 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
               targetConnId,
               productQuery,
               onlyInStock,
+              {
+                status: statusFilter,
+                hasImage: hasImageFilter,
+                dealer: dealerFilter,
+              },
             );
             if (mRes.ok && mRes.data) {
               setModels(mRes.data.models);
@@ -148,7 +158,19 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
         setLoading(false);
       }
     },
-    [activeTab, gatewayUrl, isLiveMode, onlyInStock, productQuery, productViewMode, selectedConnId, sessionToken],
+    [
+      activeTab,
+      dealerFilter,
+      gatewayUrl,
+      hasImageFilter,
+      isLiveMode,
+      onlyInStock,
+      productQuery,
+      productViewMode,
+      selectedConnId,
+      sessionToken,
+      statusFilter,
+    ],
   );
 
   useEffect(() => {
@@ -162,7 +184,18 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
   useEffect(() => {
     if (!isLiveMode || !sessionToken) return;
     void refreshActiveTabData();
-  }, [activeTab, selectedConnId, onlyInStock, productViewMode, isLiveMode, sessionToken, refreshActiveTabData]);
+  }, [
+    activeTab,
+    selectedConnId,
+    onlyInStock,
+    productViewMode,
+    statusFilter,
+    hasImageFilter,
+    dealerFilter,
+    isLiveMode,
+    sessionToken,
+    refreshActiveTabData,
+  ]);
 
   async function handleToggleAutoSync(conn: ErpConnectionSummary): Promise<void> {
     if (!sessionToken) return;
@@ -948,6 +981,43 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                   if (e.key === "Enter") void refreshActiveTabData();
                 }}
               />
+              {productViewMode === "grouped" && (
+                <>
+                  <select
+                    className="input"
+                    style={{ width: "auto", minWidth: "118px", padding: "7px 10px", fontSize: "13px" }}
+                    aria-label="Durum filtresi"
+                    value={statusFilter}
+                    onChange={(e) => setStatusFilter(e.target.value as "all" | "active" | "passive")}
+                  >
+                    <option value="all">Durum: Tümü</option>
+                    <option value="active">Durum: Aktif</option>
+                    <option value="passive">Durum: Pasif</option>
+                  </select>
+                  <select
+                    className="input"
+                    style={{ width: "auto", minWidth: "118px", padding: "7px 10px", fontSize: "13px" }}
+                    aria-label="Görsel filtresi"
+                    value={hasImageFilter}
+                    onChange={(e) => setHasImageFilter(e.target.value as "all" | "yes" | "no")}
+                  >
+                    <option value="all">Görsel: Tümü</option>
+                    <option value="yes">Görsel: Var</option>
+                    <option value="no">Görsel: Yok</option>
+                  </select>
+                  <select
+                    className="input"
+                    style={{ width: "auto", minWidth: "124px", padding: "7px 10px", fontSize: "13px" }}
+                    aria-label="Bayi filtresi"
+                    value={dealerFilter}
+                    onChange={(e) => setDealerFilter(e.target.value as "all" | "active" | "passive")}
+                  >
+                    <option value="all">Bayi: Tümü</option>
+                    <option value="active">Bayi: Aktif</option>
+                    <option value="passive">Bayi: Pasif</option>
+                  </select>
+                </>
+              )}
               <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "13px" }}>
                 <input
                   type="checkbox"
@@ -980,17 +1050,22 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                     <tr>
                       <th style={{ width: "32px" }} />
                       <th>Model Kodu / Adı</th>
+                      <th>Görsel</th>
                       <th>Renk</th>
                       <th>Bedenler</th>
-                      <th>Toplam Stok</th>
+                      <th>Stok</th>
                       <th>Site (Liste / Satış)</th>
                       <th>Pazaryeri (Liste / Satış)</th>
+                      <th>Bayi Fiyatı</th>
+                      <th>Durum</th>
                       <th>Bayi</th>
+                      <th>İşlem</th>
                     </tr>
                   </thead>
                   <tbody>
                     {models.map((model) => {
                       const isOpen = Boolean(expandedModels[model.groupKey]);
+                      const displayTitle = model.customTitle || model.productName || "-";
                       return (
                         <Fragment key={model.groupKey}>
                           <tr
@@ -1001,8 +1076,37 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                               {isOpen ? "▾" : "▸"}
                             </td>
                             <td>
-                              <strong>{model.productCode || "-"}</strong>
-                              <div style={{ fontSize: "12px", opacity: 0.75 }}>{model.productName || "-"}</div>
+                              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                                {model.coverImageUrl && (
+                                  <img
+                                    src={model.coverImageUrl}
+                                    alt={displayTitle}
+                                    style={{
+                                      width: "34px",
+                                      height: "34px",
+                                      objectFit: "cover",
+                                      borderRadius: "6px",
+                                      border: "1px solid var(--border)",
+                                      flexShrink: 0,
+                                    }}
+                                  />
+                                )}
+                                <div>
+                                  <strong>{model.productCode || "-"}</strong>
+                                  <div style={{ fontSize: "12px", opacity: 0.8 }}>{displayTitle}</div>
+                                  {model.primaryCategoryName && (
+                                    <div style={{ fontSize: "11px", color: "var(--accent)" }}>
+                                      {model.primaryCategoryName}
+                                      {model.categoryCount > 1 ? ` (+${model.categoryCount - 1})` : ""}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+                            <td>
+                              <span className={`badge ${model.hasImages ? "badge-success" : "badge-neutral"}`}>
+                                {model.hasImages ? `Var (${model.imageCount})` : "Yok"}
+                              </span>
                             </td>
                             <td>{model.colorName || model.colorCode || "-"}</td>
                             <td>
@@ -1010,7 +1114,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                                 <span className="badge badge-neutral">
                                   {model.inStockVariantCount}/{model.variantCount} beden
                                 </span>
-                                {model.variants.slice(0, 6).map((v) => (
+                                {model.variants.slice(0, 5).map((v) => (
                                   <span
                                     key={v.barcode}
                                     className={`badge ${v.stockQuantity > 0 ? "badge-success" : "badge-neutral"}`}
@@ -1019,9 +1123,9 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                                     {v.sizeName || v.sizeCode || "STD"}: {v.stockQuantity}
                                   </span>
                                 ))}
-                                {model.variants.length > 6 && (
+                                {model.variants.length > 5 && (
                                   <span style={{ fontSize: "11px", opacity: 0.7 }}>
-                                    +{model.variants.length - 6}
+                                    +{model.variants.length - 5}
                                   </span>
                                 )}
                               </div>
@@ -1040,10 +1144,33 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                               <strong>{formatMinorMoney(model.marketplaceSaleMinor, model.currency)}</strong>
                             </td>
                             <td>{formatMinorMoney(model.dealerMinor, model.currency)}</td>
+                            <td>
+                              <span className={`badge ${model.isPublished ? "badge-success" : "badge-neutral"}`}>
+                                {model.isPublished ? "Aktif" : "Pasif"}
+                              </span>
+                            </td>
+                            <td>
+                              <span className={`badge ${model.dealerActive ? "badge-success" : "badge-neutral"}`}>
+                                {model.dealerActive ? "Bayi Aktif" : "Bayi Pasif"}
+                              </span>
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="btn btn-secondary"
+                                style={{ padding: "5px 10px", fontSize: "12px" }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditingModel(model);
+                                }}
+                              >
+                                Düzenle
+                              </button>
+                            </td>
                           </tr>
                           {isOpen && (
                             <tr>
-                              <td colSpan={8} style={{ padding: "10px 18px 16px 42px", background: "rgba(128,128,128,0.05)" }}>
+                              <td colSpan={12} style={{ padding: "10px 18px 16px 42px", background: "rgba(128,128,128,0.05)" }}>
                                 <table className="table" style={{ margin: 0 }}>
                                   <thead>
                                     <tr>
@@ -1298,6 +1425,20 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
             </section>
           )}
         </div>
+      )}
+
+      {editingModel && sessionToken && (
+        <CatalogEditModal
+          gatewayUrl={gatewayUrl}
+          sessionToken={sessionToken}
+          model={editingModel}
+          onClose={() => setEditingModel(null)}
+          onSaved={(msg) => {
+            setEditingModel(null);
+            setNotice(msg);
+            void refreshActiveTabData();
+          }}
+        />
       )}
     </div>
   );

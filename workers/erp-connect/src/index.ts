@@ -1,6 +1,12 @@
 import { Hono, type Context, type Next } from "hono";
 import {
+  SaveCatalogCategoryInputSchema,
+  SaveCatalogModelInputSchema,
   SaveErpConnectionInputSchema,
+  type CatalogCategoryNode,
+  type CatalogFilterItem,
+  type CatalogImageItem,
+  type CatalogModelOverride,
   type ConnectOverviewStats,
   type ErpConnectionSummary,
   type ErpGroupedModelRow,
@@ -741,8 +747,82 @@ app.get("/internal/models", async (c) => {
     return aLabel.localeCompare(bLabel, "tr");
   };
 
-  const allModels: ErpGroupedModelRow[] = Array.from(groups.entries()).map(([groupKey, g]) => {
+  const statusFilter = c.req.query("status") ?? "all";
+  const hasImageFilter = c.req.query("hasImage") ?? "all";
+  const dealerFilter = c.req.query("dealer") ?? "all";
+
+  const catalogMap = new Map<
+    string,
+    {
+      customTitle: string;
+      isPublished: boolean;
+      dealerActive: boolean;
+      images: readonly CatalogImageItem[];
+      categoryIds: readonly string[];
+      primaryCategoryId: string;
+    }
+  >();
+  const categoryNameMap = new Map<string, string>();
+
+  try {
+    const [catRows, overrideRows] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT category_id, name FROM catalog_categories WHERE tenant_id = ? AND connection_id = ?`,
+      )
+        .bind(tenantId, connectionId)
+        .all<{ category_id: string; name: string }>(),
+      c.env.DB.prepare(
+        `SELECT group_key, custom_title, is_published, dealer_active, images_json, category_ids_json, primary_category_id
+         FROM catalog_models WHERE tenant_id = ? AND connection_id = ?`,
+      )
+        .bind(tenantId, connectionId)
+        .all<{
+          group_key: string;
+          custom_title: string;
+          is_published: number;
+          dealer_active: number;
+          images_json: string;
+          category_ids_json: string;
+          primary_category_id: string;
+        }>(),
+    ]);
+
+    for (const cat of catRows.results) {
+      categoryNameMap.set(cat.category_id, cat.name);
+    }
+    for (const ov of overrideRows.results) {
+      let images: CatalogImageItem[] = [];
+      let categoryIds: string[] = [];
+      try {
+        images = JSON.parse(ov.images_json) as CatalogImageItem[];
+      } catch {
+        images = [];
+      }
+      try {
+        categoryIds = JSON.parse(ov.category_ids_json) as string[];
+      } catch {
+        categoryIds = [];
+      }
+      catalogMap.set(ov.group_key, {
+        customTitle: ov.custom_title,
+        isPublished: ov.is_published === 1,
+        dealerActive: ov.dealer_active === 1,
+        images,
+        categoryIds,
+        primaryCategoryId: ov.primary_category_id,
+      });
+    }
+  } catch {
+    // Migration 0005 not yet applied; proceed with ERP-only defaults
+  }
+
+  let allModels: ErpGroupedModelRow[] = Array.from(groups.entries()).map(([groupKey, g]) => {
     g.variants.sort(sortSize);
+    const ov = catalogMap.get(groupKey);
+    const images = ov?.images ?? [];
+    const coverImg = images.find((img) => img.isCover) ?? images[0];
+    const primaryCatName = ov?.primaryCategoryId ? categoryNameMap.get(ov.primaryCategoryId) : undefined;
+
     return {
       groupKey,
       connectionId: g.connectionId,
@@ -762,8 +842,32 @@ app.get("/internal/models", async (c) => {
       currency: g.currency,
       lastSyncedAt: g.lastSyncedAt,
       variants: g.variants,
+      ...(ov?.customTitle ? { customTitle: ov.customTitle } : {}),
+      hasImages: images.length > 0,
+      imageCount: images.length,
+      ...(coverImg?.url ? { coverImageUrl: coverImg.url } : {}),
+      isPublished: ov ? ov.isPublished : g.totalStock > 0,
+      dealerActive: ov ? ov.dealerActive : false,
+      ...(primaryCatName ? { primaryCategoryName: primaryCatName } : {}),
+      categoryCount: ov?.categoryIds.length ?? 0,
     };
   });
+
+  if (statusFilter === "active") {
+    allModels = allModels.filter((m) => m.isPublished);
+  } else if (statusFilter === "passive") {
+    allModels = allModels.filter((m) => !m.isPublished);
+  }
+  if (hasImageFilter === "yes") {
+    allModels = allModels.filter((m) => m.hasImages);
+  } else if (hasImageFilter === "no") {
+    allModels = allModels.filter((m) => !m.hasImages);
+  }
+  if (dealerFilter === "active") {
+    allModels = allModels.filter((m) => m.dealerActive);
+  } else if (dealerFilter === "passive") {
+    allModels = allModels.filter((m) => !m.dealerActive);
+  }
 
   return c.json({
     ok: true,
@@ -773,6 +877,382 @@ app.get("/internal/models", async (c) => {
       totalSkus: rows.results.length,
     },
   });
+});
+
+app.get("/internal/catalog/model", async (c) => {
+  if (!c.env.DB) {
+    return c.json(
+      { ok: false, error: { code: "DB_UNAVAILABLE", message: "D1 veritabanı bağlı değil.", retryable: true } },
+      503,
+    );
+  }
+
+  const tenantId = c.get("tenantId");
+  const connectionId = c.req.query("connectionId")?.trim();
+  const groupKey = c.req.query("groupKey")?.trim();
+  if (!connectionId || !groupKey) {
+    return c.json(
+      { ok: false, error: { code: "INVALID_QUERY", message: "connectionId ve groupKey zorunludur.", retryable: false } },
+      400,
+    );
+  }
+
+  try {
+    const row = await c.env.DB.prepare(
+      `SELECT * FROM catalog_models WHERE tenant_id = ? AND connection_id = ? AND group_key = ? LIMIT 1`,
+    )
+      .bind(tenantId, connectionId, groupKey)
+      .first<{
+        group_key: string;
+        connection_id: string;
+        product_code: string;
+        color_code: string;
+        custom_title: string;
+        description_html: string;
+        desi: number;
+        is_published: number;
+        dealer_active: number;
+        dealer_group_code: string;
+        dealer_price_minor: number;
+        images_json: string;
+        category_ids_json: string;
+        primary_category_id: string;
+        seo_title: string;
+        seo_description: string;
+        seo_slug: string;
+        related_codes_json: string;
+        filters_json: string;
+        updated_at: string;
+      }>();
+
+    if (!row) {
+      return c.json({ ok: true, data: { model: null } });
+    }
+
+    const model: CatalogModelOverride = {
+      groupKey: row.group_key,
+      connectionId: row.connection_id,
+      productCode: row.product_code,
+      colorCode: row.color_code,
+      customTitle: row.custom_title,
+      descriptionHtml: row.description_html,
+      desi: row.desi,
+      isPublished: row.is_published === 1,
+      dealerActive: row.dealer_active === 1,
+      dealerGroupCode: row.dealer_group_code,
+      dealerPriceMinor: row.dealer_price_minor,
+      images: JSON.parse(row.images_json || "[]") as CatalogImageItem[],
+      categoryIds: JSON.parse(row.category_ids_json || "[]") as string[],
+      primaryCategoryId: row.primary_category_id,
+      seoTitle: row.seo_title,
+      seoDescription: row.seo_description,
+      seoSlug: row.seo_slug,
+      relatedCodes: JSON.parse(row.related_codes_json || "[]") as string[],
+      filters: JSON.parse(row.filters_json || "[]") as CatalogFilterItem[],
+      updatedAt: row.updated_at,
+    };
+
+    return c.json({ ok: true, data: { model } });
+  } catch (err) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "CATALOG_READ_FAILED",
+          message: err instanceof Error ? err.message : "Katalog tablosu okunamadı (0005 migration gerekli).",
+          retryable: true,
+        },
+      },
+      500,
+    );
+  }
+});
+
+app.put("/internal/catalog/model", async (c) => {
+  if (!c.env.DB) {
+    return c.json(
+      { ok: false, error: { code: "DB_UNAVAILABLE", message: "D1 veritabanı bağlı değil.", retryable: true } },
+      503,
+    );
+  }
+
+  const tenantId = c.get("tenantId");
+  const actor = c.get("actor");
+  const body: unknown = await c.req.json().catch(() => null);
+  const parsed = SaveCatalogModelInputSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json(
+      { ok: false, error: { code: "INVALID_CATALOG_INPUT", message: "Geçersiz ürün düzenleme verisi.", retryable: false } },
+      422,
+    );
+  }
+
+  const d = parsed.data;
+  const nowIso = new Date().toISOString();
+
+  await c.env.DB.prepare(
+    `INSERT INTO catalog_models (
+       tenant_id, connection_id, group_key, product_code, color_code,
+       custom_title, description_html, desi, is_published,
+       dealer_active, dealer_group_code, dealer_price_minor,
+       images_json, category_ids_json, primary_category_id,
+       seo_title, seo_description, seo_slug,
+       related_codes_json, filters_json, updated_by, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(tenant_id, connection_id, group_key) DO UPDATE SET
+       product_code = excluded.product_code,
+       color_code = excluded.color_code,
+       custom_title = excluded.custom_title,
+       description_html = excluded.description_html,
+       desi = excluded.desi,
+       is_published = excluded.is_published,
+       dealer_active = excluded.dealer_active,
+       dealer_group_code = excluded.dealer_group_code,
+       dealer_price_minor = excluded.dealer_price_minor,
+       images_json = excluded.images_json,
+       category_ids_json = excluded.category_ids_json,
+       primary_category_id = excluded.primary_category_id,
+       seo_title = excluded.seo_title,
+       seo_description = excluded.seo_description,
+       seo_slug = excluded.seo_slug,
+       related_codes_json = excluded.related_codes_json,
+       filters_json = excluded.filters_json,
+       updated_by = excluded.updated_by,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(
+      tenantId,
+      d.connectionId,
+      d.groupKey,
+      d.productCode,
+      d.colorCode,
+      d.customTitle.trim(),
+      d.descriptionHtml,
+      d.desi,
+      d.isPublished ? 1 : 0,
+      d.dealerActive ? 1 : 0,
+      d.dealerGroupCode.trim() || "T9",
+      d.dealerPriceMinor,
+      JSON.stringify(d.images),
+      JSON.stringify(d.categoryIds),
+      d.primaryCategoryId,
+      d.seoTitle.trim(),
+      d.seoDescription.trim(),
+      d.seoSlug.trim(),
+      JSON.stringify(d.relatedCodes),
+      JSON.stringify(d.filters),
+      actor,
+      nowIso,
+    )
+    .run();
+
+  let queuedOutbox = false;
+  if (
+    d.queueOutboxFlags &&
+    (d.queueOutboxFlags.pushActive ||
+      d.queueOutboxFlags.pushImages ||
+      d.queueOutboxFlags.pushCategories ||
+      d.queueOutboxFlags.pushStockPrices ||
+      d.queueOutboxFlags.pushDealerPrice)
+  ) {
+    queuedOutbox = true;
+    await c.env.DB.prepare(
+      `INSERT INTO erp_sync_outbox (
+         id, tenant_id, connection_id, target_channel, barcode, change_type, payload_json, status, created_at, updated_at
+       ) VALUES (?, ?, ?, 'storefront', ?, 'catalog_model_updated', ?, 'pending', ?, ?)`,
+    )
+      .bind(
+        crypto.randomUUID(),
+        tenantId,
+        d.connectionId,
+        d.groupKey,
+        JSON.stringify({
+          groupKey: d.groupKey,
+          productCode: d.productCode,
+          flags: d.queueOutboxFlags,
+        }),
+        nowIso,
+        nowIso,
+      )
+      .run();
+  }
+
+  return c.json({ ok: true, data: { saved: true, queuedOutbox, updatedAt: nowIso } });
+});
+
+app.get("/internal/catalog/categories", async (c) => {
+  if (!c.env.DB) {
+    return c.json(
+      { ok: false, error: { code: "DB_UNAVAILABLE", message: "D1 veritabanı bağlı değil.", retryable: true } },
+      503,
+    );
+  }
+
+  const tenantId = c.get("tenantId");
+  const connectionId = c.req.query("connectionId")?.trim();
+  if (!connectionId) {
+    return c.json({ ok: true, data: { categories: [] } });
+  }
+
+  try {
+    const rows = await c.env.DB.prepare(
+      `SELECT category_id, parent_id, name, full_path, sort_order, is_active
+       FROM catalog_categories
+       WHERE tenant_id = ? AND connection_id = ?
+       ORDER BY sort_order ASC, name ASC`,
+    )
+      .bind(tenantId, connectionId)
+      .all<{
+        category_id: string;
+        parent_id: string;
+        name: string;
+        full_path: string;
+        sort_order: number;
+        is_active: number;
+      }>();
+
+    const categories: CatalogCategoryNode[] = rows.results.map((r) => ({
+      categoryId: r.category_id,
+      parentId: r.parent_id,
+      name: r.name,
+      fullPath: r.full_path || r.name,
+      sortOrder: r.sort_order,
+      isActive: r.is_active === 1,
+    }));
+
+    return c.json({ ok: true, data: { categories } });
+  } catch {
+    return c.json({ ok: true, data: { categories: [] } });
+  }
+});
+
+app.post("/internal/catalog/categories", async (c) => {
+  if (!c.env.DB) {
+    return c.json(
+      { ok: false, error: { code: "DB_UNAVAILABLE", message: "D1 veritabanı bağlı değil.", retryable: true } },
+      503,
+    );
+  }
+
+  const tenantId = c.get("tenantId");
+  const body: unknown = await c.req.json().catch(() => null);
+  const parsed = SaveCatalogCategoryInputSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json(
+      { ok: false, error: { code: "INVALID_CATEGORY", message: "Kategori adı zorunludur.", retryable: false } },
+      422,
+    );
+  }
+
+  const d = parsed.data;
+  const categoryId = d.categoryId ?? `cat_${crypto.randomUUID().slice(0, 8)}`;
+  const nowIso = new Date().toISOString();
+
+  let fullPath = d.name.trim();
+  if (d.parentId) {
+    const parentRow = await c.env.DB.prepare(
+      `SELECT full_path, name FROM catalog_categories WHERE tenant_id = ? AND connection_id = ? AND category_id = ? LIMIT 1`,
+    )
+      .bind(tenantId, d.connectionId, d.parentId)
+      .first<{ full_path: string; name: string }>();
+    if (parentRow) {
+      fullPath = `${parentRow.full_path || parentRow.name} > ${d.name.trim()}`;
+    }
+  }
+
+  await c.env.DB.prepare(
+    `INSERT INTO catalog_categories (tenant_id, connection_id, category_id, parent_id, name, full_path, sort_order, is_active, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+     ON CONFLICT(tenant_id, connection_id, category_id) DO UPDATE SET
+       parent_id = excluded.parent_id,
+       name = excluded.name,
+       full_path = excluded.full_path,
+       sort_order = excluded.sort_order,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(tenantId, d.connectionId, categoryId, d.parentId, d.name.trim(), fullPath, d.sortOrder, nowIso)
+    .run();
+
+  return c.json(
+    {
+      ok: true,
+      data: {
+        category: {
+          categoryId,
+          parentId: d.parentId,
+          name: d.name.trim(),
+          fullPath,
+          sortOrder: d.sortOrder,
+          isActive: true,
+        },
+      },
+    },
+    201,
+  );
+});
+
+app.post("/internal/catalog/suggest-categories", async (c) => {
+  if (!c.env.DB) {
+    return c.json(
+      { ok: false, error: { code: "DB_UNAVAILABLE", message: "D1 veritabanı bağlı değil.", retryable: true } },
+      503,
+    );
+  }
+
+  const tenantId = c.get("tenantId");
+  const body = (await c.req.json().catch(() => null)) as {
+    connectionId?: string;
+    title?: string;
+    color?: string;
+  } | null;
+
+  if (!body?.connectionId || !body.title) {
+    return c.json({ ok: true, data: { suggestions: [] } });
+  }
+
+  const rows = await c.env.DB.prepare(
+    `SELECT category_id, parent_id, name, full_path, sort_order, is_active
+     FROM catalog_categories WHERE tenant_id = ? AND connection_id = ? AND is_active = 1`,
+  )
+    .bind(tenantId, body.connectionId)
+    .all<{
+      category_id: string;
+      parent_id: string;
+      name: string;
+      full_path: string;
+      sort_order: number;
+      is_active: number;
+    }>();
+
+  const haystack = `${body.title} ${body.color ?? ""}`
+    .toLocaleLowerCase("tr")
+    .replace(/[^a-zçğıöşü0-9\s]/gi, " ");
+  const tokens = haystack.split(/\s+/).filter((t) => t.length >= 3);
+
+  const scored = rows.results
+    .map((cat) => {
+      const target = `${cat.full_path} ${cat.name}`.toLocaleLowerCase("tr");
+      let score = 0;
+      const matched: string[] = [];
+      for (const token of tokens) {
+        if (target.includes(token)) {
+          score += token.length >= 5 ? 3 : 2;
+          matched.push(token);
+        }
+      }
+      return {
+        categoryId: cat.category_id,
+        name: cat.name,
+        fullPath: cat.full_path || cat.name,
+        score,
+        reason: matched.length > 0 ? `Eşleşen: ${Array.from(new Set(matched)).join(", ")}` : "",
+      };
+    })
+    .filter((s) => s.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 8);
+
+  return c.json({ ok: true, data: { suggestions: scored } });
 });
 
 /**

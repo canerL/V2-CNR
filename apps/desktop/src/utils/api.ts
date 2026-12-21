@@ -1,4 +1,6 @@
 import type {
+  CatalogCategoryNode,
+  CatalogModelOverride,
   ConnectOverviewStats,
   CreateChannelConnectionInput,
   CreateUserInput,
@@ -8,6 +10,8 @@ import type {
   ErpSkuStateRow,
   ErpSyncErrorRow,
   ErpSyncLogRow,
+  SaveCatalogCategoryInput,
+  SaveCatalogModelInput,
   SaveErpConnectionInput,
 } from "@omni-commerce/shared-contracts";
 import type { ChannelConnectionSummary, ManagedUser } from "../types/ui";
@@ -285,6 +289,11 @@ export async function apiConnectListModels(
   connectionId: string,
   q: string,
   onlyInStock: boolean,
+  filters?: {
+    readonly status?: "all" | "active" | "passive";
+    readonly hasImage?: "all" | "yes" | "no";
+    readonly dealer?: "all" | "active" | "passive";
+  },
 ): Promise<ApiCallResult<{ readonly models: readonly ErpGroupedModelRow[]; readonly totalModels: number; readonly totalSkus: number }>> {
   const params = new URLSearchParams({
     connectionId,
@@ -292,9 +301,96 @@ export async function apiConnectListModels(
   });
   if (q.trim()) params.set("q", q.trim());
   if (onlyInStock) params.set("onlyInStock", "1");
+  if (filters?.status && filters.status !== "all") params.set("status", filters.status);
+  if (filters?.hasImage && filters.hasImage !== "all") params.set("hasImage", filters.hasImage);
+  if (filters?.dealer && filters.dealer !== "all") params.set("dealer", filters.dealer);
   return requestGateway(gatewayUrl, token, `/api/v1/connect/models?${params.toString()}`, {
     method: "GET",
   });
+}
+
+export async function apiConnectGetCatalogModel(
+  gatewayUrl: string,
+  token: string,
+  connectionId: string,
+  groupKey: string,
+): Promise<ApiCallResult<CatalogModelOverride | null>> {
+  const params = new URLSearchParams({ connectionId, groupKey });
+  const res = await requestGateway<{ readonly model: CatalogModelOverride | null }>(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/catalog/model?${params.toString()}`,
+    { method: "GET" },
+  );
+  if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
+  return { ok: true, data: res.data?.model ?? null };
+}
+
+export async function apiConnectSaveCatalogModel(
+  gatewayUrl: string,
+  token: string,
+  input: SaveCatalogModelInput,
+): Promise<ApiCallResult<{ readonly saved: boolean; readonly queuedOutbox: boolean; readonly updatedAt: string }>> {
+  return requestGateway(gatewayUrl, token, "/api/v1/connect/catalog/model", {
+    method: "PUT",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function apiConnectListCategories(
+  gatewayUrl: string,
+  token: string,
+  connectionId: string,
+): Promise<ApiCallResult<readonly CatalogCategoryNode[]>> {
+  const params = new URLSearchParams({ connectionId });
+  const res = await requestGateway<{ readonly categories: readonly CatalogCategoryNode[] }>(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/catalog/categories?${params.toString()}`,
+    { method: "GET" },
+  );
+  if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
+  return { ok: true, data: res.data?.categories ?? [] };
+}
+
+export async function apiConnectSaveCategory(
+  gatewayUrl: string,
+  token: string,
+  input: SaveCatalogCategoryInput,
+): Promise<ApiCallResult<CatalogCategoryNode>> {
+  const res = await requestGateway<{ readonly category: CatalogCategoryNode }>(
+    gatewayUrl,
+    token,
+    "/api/v1/connect/catalog/categories",
+    { method: "POST", body: JSON.stringify(input) },
+  );
+  if (!res.ok || !res.data?.category) {
+    return { ok: false, errorMessage: res.errorMessage ?? "Kategori kaydedilemedi." };
+  }
+  return { ok: true, data: res.data.category };
+}
+
+export async function apiConnectSuggestCategories(
+  gatewayUrl: string,
+  token: string,
+  connectionId: string,
+  title: string,
+  color: string,
+): Promise<ApiCallResult<readonly { readonly categoryId: string; readonly name: string; readonly fullPath: string; readonly score: number; readonly reason: string }[]>> {
+  const res = await requestGateway<{
+    readonly suggestions: readonly {
+      readonly categoryId: string;
+      readonly name: string;
+      readonly fullPath: string;
+      readonly score: number;
+      readonly reason: string;
+    }[];
+  }>(gatewayUrl, token, "/api/v1/connect/catalog/suggest-categories", {
+    method: "POST",
+    body: JSON.stringify({ connectionId, title, color }),
+  });
+  if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
+  return { ok: true, data: res.data?.suggestions ?? [] };
 }
 
 export async function apiConnectListProducts(

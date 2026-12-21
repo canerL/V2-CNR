@@ -163,4 +163,99 @@ export interface ErpGroupedModelRow {
   readonly currency: "TRY" | "USD" | "EUR" | "GBP";
   readonly lastSyncedAt: string;
   readonly variants: readonly ErpModelVariantRow[];
+  readonly customTitle?: string;
+  readonly hasImages: boolean;
+  readonly imageCount: number;
+  readonly coverImageUrl?: string;
+  readonly isPublished: boolean;
+  readonly dealerActive: boolean;
+  readonly primaryCategoryName?: string;
+  readonly categoryCount: number;
 }
+
+export const CatalogImageItemSchema = z.object({
+  id: z.string().min(1).max(64),
+  url: z.string().min(1).max(1_500_000),
+  sortOrder: z.number().int().min(0),
+  isCover: z.boolean().default(false),
+});
+export type CatalogImageItem = z.infer<typeof CatalogImageItemSchema>;
+
+export const CatalogFilterItemSchema = z.object({
+  key: z.string().min(1).max(80),
+  value: z.string().min(1).max(160),
+});
+export type CatalogFilterItem = z.infer<typeof CatalogFilterItemSchema>;
+
+export interface CatalogCategoryNode {
+  readonly categoryId: string;
+  readonly parentId: string;
+  readonly name: string;
+  readonly fullPath: string;
+  readonly sortOrder: number;
+  readonly isActive: boolean;
+}
+
+export interface CatalogModelOverride {
+  readonly groupKey: string;
+  readonly connectionId: string;
+  readonly productCode: string;
+  readonly colorCode: string;
+  readonly customTitle: string;
+  readonly descriptionHtml: string;
+  readonly desi: number;
+  readonly isPublished: boolean;
+  readonly dealerActive: boolean;
+  readonly dealerGroupCode: string;
+  readonly dealerPriceMinor: number;
+  readonly images: readonly CatalogImageItem[];
+  readonly categoryIds: readonly string[];
+  readonly primaryCategoryId: string;
+  readonly seoTitle: string;
+  readonly seoDescription: string;
+  readonly seoSlug: string;
+  readonly relatedCodes: readonly string[];
+  readonly filters: readonly CatalogFilterItem[];
+  readonly updatedAt?: string;
+}
+
+export const SaveCatalogModelInputSchema = z.object({
+  connectionId: z.string().min(1).max(64),
+  groupKey: z.string().min(1).max(160),
+  productCode: z.string().max(120).default(""),
+  colorCode: z.string().max(64).default(""),
+  customTitle: z.string().max(240).default(""),
+  descriptionHtml: z.string().max(50000).default(""),
+  desi: z.number().min(0).max(100000).default(0),
+  isPublished: z.boolean().default(true),
+  dealerActive: z.boolean().default(false),
+  dealerGroupCode: z.string().max(32).default("T9"),
+  dealerPriceMinor: z.number().int().min(0).default(0),
+  images: z.array(CatalogImageItemSchema).max(15).default([]),
+  categoryIds: z.array(z.string().min(1).max(64)).max(50).default([]),
+  primaryCategoryId: z.string().max(64).default(""),
+  seoTitle: z.string().max(200).default(""),
+  seoDescription: z.string().max(500).default(""),
+  seoSlug: z.string().max(200).default(""),
+  relatedCodes: z.array(z.string().min(1).max(120)).max(50).default([]),
+  filters: z.array(CatalogFilterItemSchema).max(50).default([]),
+  queueOutboxFlags: z
+    .object({
+      pushActive: z.boolean().default(false),
+      pushImages: z.boolean().default(false),
+      pushCategories: z.boolean().default(false),
+      pushStockPrices: z.boolean().default(false),
+      pushDealerPrice: z.boolean().default(false),
+    })
+    .optional(),
+});
+export type SaveCatalogModelInput = z.infer<typeof SaveCatalogModelInputSchema>;
+
+export const SaveCatalogCategoryInputSchema = z.object({
+  connectionId: z.string().min(1).max(64),
+  categoryId: z.string().min(1).max(64).optional(),
+  parentId: z.string().max(64).default(""),
+  name: z.string().min(1).max(120),
+  sortOrder: z.number().int().min(0).default(0),
+});
+export type SaveCatalogCategoryInput = z.infer<typeof SaveCatalogCategoryInputSchema>;

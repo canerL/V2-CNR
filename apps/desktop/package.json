@@ -1,6 +1,6 @@
 {
   "name": "@omni-commerce/desktop",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "description": "White-label desktop client with GitHub Releases auto-update",
   "main": "dist-electron/main.js",
