@@ -32,6 +32,7 @@ export interface GatewayBindings extends NotificationBindings {
   readonly ENCRYPTION_KEY?: string;
   readonly DB?: D1Database;
   readonly SYNC_QUEUE?: Queue<unknown>;
+  readonly ERP_CONNECT?: Fetcher;
 }
 
 interface GatewayVariables {
@@ -436,7 +437,10 @@ app.post("/api/v1/auth/otp/verify", async (c) => {
     username: user.username,
     fullName: user.full_name,
     role: user.role,
-    departments: permRows.results.map((r) => r.department_code),
+    departments:
+      user.role === "super_admin"
+        ? [...ALL_SUPER_ADMIN_DEPARTMENTS]
+        : permRows.results.map((r) => r.department_code),
     iat: nowSec,
     exp: expSec,
   };
@@ -468,6 +472,7 @@ app.post("/api/v1/auth/logout", requireAuth, async (c) => {
 
 const ALL_SUPER_ADMIN_DEPARTMENTS: readonly DepartmentCode[] = [
   "overview",
+  "connect",
   "channels",
   "orders",
   "products",
@@ -985,6 +990,57 @@ app.post("/api/v1/events", requireAuth, async (c) => {
     },
     202,
   );
+});
+
+/**
+ * Connect Department Proxy -> Dedicated workers/erp-connect Service Binding.
+ * Enforces JWT authentication, 'connect' department RBAC, and tenant isolation.
+ */
+app.all("/api/v1/connect/*", requireAuth, requireDepartment("connect"), async (c) => {
+  if (!c.env.ERP_CONNECT) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "ERP_CONNECT_UNBOUND",
+          message: "ERP Connect servisi henüz bağlı değil (omni-commerce-erp-connect dağıtılmalı).",
+          retryable: true,
+        },
+      },
+      503,
+    );
+  }
+
+  const session = c.get("session");
+  const incomingUrl = new URL(c.req.url);
+  const subPath = incomingUrl.pathname.replace(/^\/api\/v1\/connect/, "") || "/health";
+  const targetUrl = `https://erp-connect.internal/internal${subPath}${incomingUrl.search}`;
+
+  const headers = new Headers();
+  const contentType = c.req.header("content-type");
+  if (contentType) headers.set("content-type", contentType);
+  headers.set("x-internal-gateway", "omni-api-gateway");
+  headers.set("x-internal-tenant-id", session.tenantId);
+  headers.set("x-internal-actor", session.username);
+  headers.set("x-correlation-id", c.get("correlationId"));
+
+  const method = c.req.method.toUpperCase();
+  const init: RequestInit = {
+    method,
+    headers,
+  };
+  if (method !== "GET" && method !== "HEAD") {
+    init.body = await c.req.text();
+  }
+
+  const upstream = await c.env.ERP_CONNECT.fetch(targetUrl, init);
+  const responseBody = await upstream.text();
+  return new Response(responseBody, {
+    status: upstream.status,
+    headers: {
+      "content-type": upstream.headers.get("content-type") ?? "application/json; charset=utf-8",
+    },
+  });
 });
 
 export default app;

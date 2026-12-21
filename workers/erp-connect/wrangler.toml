@@ -1,0 +1,18 @@
+name = "omni-commerce-erp-connect"
+main = "src/index.ts"
+compatibility_date = "2025-03-01"
+
+[vars]
+ENVIRONMENT = "production"
+
+# Cloudflare Secrets (kod icine yazilmaz, Cloudflare Dashboard veya wrangler secret put ile eklenir):
+# - ENCRYPTION_KEY (api-gateway ile ayni 32-byte base64url AES-256-GCM anahtari)
+
+[[d1_databases]]
+binding = "DB"
+database_name = "omni-commerce-core"
+database_id = "f7b05a77-ece8-4b78-ab81-47aed74ef573"
+
+# Otomatik stok/fiyat cekimi icin 5 dakikalik Cron tetikleyici
+[triggers]
+crons = ["*/5 * * * *"]

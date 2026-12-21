@@ -4,6 +4,7 @@ import type { NavSection } from "../types/ui";
 import {
   IconAccounting,
   IconChannels,
+  IconConnect,
   IconOrders,
   IconOverview,
   IconProducts,
@@ -27,6 +28,7 @@ const NAV_ITEMS: ReadonlyArray<{
   readonly icon: ReactNode;
 }> = [
   { id: "overview", label: "Genel Bakış", icon: <IconOverview /> },
+  { id: "connect", label: "Connect ERP", icon: <IconConnect /> },
   { id: "channels", label: "Kanallar", icon: <IconChannels /> },
   { id: "orders", label: "Siparişler", icon: <IconOrders /> },
   { id: "products", label: "Ürün & Stok", icon: <IconProducts /> },

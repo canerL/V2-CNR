@@ -16,6 +16,7 @@ interface UsersPageProps {
 
 const ALL_DEPARTMENTS: ReadonlyArray<{ readonly code: DepartmentCode; readonly label: string }> = [
   { code: "overview", label: "Genel Bakış" },
+  { code: "connect", label: "Connect ERP" },
   { code: "channels", label: "Kanallar" },
   { code: "orders", label: "Siparişler" },
   { code: "products", label: "Ürün & Stok" },

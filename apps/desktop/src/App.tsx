@@ -7,6 +7,7 @@ import type {
 import { hashPasswordPbkdf2 } from "@omni-commerce/core-security";
 import { Sidebar } from "./components/Sidebar";
 import { OverviewPage } from "./components/OverviewPage";
+import { ConnectPage } from "./components/ConnectPage";
 import { ChannelsPage } from "./components/ChannelsPage";
 import { OrdersPage } from "./components/OrdersPage";
 import { ProductsPage } from "./components/ProductsPage";
@@ -47,6 +48,7 @@ declare global {
 
 const SECTION_META: Record<NavSection, { readonly title: string; readonly subtitle: string }> = {
   overview: { title: "Genel Bakış", subtitle: "Tüm kanallar, siparişler ve Cloudflare Worker durumu" },
+  connect: { title: "Connect ERP", subtitle: "Çoklu cari / ERP ürün, stok ve fiyat çekim motoru" },
   channels: { title: "Kanallar & Entegrasyonlar", subtitle: "T-Soft, Shopify, pazaryeri ve muhasebe bağlantıları" },
   orders: { title: "Siparişler", subtitle: "Standart veri modelinde birleşik sipariş akışı" },
   products: { title: "Ürün & Stok", subtitle: "Kuruş hassasiyetli fiyat ve merkezi stok kontrolü" },
@@ -139,6 +141,7 @@ export function App() {
         role: "super_admin",
         departments: [
           "overview",
+          "connect",
           "channels",
           "orders",
           "products",
@@ -484,6 +487,13 @@ export function App() {
               products={tenantProducts}
               gatewayStatus={gatewayStatus}
               onNavigate={setActiveSection}
+            />
+          )}
+          {effectiveSection === "connect" && (
+            <ConnectPage
+              gatewayUrl={gatewayUrl}
+              sessionToken={sessionToken}
+              isLiveMode={isLiveMode}
             />
           )}
           {effectiveSection === "channels" && (

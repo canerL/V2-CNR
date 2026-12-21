@@ -1,7 +1,13 @@
 import type {
+  ConnectOverviewStats,
   CreateChannelConnectionInput,
   CreateUserInput,
   DepartmentCode,
+  ErpConnectionSummary,
+  ErpSkuStateRow,
+  ErpSyncErrorRow,
+  ErpSyncLogRow,
+  SaveErpConnectionInput,
 } from "@omni-commerce/shared-contracts";
 import type { ChannelConnectionSummary, ManagedUser } from "../types/ui";
 
@@ -27,6 +33,7 @@ async function requestGateway<T>(
   token: string,
   path: string,
   init: RequestInit = {},
+  timeoutMs = 15000,
 ): Promise<ApiCallResult<T>> {
   const base = gatewayUrl.trim().replace(/\/$/, "");
   if (!base) {
@@ -41,7 +48,7 @@ async function requestGateway<T>(
         Authorization: `Bearer ${token}`,
         ...(init.headers ?? {}),
       },
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
 
     const json = (await res.json().catch(() => null)) as ApiEnvelope<T> | null;
@@ -169,4 +176,157 @@ export async function apiDeleteChannel(
   );
   if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
   return { ok: true, data: channelId };
+}
+
+export async function apiConnectOverview(
+  gatewayUrl: string,
+  token: string,
+  connectionId?: string,
+): Promise<ApiCallResult<ConnectOverviewStats>> {
+  const qs = connectionId ? `?connectionId=${encodeURIComponent(connectionId)}` : "";
+  return requestGateway<ConnectOverviewStats>(gatewayUrl, token, `/api/v1/connect/overview${qs}`, {
+    method: "GET",
+  });
+}
+
+export async function apiConnectListConnections(
+  gatewayUrl: string,
+  token: string,
+): Promise<ApiCallResult<readonly ErpConnectionSummary[]>> {
+  const res = await requestGateway<{ readonly connections: readonly ErpConnectionSummary[] }>(
+    gatewayUrl,
+    token,
+    "/api/v1/connect/connections",
+    { method: "GET" },
+  );
+  if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
+  return { ok: true, data: res.data?.connections ?? [] };
+}
+
+export async function apiConnectSaveConnection(
+  gatewayUrl: string,
+  token: string,
+  input: SaveErpConnectionInput,
+): Promise<ApiCallResult<ErpConnectionSummary>> {
+  const res = await requestGateway<{ readonly connection: ErpConnectionSummary }>(
+    gatewayUrl,
+    token,
+    "/api/v1/connect/connections",
+    { method: "POST", body: JSON.stringify(input) },
+  );
+  if (!res.ok || !res.data?.connection) {
+    return { ok: false, errorMessage: res.errorMessage ?? "ERP bağlantısı kaydedilemedi." };
+  }
+  return { ok: true, data: res.data.connection };
+}
+
+export async function apiConnectDeleteConnection(
+  gatewayUrl: string,
+  token: string,
+  connectionId: string,
+): Promise<ApiCallResult<string>> {
+  const res = await requestGateway<{ readonly deletedConnectionId: string }>(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/connections/${encodeURIComponent(connectionId)}`,
+    { method: "DELETE" },
+  );
+  if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
+  return { ok: true, data: connectionId };
+}
+
+export async function apiConnectTestConnection(
+  gatewayUrl: string,
+  token: string,
+  connectionId: string,
+): Promise<ApiCallResult<{ readonly reachable: boolean; readonly operationCount: number; readonly message: string }>> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/connections/${encodeURIComponent(connectionId)}/test`,
+    { method: "POST" },
+    25000,
+  );
+}
+
+export async function apiConnectRunSync(
+  gatewayUrl: string,
+  token: string,
+  connectionId: string,
+): Promise<ApiCallResult<{ readonly status: string; readonly fetchedRows: number; readonly changedRows: number; readonly zeroedRows: number; readonly durationMs: number; readonly message: string }>> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/connections/${encodeURIComponent(connectionId)}/sync`,
+    { method: "POST" },
+    60000,
+  );
+}
+
+export async function apiConnectListProducts(
+  gatewayUrl: string,
+  token: string,
+  connectionId: string,
+  q: string,
+  onlyInStock: boolean,
+): Promise<ApiCallResult<{ readonly items: readonly ErpSkuStateRow[]; readonly total: number }>> {
+  const params = new URLSearchParams({
+    connectionId,
+    limit: "150",
+    offset: "0",
+  });
+  if (q.trim()) params.set("q", q.trim());
+  if (onlyInStock) params.set("onlyInStock", "1");
+  return requestGateway(gatewayUrl, token, `/api/v1/connect/products?${params.toString()}`, {
+    method: "GET",
+  });
+}
+
+export async function apiConnectLookupBarcode(
+  gatewayUrl: string,
+  token: string,
+  barcode: string,
+  connectionId?: string,
+): Promise<ApiCallResult<readonly ErpSkuStateRow[]>> {
+  const qs = connectionId ? `?connectionId=${encodeURIComponent(connectionId)}` : "";
+  const res = await requestGateway<{ readonly matches: readonly ErpSkuStateRow[] }>(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/barcode/${encodeURIComponent(barcode.trim())}${qs}`,
+    { method: "GET" },
+  );
+  if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
+  return { ok: true, data: res.data?.matches ?? [] };
+}
+
+export async function apiConnectListLogs(
+  gatewayUrl: string,
+  token: string,
+  connectionId?: string,
+): Promise<ApiCallResult<readonly ErpSyncLogRow[]>> {
+  const qs = connectionId ? `?connectionId=${encodeURIComponent(connectionId)}` : "";
+  const res = await requestGateway<{ readonly logs: readonly ErpSyncLogRow[] }>(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/logs${qs}`,
+    { method: "GET" },
+  );
+  if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
+  return { ok: true, data: res.data?.logs ?? [] };
+}
+
+export async function apiConnectListErrors(
+  gatewayUrl: string,
+  token: string,
+  connectionId?: string,
+): Promise<ApiCallResult<readonly ErpSyncErrorRow[]>> {
+  const qs = connectionId ? `?connectionId=${encodeURIComponent(connectionId)}` : "";
+  const res = await requestGateway<{ readonly errors: readonly ErpSyncErrorRow[] }>(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/errors${qs}`,
+    { method: "GET" },
+  );
+  if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
+  return { ok: true, data: res.data?.errors ?? [] };
 }

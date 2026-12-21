@@ -7,6 +7,7 @@ import { TenantIdSchema } from "./models.js";
  */
 export const DepartmentCodeSchema = z.enum([
   "overview",
+  "connect",
   "channels",
   "orders",
   "products",
