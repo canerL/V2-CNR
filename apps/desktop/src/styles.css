@@ -664,6 +664,10 @@ body,
   gap: 18px;
 }
 
+.modal-body > * {
+  flex-shrink: 0;
+}
+
 .modal-footer {
   display: flex;
   align-items: center;

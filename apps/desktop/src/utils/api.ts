@@ -13,6 +13,12 @@ import type {
   SaveCatalogCategoryInput,
   SaveCatalogModelInput,
   SaveErpConnectionInput,
+  SaveStorefrontConnectionInput,
+  StorefrontConnectionSummary,
+  StorefrontCustomerGroup,
+  StorefrontPullCategoriesResult,
+  StorefrontPullProductsResult,
+  StorefrontPushModelResult,
 } from "@omni-commerce/shared-contracts";
 import type { ChannelConnectionSummary, ManagedUser } from "../types/ui";
 
@@ -459,4 +465,107 @@ export async function apiConnectListErrors(
   );
   if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
   return { ok: true, data: res.data?.errors ?? [] };
+}
+
+export async function apiConnectListStorefronts(
+  gatewayUrl: string,
+  token: string,
+  erpConnectionId?: string,
+): Promise<ApiCallResult<readonly StorefrontConnectionSummary[]>> {
+  const qs = erpConnectionId ? `?erpConnectionId=${encodeURIComponent(erpConnectionId)}` : "";
+  const res = await requestGateway<{ readonly storefronts: readonly StorefrontConnectionSummary[] }>(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/storefronts${qs}`,
+    { method: "GET" },
+  );
+  if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
+  return { ok: true, data: res.data?.storefronts ?? [] };
+}
+
+export async function apiConnectSaveStorefront(
+  gatewayUrl: string,
+  token: string,
+  input: SaveStorefrontConnectionInput,
+): Promise<ApiCallResult<StorefrontConnectionSummary>> {
+  const res = await requestGateway<{ readonly storefront: StorefrontConnectionSummary }>(
+    gatewayUrl,
+    token,
+    "/api/v1/connect/storefronts",
+    { method: "POST", body: JSON.stringify(input) },
+  );
+  if (!res.ok || !res.data?.storefront) {
+    return { ok: false, errorMessage: res.errorMessage ?? "Mağaza bağlantısı kaydedilemedi." };
+  }
+  return { ok: true, data: res.data.storefront };
+}
+
+export async function apiConnectDeleteStorefront(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+): Promise<ApiCallResult<{ readonly deleted: boolean }>> {
+  return requestGateway(gatewayUrl, token, `/api/v1/connect/storefronts/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function apiConnectTestStorefront(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+): Promise<
+  ApiCallResult<{
+    readonly totalProducts: number;
+    readonly customerGroups: readonly StorefrontCustomerGroup[];
+    readonly message: string;
+  }>
+> {
+  return requestGateway(gatewayUrl, token, `/api/v1/connect/storefronts/${encodeURIComponent(id)}/test`, {
+    method: "POST",
+  });
+}
+
+export async function apiConnectPullStorefrontCategories(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+): Promise<ApiCallResult<StorefrontPullCategoriesResult>> {
+  return requestGateway(gatewayUrl, token, `/api/v1/connect/storefronts/${encodeURIComponent(id)}/pull-categories`, {
+    method: "POST",
+  });
+}
+
+export async function apiConnectPullStorefrontProducts(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+  startPage: number,
+  maxPages = 8,
+): Promise<ApiCallResult<StorefrontPullProductsResult>> {
+  return requestGateway(gatewayUrl, token, `/api/v1/connect/storefronts/${encodeURIComponent(id)}/pull-products`, {
+    method: "POST",
+    body: JSON.stringify({ startPage, maxPages }),
+  });
+}
+
+export async function apiConnectPushStorefrontModel(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+  payload: {
+    readonly connectionId: string;
+    readonly groupKey: string;
+    readonly flags: {
+      readonly pushActive?: boolean;
+      readonly pushCategories?: boolean;
+      readonly pushStockPrices?: boolean;
+      readonly pushDealerPrice?: boolean;
+    };
+  },
+): Promise<ApiCallResult<StorefrontPushModelResult>> {
+  return requestGateway(gatewayUrl, token, `/api/v1/connect/storefronts/${encodeURIComponent(id)}/push-model`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }

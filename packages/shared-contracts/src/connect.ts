@@ -171,6 +171,8 @@ export interface ErpGroupedModelRow {
   readonly dealerActive: boolean;
   readonly primaryCategoryName?: string;
   readonly categoryCount: number;
+  readonly externalProductId?: string;
+  readonly externalProductCode?: string;
 }
 
 export const CatalogImageItemSchema = z.object({
@@ -216,6 +218,9 @@ export interface CatalogModelOverride {
   readonly seoSlug: string;
   readonly relatedCodes: readonly string[];
   readonly filters: readonly CatalogFilterItem[];
+  readonly externalProductId?: string;
+  readonly externalProductCode?: string;
+  readonly externalSyncedAt?: string;
   readonly updatedAt?: string;
 }
 
@@ -259,3 +264,69 @@ export const SaveCatalogCategoryInputSchema = z.object({
   sortOrder: z.number().int().min(0).default(0),
 });
 export type SaveCatalogCategoryInput = z.infer<typeof SaveCatalogCategoryInputSchema>;
+
+export const StorefrontProviderCodeSchema = z.enum(["tsoft_v3"]);
+export type StorefrontProviderCode = z.infer<typeof StorefrontProviderCodeSchema>;
+
+export interface StorefrontCustomerGroup {
+  readonly id: string;
+  readonly name: string;
+  readonly code?: string;
+}
+
+export const SaveStorefrontConnectionInputSchema = z.object({
+  id: z.string().min(1).max(64).optional(),
+  erpConnectionId: z.string().min(1).max(64),
+  label: z.string().min(2).max(120),
+  providerCode: StorefrontProviderCodeSchema.default("tsoft_v3"),
+  storeDomain: z.string().min(3).max(200),
+  apiVersion: z.string().min(4).max(32).default("2026-01"),
+  clientId: z.string().min(2).max(256),
+  clientSecret: z.string().min(2).max(512),
+});
+export type SaveStorefrontConnectionInput = z.infer<typeof SaveStorefrontConnectionInputSchema>;
+
+export interface StorefrontConnectionSummary {
+  readonly id: string;
+  readonly tenantId: string;
+  readonly erpConnectionId: string;
+  readonly label: string;
+  readonly providerCode: StorefrontProviderCode;
+  readonly storeDomain: string;
+  readonly apiVersion: string;
+  readonly clientIdMasked: string;
+  readonly customerGroups: readonly StorefrontCustomerGroup[];
+  readonly isEnabled: boolean;
+  readonly lastSyncAt?: string;
+  readonly lastSyncStatus?: string;
+  readonly lastSyncMessage?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface StorefrontPullCategoriesResult {
+  readonly totalFetched: number;
+  readonly savedCount: number;
+  readonly pagesProcessed: number;
+  readonly message: string;
+}
+
+export interface StorefrontPullProductsResult {
+  readonly startPage: number;
+  readonly lastPageProcessed: number;
+  readonly totalPages: number;
+  readonly totalStoreProducts: number;
+  readonly fetchedProducts: number;
+  readonly matchedModels: number;
+  readonly updatedModels: number;
+  readonly hasMore: boolean;
+  readonly nextPage: number;
+  readonly message: string;
+}
+
+export interface StorefrontPushModelResult {
+  readonly pushed: boolean;
+  readonly externalProductId?: string;
+  readonly actionsApplied: readonly string[];
+  readonly message: string;
+}

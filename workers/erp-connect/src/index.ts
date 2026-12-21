@@ -22,6 +22,7 @@ import {
   type ErpConnectionDbRow,
   type StoredConnectionConfig,
 } from "./delta-engine.js";
+import { storefrontRoutes } from "./storefront-routes.js";
 
 export interface ErpConnectBindings {
   readonly ENVIRONMENT?: string;
@@ -760,6 +761,8 @@ app.get("/internal/models", async (c) => {
       images: readonly CatalogImageItem[];
       categoryIds: readonly string[];
       primaryCategoryId: string;
+      externalProductId: string;
+      externalProductCode: string;
     }
   >();
   const categoryNameMap = new Map<string, string>();
@@ -772,8 +775,7 @@ app.get("/internal/models", async (c) => {
         .bind(tenantId, connectionId)
         .all<{ category_id: string; name: string }>(),
       c.env.DB.prepare(
-        `SELECT group_key, custom_title, is_published, dealer_active, images_json, category_ids_json, primary_category_id
-         FROM catalog_models WHERE tenant_id = ? AND connection_id = ?`,
+        `SELECT * FROM catalog_models WHERE tenant_id = ? AND connection_id = ?`,
       )
         .bind(tenantId, connectionId)
         .all<{
@@ -784,6 +786,8 @@ app.get("/internal/models", async (c) => {
           images_json: string;
           category_ids_json: string;
           primary_category_id: string;
+          external_product_id?: string;
+          external_product_code?: string;
         }>(),
     ]);
 
@@ -810,6 +814,8 @@ app.get("/internal/models", async (c) => {
         images,
         categoryIds,
         primaryCategoryId: ov.primary_category_id,
+        externalProductId: ov.external_product_id ?? "",
+        externalProductCode: ov.external_product_code ?? "",
       });
     }
   } catch {
@@ -850,6 +856,8 @@ app.get("/internal/models", async (c) => {
       dealerActive: ov ? ov.dealerActive : false,
       ...(primaryCatName ? { primaryCategoryName: primaryCatName } : {}),
       categoryCount: ov?.categoryIds.length ?? 0,
+      ...(ov?.externalProductId ? { externalProductId: ov.externalProductId } : {}),
+      ...(ov?.externalProductCode ? { externalProductCode: ov.externalProductCode } : {}),
     };
   });
 
@@ -922,6 +930,9 @@ app.get("/internal/catalog/model", async (c) => {
         seo_slug: string;
         related_codes_json: string;
         filters_json: string;
+        external_product_id?: string;
+        external_product_code?: string;
+        external_synced_at?: string | null;
         updated_at: string;
       }>();
 
@@ -949,6 +960,9 @@ app.get("/internal/catalog/model", async (c) => {
       seoSlug: row.seo_slug,
       relatedCodes: JSON.parse(row.related_codes_json || "[]") as string[],
       filters: JSON.parse(row.filters_json || "[]") as CatalogFilterItem[],
+      ...(row.external_product_id ? { externalProductId: row.external_product_id } : {}),
+      ...(row.external_product_code ? { externalProductCode: row.external_product_code } : {}),
+      ...(row.external_synced_at ? { externalSyncedAt: row.external_synced_at } : {}),
       updatedAt: row.updated_at,
     };
 
@@ -1525,6 +1539,8 @@ app.get("/internal/errors", async (c) => {
 
   return c.json({ ok: true, data: { errors } });
 });
+
+app.route("/internal/storefronts", storefrontRoutes);
 
 export default {
   fetch: app.fetch,

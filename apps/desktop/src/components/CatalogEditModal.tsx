@@ -4,10 +4,12 @@ import type {
   CatalogFilterItem,
   CatalogImageItem,
   ErpGroupedModelRow,
+  StorefrontConnectionSummary,
 } from "@omni-commerce/shared-contracts";
 import {
   apiConnectGetCatalogModel,
   apiConnectListCategories,
+  apiConnectPushStorefrontModel,
   apiConnectSaveCatalogModel,
   apiConnectSaveCategory,
   apiConnectSuggestCategories,
@@ -17,6 +19,7 @@ interface CatalogEditModalProps {
   readonly gatewayUrl: string;
   readonly sessionToken: string;
   readonly model: ErpGroupedModelRow;
+  readonly storefront?: StorefrontConnectionSummary | undefined;
   readonly onClose: () => void;
   readonly onSaved: (message: string) => void;
 }
@@ -33,6 +36,7 @@ export function CatalogEditModal({
   gatewayUrl,
   sessionToken,
   model,
+  storefront,
   onClose,
   onSaved,
 }: CatalogEditModalProps) {
@@ -347,11 +351,34 @@ export function CatalogEditModal({
         return;
       }
 
-      onSaved(
-        res.data?.queuedOutbox
-          ? `"${customTitle.trim() || model.productCode}" yerel kataloğa kaydedildi ve mağaza gönderim kuyruğuna eklendi.`
-          : `"${customTitle.trim() || model.productCode}" yerel kataloğa kaydedildi.`,
-      );
+      let finalMsg = res.data?.queuedOutbox
+        ? `"${customTitle.trim() || model.productCode}" yerel kataloğa kaydedildi ve gönderim kuyruğuna eklendi.`
+        : `"${customTitle.trim() || model.productCode}" yerel kataloğa kaydedildi.`;
+
+      if (
+        storefront &&
+        model.externalProductId &&
+        (pushCategories || pushStockPrices || pushDealerPrice || isPublished !== model.isPublished)
+      ) {
+        const pushRes = await apiConnectPushStorefrontModel(gatewayUrl, sessionToken, storefront.id, {
+          connectionId: model.connectionId,
+          groupKey: model.groupKey,
+          flags: {
+            pushActive: true,
+            pushCategories,
+            pushStockPrices,
+            pushDealerPrice,
+          },
+        });
+        if (pushRes.ok && pushRes.data) {
+          finalMsg = `${finalMsg} ${pushRes.data.message}`;
+        } else if (!pushRes.ok) {
+          setErrorMsg(`Yerel kayıt başarılı ancak mağazaya gönderim başarısız: ${pushRes.errorMessage ?? ""}`);
+          return;
+        }
+      }
+
+      onSaved(finalMsg);
     } finally {
       setSaving(false);
     }
@@ -375,6 +402,9 @@ export function CatalogEditModal({
               <span className="badge badge-neutral">Renk: {model.colorName || model.colorCode || "-"}</span>
               <span className="badge badge-neutral">KDV %{(model.vatRateBps / 100).toFixed(0)}</span>
               <span className="badge badge-success">Toplam Stok: {model.totalStock}</span>
+              {model.externalProductId && (
+                <span className="badge badge-success">Mağaza ID: #{model.externalProductId}</span>
+              )}
             </div>
           </div>
           <button type="button" className="btn btn-secondary" onClick={onClose}>
@@ -707,13 +737,29 @@ export function CatalogEditModal({
                 <div className="field-label" style={{ marginBottom: 0 }}>ÖZEL GRUP FİYATI (BAYİ)</div>
                 <div className="settings-grid">
                   <div>
-                    <label className="field-label" htmlFor="dealer-group">Üye Grubu Kodu</label>
-                    <input
-                      id="dealer-group"
-                      className="input"
-                      value={dealerGroupCode}
-                      onChange={(e) => setDealerGroupCode(e.target.value)}
-                    />
+                    <label className="field-label" htmlFor="dealer-group">Üye Grubu (Bayi)</label>
+                    {storefront && storefront.customerGroups.length > 0 ? (
+                      <select
+                        id="dealer-group"
+                        className="input"
+                        value={dealerGroupCode}
+                        onChange={(e) => setDealerGroupCode(e.target.value)}
+                      >
+                        <option value="">Grup Seçin...</option>
+                        {storefront.customerGroups.map((g) => (
+                          <option key={g.id} value={g.id}>
+                            {g.name} (ID: {g.id}{g.code ? ` · ${g.code}` : ""})
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        id="dealer-group"
+                        className="input"
+                        value={dealerGroupCode}
+                        onChange={(e) => setDealerGroupCode(e.target.value)}
+                      />
+                    )}
                   </div>
                   <div>
                     <label className="field-label" htmlFor="dealer-price">Özel Grup Fiyatı (KDV Hariç TL)</label>
@@ -749,14 +795,20 @@ export function CatalogEditModal({
 
         <div className="modal-footer">
           <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-            Değişiklikler önce yerel kataloğa kaydedilir, seçili gönderim kutucukları kuyruğa eklenir.
+            {storefront && model.externalProductId
+              ? `Değişiklikler yerel kataloğa yazılır ve seçili alanlar "${storefront.label}" mağazasına gönderilir.`
+              : "Değişiklikler önce yerel kataloğa kaydedilir, seçili gönderim kutucukları kuyruğa eklenir."}
           </span>
           <div style={{ display: "flex", gap: "8px" }}>
             <button type="button" className="btn btn-secondary" onClick={onClose}>
               Vazgeç
             </button>
             <button type="button" className="btn btn-primary" disabled={saving || loading} onClick={() => void handleSave()}>
-              {saving ? "Kaydediliyor..." : "Kaydet & Kuyruğa Ekle"}
+              {saving
+                ? "Kaydediliyor..."
+                : storefront && model.externalProductId
+                  ? "Kaydet & Mağazaya Güncelle"
+                  : "Kaydet & Kuyruğa Ekle"}
             </button>
           </div>
         </div>

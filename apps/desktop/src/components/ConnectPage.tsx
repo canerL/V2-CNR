@@ -7,6 +7,7 @@ import type {
   ErpSkuStateRow,
   ErpSyncErrorRow,
   ErpSyncLogRow,
+  StorefrontConnectionSummary,
 } from "@omni-commerce/shared-contracts";
 import {
   apiConnectDeleteConnection,
@@ -15,6 +16,7 @@ import {
   apiConnectListLogs,
   apiConnectListModels,
   apiConnectListProducts,
+  apiConnectListStorefronts,
   apiConnectLookupBarcode,
   apiConnectOverview,
   apiConnectRunSync,
@@ -24,6 +26,7 @@ import {
 } from "../utils/api";
 import { formatMinorMoney } from "../utils/format";
 import { CatalogEditModal } from "./CatalogEditModal";
+import { StorefrontTab } from "./StorefrontTab";
 
 interface ConnectPageProps {
   readonly gatewayUrl: string;
@@ -31,11 +34,12 @@ interface ConnectPageProps {
   readonly isLiveMode: boolean;
 }
 
-type ConnectTab = "overview" | "connections" | "products" | "barcode" | "logs";
+type ConnectTab = "overview" | "connections" | "storefronts" | "products" | "barcode" | "logs";
 
 export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPageProps) {
   const [activeTab, setActiveTab] = useState<ConnectTab>("overview");
   const [connections, setConnections] = useState<readonly ErpConnectionSummary[]>([]);
+  const [storefronts, setStorefronts] = useState<readonly StorefrontConnectionSummary[]>([]);
   const [selectedConnId, setSelectedConnId] = useState<string>("");
   const [overview, setOverview] = useState<ConnectOverviewStats | null>(null);
   const [models, setModels] = useState<readonly ErpGroupedModelRow[]>([]);
@@ -86,9 +90,20 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
   const [autoSyncEnabled, setAutoSyncEnabled] = useState<boolean>(false);
   const [syncIntervalMinutes, setSyncIntervalMinutes] = useState<number>(5);
 
+  const loadStorefronts = useCallback(async (): Promise<void> => {
+    if (!isLiveMode || !sessionToken) return;
+    const res = await apiConnectListStorefronts(gatewayUrl, sessionToken);
+    if (res.ok && res.data) {
+      setStorefronts(res.data);
+    }
+  }, [gatewayUrl, isLiveMode, sessionToken]);
+
   const loadConnections = useCallback(async (): Promise<string> => {
     if (!isLiveMode || !sessionToken) return "";
-    const res = await apiConnectListConnections(gatewayUrl, sessionToken);
+    const [res] = await Promise.all([
+      apiConnectListConnections(gatewayUrl, sessionToken),
+      loadStorefronts(),
+    ]);
     if (res.ok && res.data) {
       setConnections(res.data);
       const firstId = res.data[0]?.id ?? "";
@@ -96,7 +111,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
       return firstId;
     }
     return "";
-  }, [gatewayUrl, isLiveMode, sessionToken]);
+  }, [gatewayUrl, isLiveMode, loadStorefronts, sessionToken]);
 
   const refreshActiveTabData = useCallback(
     async (connIdOverride?: string): Promise<void> => {
@@ -453,6 +468,13 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
               onClick={() => setActiveTab("connections")}
             >
               ERP / Cari Bağlantıları ({connections.length})
+            </button>
+            <button
+              type="button"
+              className={`btn ${activeTab === "storefronts" ? "btn-primary" : "btn-secondary"}`}
+              onClick={() => setActiveTab("storefronts")}
+            >
+              Mağaza / T-Soft ({storefronts.length})
             </button>
             <button
               type="button"
@@ -1427,11 +1449,26 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
         </div>
       )}
 
+      {/* TAB 6: STOREFRONT / T-SOFT V3 */}
+      {activeTab === "storefronts" && sessionToken && (
+        <StorefrontTab
+          gatewayUrl={gatewayUrl}
+          sessionToken={sessionToken}
+          connections={connections}
+          selectedErpConnectionId={selectedConnId}
+          storefronts={storefronts}
+          onRefreshStorefronts={loadStorefronts}
+          onNotice={setNotice}
+          onError={setErrorMsg}
+        />
+      )}
+
       {editingModel && sessionToken && (
         <CatalogEditModal
           gatewayUrl={gatewayUrl}
           sessionToken={sessionToken}
           model={editingModel}
+          storefront={storefronts.find((s) => s.erpConnectionId === editingModel.connectionId)}
           onClose={() => setEditingModel(null)}
           onSaved={(msg) => {
             setEditingModel(null);
