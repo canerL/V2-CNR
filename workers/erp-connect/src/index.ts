@@ -29,6 +29,7 @@ import {
   type ErpConnectionDbRow,
   type StoredConnectionConfig,
 } from "./delta-engine.js";
+import { clearPendingOutbox, drainOutboxToStorefronts } from "./outbox-drainer.js";
 import { storefrontRoutes } from "./storefront-routes.js";
 import { tsoftV1FetchSubProductMovements } from "./tsoft-v1.js";
 
@@ -216,7 +217,7 @@ app.get("/internal/overview", async (c) => {
     .first<{
       id: string;
       connection_id: string;
-      trigger_source: "manual" | "cron";
+      trigger_source: ErpSyncLogRow["triggerSource"];
       status: "success" | "partial" | "skipped" | "error";
       fetched_rows: number;
       changed_rows: number;
@@ -2174,7 +2175,7 @@ app.get("/internal/logs", async (c) => {
   const rows = await stmt.all<{
     id: string;
     connection_id: string;
-    trigger_source: "manual" | "cron";
+    trigger_source: ErpSyncLogRow["triggerSource"];
     status: "success" | "partial" | "skipped" | "error";
     fetched_rows: number;
     changed_rows: number;
@@ -2250,6 +2251,63 @@ app.get("/internal/errors", async (c) => {
   return c.json({ ok: true, data: { errors } });
 });
 
+/**
+ * Manually drain pending outbox rows to connected T-Soft storefront(s).
+ */
+app.post("/internal/outbox/drain", async (c) => {
+  if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
+    return c.json(
+      { ok: false, error: { code: "CONFIG_ERROR", message: "DB veya ENCRYPTION_KEY eksik.", retryable: false } },
+      503,
+    );
+  }
+  const tenantId = c.get("tenantId");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    connectionId?: string;
+    maxBarcodes?: number;
+  };
+  const connectionId = body.connectionId?.trim();
+  if (!connectionId) {
+    return c.json(
+      { ok: false, error: { code: "VALIDATION_ERROR", message: "connectionId zorunludur.", retryable: false } },
+      400,
+    );
+  }
+  const maxBarcodes = Math.min(Math.max(Number(body.maxBarcodes ?? 20) || 20, 1), 40);
+  const result = await drainOutboxToStorefronts(
+    c.env.DB,
+    c.env.ENCRYPTION_KEY,
+    tenantId,
+    connectionId,
+    "outbox_manual",
+    maxBarcodes,
+  );
+  return c.json({ ok: true, data: result });
+});
+
+/**
+ * Clear all pending outbox rows for an ERP connection.
+ */
+app.post("/internal/outbox/clear", async (c) => {
+  if (!c.env.DB) {
+    return c.json(
+      { ok: false, error: { code: "DB_UNAVAILABLE", message: "D1 veritabanı bağlı değil.", retryable: true } },
+      503,
+    );
+  }
+  const tenantId = c.get("tenantId");
+  const body = (await c.req.json().catch(() => ({}))) as { connectionId?: string };
+  const connectionId = body.connectionId?.trim();
+  if (!connectionId) {
+    return c.json(
+      { ok: false, error: { code: "VALIDATION_ERROR", message: "connectionId zorunludur.", retryable: false } },
+      400,
+    );
+  }
+  const result = await clearPendingOutbox(c.env.DB, tenantId, connectionId);
+  return c.json({ ok: true, data: result });
+});
+
 app.route("/internal/storefronts", storefrontRoutes);
 
 export default {
@@ -2258,12 +2316,16 @@ export default {
   async scheduled(_controller: ScheduledController, env: ErpConnectBindings, ctx: ExecutionContext): Promise<void> {
     if (!env.DB || !env.ENCRYPTION_KEY) return;
     const logger = createMaskedLogger("erp-connect-cron", crypto.randomUUID());
+    const db = env.DB;
+    const encryptionKey = env.ENCRYPTION_KEY;
 
-    const activeConns = await env.DB.prepare(
-      `SELECT id, tenant_id, config_json, last_sync_at
-       FROM erp_connections
-       WHERE is_enabled = 1 AND auto_sync_enabled = 1`,
-    ).all<{ id: string; tenant_id: string; config_json: string; last_sync_at: string | null }>();
+    const activeConns = await db
+      .prepare(
+        `SELECT id, tenant_id, config_json, last_sync_at
+         FROM erp_connections
+         WHERE is_enabled = 1 AND auto_sync_enabled = 1`,
+      )
+      .all<{ id: string; tenant_id: string; config_json: string; last_sync_at: string | null }>();
 
     const nowMs = Date.now();
     const tasks: Promise<void>[] = [];
@@ -2278,26 +2340,52 @@ export default {
       }
 
       const lastMs = conn.last_sync_at ? new Date(conn.last_sync_at).getTime() : 0;
-      if (lastMs > 0 && nowMs - lastMs < intervalMinutes * 60 * 1000 - 15_000) {
-        continue;
-      }
+      const shouldRunErp = !(lastMs > 0 && nowMs - lastMs < intervalMinutes * 60 * 1000 - 15_000);
 
       tasks.push(
-        runErpConnectionSync(env.DB, env.ENCRYPTION_KEY, conn.tenant_id, conn.id, "cron")
-          .then((res) => {
-            logger.info("Scheduled ERP sync completed", {
-              connectionId: conn.id,
-              status: res.status,
-              fetchedRows: res.fetchedRows,
-              changedRows: res.changedRows,
-            });
-          })
-          .catch((err) => {
-            logger.error("Scheduled ERP sync failed", {
+        (async () => {
+          if (shouldRunErp) {
+            try {
+              const res = await runErpConnectionSync(db, encryptionKey, conn.tenant_id, conn.id, "cron");
+              logger.info("Scheduled ERP sync completed", {
+                connectionId: conn.id,
+                status: res.status,
+                fetchedRows: res.fetchedRows,
+                changedRows: res.changedRows,
+              });
+            } catch (err) {
+              logger.error("Scheduled ERP sync failed", {
+                connectionId: conn.id,
+                error: err instanceof Error ? err.message : "unknown",
+              });
+            }
+          }
+
+          try {
+            const drainRes = await drainOutboxToStorefronts(
+              db,
+              encryptionKey,
+              conn.tenant_id,
+              conn.id,
+              "outbox_cron",
+              15,
+            );
+            if (drainRes.processed > 0 || drainRes.superseded > 0) {
+              logger.info("Scheduled Outbox push completed", {
+                connectionId: conn.id,
+                sent: drainRes.sent,
+                skipped: drainRes.skipped,
+                failed: drainRes.failed,
+                remainingPending: drainRes.remainingPending,
+              });
+            }
+          } catch (err) {
+            logger.error("Scheduled Outbox push failed", {
               connectionId: conn.id,
               error: err instanceof Error ? err.message : "unknown",
             });
-          }),
+          }
+        })(),
       );
     }
 

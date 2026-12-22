@@ -13,6 +13,8 @@ import type {
   ErpSyncErrorRow,
   ErpSyncLogRow,
   FetchLastMovementsInput,
+  OutboxClearResult,
+  OutboxDrainResult,
   SaveCatalogCategoryInput,
   SaveCatalogModelInput,
   SaveErpConnectionInput,
@@ -554,6 +556,29 @@ export async function apiConnectListErrors(
   );
   if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
   return { ok: true, data: res.data?.errors ?? [] };
+}
+
+export async function apiConnectDrainOutbox(
+  gatewayUrl: string,
+  token: string,
+  connectionId: string,
+  maxBarcodes = 20,
+): Promise<ApiCallResult<OutboxDrainResult>> {
+  return requestGateway<OutboxDrainResult>(gatewayUrl, token, "/api/v1/connect/outbox/drain", {
+    method: "POST",
+    body: JSON.stringify({ connectionId, maxBarcodes }),
+  });
+}
+
+export async function apiConnectClearOutbox(
+  gatewayUrl: string,
+  token: string,
+  connectionId: string,
+): Promise<ApiCallResult<OutboxClearResult>> {
+  return requestGateway<OutboxClearResult>(gatewayUrl, token, "/api/v1/connect/outbox/clear", {
+    method: "POST",
+    body: JSON.stringify({ connectionId }),
+  });
 }
 
 export async function apiConnectListStorefronts(

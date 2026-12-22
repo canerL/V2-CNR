@@ -11,7 +11,9 @@ import type {
   VariantLastMovementInfo,
 } from "@omni-commerce/shared-contracts";
 import {
+  apiConnectClearOutbox,
   apiConnectDeleteConnection,
+  apiConnectDrainOutbox,
   apiConnectFetchLastMovements,
   apiConnectGetLiveStorefrontProduct,
   apiConnectListConnections,
@@ -39,6 +41,49 @@ interface ConnectPageProps {
 }
 
 type ConnectTab = "overview" | "connections" | "storefronts" | "products" | "barcode" | "logs";
+
+const TR_DATETIME_FORMATTER = new Intl.DateTimeFormat("tr-TR", {
+  timeZone: "Europe/Istanbul",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
+function formatTrDateTime(raw: string | null | undefined): string {
+  if (!raw) return "-";
+  const trimmed = raw.trim();
+  if (!trimmed) return "-";
+  let normalized = trimmed;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(trimmed)) {
+    normalized = trimmed.replace(" ", "T") + "Z";
+  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(trimmed)) {
+    normalized = `${trimmed}Z`;
+  }
+  const dt = new Date(normalized);
+  if (Number.isNaN(dt.getTime())) {
+    return trimmed.replace("T", " ").slice(0, 19);
+  }
+  return TR_DATETIME_FORMATTER.format(dt);
+}
+
+function formatLogSource(source: ErpSyncLogRow["triggerSource"]): string {
+  switch (source) {
+    case "cron":
+      return "ERP Cron";
+    case "manual":
+      return "ERP Manuel";
+    case "outbox_cron":
+      return "T-Soft Cron";
+    case "outbox_manual":
+      return "T-Soft Manuel";
+    default:
+      return source;
+  }
+}
 
 interface FormattedMovement {
   readonly primary: string;
@@ -144,6 +189,8 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
   const requestSeqRef = useRef<number>(0);
   const [syncing, setSyncing] = useState<boolean>(false);
   const [togglingCron, setTogglingCron] = useState<boolean>(false);
+  const [drainingOutbox, setDrainingOutbox] = useState<boolean>(false);
+  const [clearingOutbox, setClearingOutbox] = useState<boolean>(false);
   const [togglingDealerKey, setTogglingDealerKey] = useState<string | null>(null);
   const [openingSiteKey, setOpeningSiteKey] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -343,6 +390,51 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
       );
     } finally {
       setTogglingCron(false);
+    }
+  }
+
+  async function handleDrainOutbox(): Promise<void> {
+    if (!sessionToken || !selectedConnId) return;
+    setDrainingOutbox(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await apiConnectDrainOutbox(gatewayUrl, sessionToken, selectedConnId, 20);
+      if (!res.ok || !res.data) {
+        setErrorMsg(res.errorMessage ?? "Kuyruk T-Soft'a gönderilemedi.");
+        return;
+      }
+      setNotice(res.data.message);
+      await refreshActiveTabData();
+    } finally {
+      setDrainingOutbox(false);
+    }
+  }
+
+  async function handleClearOutbox(): Promise<void> {
+    if (!sessionToken || !selectedConnId) return;
+    const pending = overview?.pendingOutboxCount ?? 0;
+    if (pending === 0) {
+      setNotice("Gönderim kuyruğu zaten boş.");
+      return;
+    }
+    const confirmed = window.confirm(
+      `Kuyrukta bekleyen ${pending} kaydı temizlemek istediğinize emin misiniz? Bundan sonra yalnızca yeni stok/fiyat değişimleri T-Soft'a aktarılacak.`,
+    );
+    if (!confirmed) return;
+    setClearingOutbox(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await apiConnectClearOutbox(gatewayUrl, sessionToken, selectedConnId);
+      if (!res.ok || !res.data) {
+        setErrorMsg(res.errorMessage ?? "Kuyruk temizlenemedi.");
+        return;
+      }
+      setNotice(res.data.message);
+      await refreshActiveTabData();
+    } finally {
+      setClearingOutbox(false);
     }
   }
 
@@ -788,6 +880,28 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
               <span className="kpi-label">Gönderim Kuyruğu (Outbox)</span>
               <strong className="kpi-value">{overview?.pendingOutboxCount ?? 0}</strong>
               <span className="kpi-sub">Hata sayısı: {overview?.recentErrorCount ?? 0}</span>
+              {activeConnection && (
+                <div style={{ display: "flex", gap: "6px", marginTop: "8px", flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ padding: "5px 10px", fontSize: "12px" }}
+                    disabled={drainingOutbox || clearingOutbox || (overview?.pendingOutboxCount ?? 0) === 0}
+                    onClick={() => void handleDrainOutbox()}
+                  >
+                    {drainingOutbox ? "Gönderiliyor..." : "Kuyruğu Şimdi Gönder"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: "5px 10px", fontSize: "12px" }}
+                    disabled={clearingOutbox || drainingOutbox || (overview?.pendingOutboxCount ?? 0) === 0}
+                    onClick={() => void handleClearOutbox()}
+                  >
+                    {clearingOutbox ? "Temizleniyor..." : "Kuyruğu Temizle"}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 
@@ -848,9 +962,9 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                   <strong>0 TL Koruma:</strong> {activeConnection.protectZeroPrice ? "Aktif" : "Kapalı"}
                 </div>
                 <div>
-                  <strong>Son Senkronizasyon:</strong>{" "}
+                  <strong>Son Senkronizasyon (TR):</strong>{" "}
                   {overview?.lastSync
-                    ? `${overview.lastSync.createdAt.replace("T", " ").slice(0, 19)} — ${overview.lastSync.message}`
+                    ? `${formatTrDateTime(overview.lastSync.createdAt)} — ${overview.lastSync.message}`
                     : "Henüz çekim yapılmadı."}
                 </div>
               </div>
@@ -1751,8 +1865,8 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                   <tbody>
                     {logs.map((log) => (
                       <tr key={log.id}>
-                        <td>{log.createdAt.replace("T", " ").slice(0, 19)}</td>
-                        <td>{log.triggerSource}</td>
+                        <td>{formatTrDateTime(log.createdAt)}</td>
+                        <td>{formatLogSource(log.triggerSource)}</td>
                         <td>
                           <span className={`badge ${log.status === "success" ? "badge-success" : "badge-neutral"}`}>
                             {log.status}
@@ -1790,7 +1904,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                   <tbody>
                     {errors.map((err) => (
                       <tr key={err.id}>
-                        <td>{err.createdAt.replace("T", " ").slice(0, 19)}</td>
+                        <td>{formatTrDateTime(err.createdAt)}</td>
                         <td>{err.stage}</td>
                         <td><code>{err.errorCode}</code></td>
                         <td>{err.barcode ?? "-"}</td>

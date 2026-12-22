@@ -1460,3 +1460,116 @@ export async function tsoftBatchProductAction(
     throw new Error(`T-Soft toplu işlem hatası [${operation}] (${extractJsonApiError(res.status, text)})`);
   }
 }
+
+export interface TsoftVariantRecord {
+  readonly id: string;
+  readonly productId: string;
+  readonly barcode: string;
+  readonly code: string;
+  readonly stock: number;
+}
+
+function parseVariantItem(item: Record<string, unknown>): TsoftVariantRecord | null {
+  const id = String(item.id ?? "").trim();
+  if (!id) return null;
+  const attrs = (item.attributes ?? {}) as Record<string, unknown>;
+  const rels = (item.relationships ?? {}) as Record<string, unknown>;
+  const prodRel = (rels.product as Record<string, unknown> | undefined)?.data as
+    | Record<string, unknown>
+    | undefined;
+  const productId = String(attrs.productId ?? attrs.product_id ?? prodRel?.id ?? "").trim();
+  const barcode = String(attrs.barcode ?? attrs.productBarcode ?? "").trim();
+  const code = String(attrs.code ?? attrs.subProductCode ?? attrs.sku ?? "").trim();
+  const stockRaw = Number(attrs.stock ?? 0);
+  return {
+    id,
+    productId,
+    barcode,
+    code,
+    stock: Number.isFinite(stockRaw) ? stockRaw : 0,
+  };
+}
+
+export async function tsoftFetchVariantsByProductId(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  productId: string,
+): Promise<readonly TsoftVariantRecord[]> {
+  try {
+    const json = await tsoftGetJson(
+      storeDomain,
+      apiVersion,
+      accessToken,
+      `/catalog/variants?filter[productId]=${encodeURIComponent(productId)}&page[size]=100`,
+    );
+    const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+    const results: TsoftVariantRecord[] = [];
+    for (const item of items) {
+      const parsed = parseVariantItem(item);
+      if (parsed) results.push(parsed);
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+export async function tsoftFindVariantByBarcode(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  barcode: string,
+): Promise<TsoftVariantRecord | null> {
+  const clean = barcode.trim();
+  if (!clean) return null;
+  const paths = [
+    `/catalog/variants?filter[barcode]=${encodeURIComponent(clean)}&page[size]=10`,
+    `/catalog/variants?filter[search]=${encodeURIComponent(clean)}&filter[searchFields]=barcode&page[size]=10`,
+  ];
+  for (const path of paths) {
+    try {
+      const json = await tsoftGetJson(storeDomain, apiVersion, accessToken, path);
+      const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+      for (const item of items) {
+        const parsed = parseVariantItem(item);
+        if (!parsed) continue;
+        if (parsed.barcode === clean || parsed.code === clean) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Try next query variant
+    }
+  }
+  return null;
+}
+
+export async function tsoftPatchVariant(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  variantId: string,
+  attributes: Record<string, unknown>,
+): Promise<void> {
+  const baseUrl = buildBaseUrl(storeDomain, apiVersion);
+  const res = await fetch(`${baseUrl}/catalog/variants/${encodeURIComponent(variantId)}`, {
+    method: "PATCH",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: "application/vnd.api+json",
+      "Content-Type": "application/vnd.api+json",
+    },
+    body: JSON.stringify({
+      data: {
+        type: "variants",
+        id: variantId,
+        attributes,
+      },
+    }),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`T-Soft varyant güncelleme hatası (${extractJsonApiError(res.status, text)})`);
+  }
+}

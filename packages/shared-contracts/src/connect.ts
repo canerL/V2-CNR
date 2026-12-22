@@ -100,7 +100,7 @@ export interface ErpSkuStateRow {
 export interface ErpSyncLogRow {
   readonly id: string;
   readonly connectionId: string;
-  readonly triggerSource: "manual" | "cron";
+  readonly triggerSource: "manual" | "cron" | "outbox_cron" | "outbox_manual";
   readonly status: "success" | "partial" | "skipped" | "error";
   readonly fetchedRows: number;
   readonly changedRows: number;
@@ -109,6 +109,23 @@ export interface ErpSyncLogRow {
   readonly durationMs: number;
   readonly message: string;
   readonly createdAt: string;
+}
+
+export interface OutboxDrainResult {
+  readonly processed: number;
+  readonly sent: number;
+  readonly skipped: number;
+  readonly failed: number;
+  readonly zeroed: number;
+  readonly superseded: number;
+  readonly remainingPending: number;
+  readonly durationMs: number;
+  readonly message: string;
+}
+
+export interface OutboxClearResult {
+  readonly clearedCount: number;
+  readonly message: string;
 }
 
 export interface ErpSyncErrorRow {
