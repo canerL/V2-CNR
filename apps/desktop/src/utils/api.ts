@@ -148,6 +148,22 @@ export async function apiSetUserActive(
   return { ok: true, data: activate };
 }
 
+export async function apiResetUserPassword(
+  gatewayUrl: string,
+  token: string,
+  userId: string,
+  password: string,
+): Promise<ApiCallResult<boolean>> {
+  const res = await requestGateway<{ readonly updated?: boolean }>(
+    gatewayUrl,
+    token,
+    `/api/v1/admin/users/${encodeURIComponent(userId)}/password`,
+    { method: "PUT", body: JSON.stringify({ password }) },
+  );
+  if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
+  return { ok: true, data: true };
+}
+
 export async function apiListChannels(
   gatewayUrl: string,
   token: string,

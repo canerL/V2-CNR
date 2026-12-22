@@ -21,6 +21,7 @@ import {
   apiDeleteChannel,
   apiListChannels,
   apiListUsers,
+  apiResetUserPassword,
   apiSetUserActive,
   apiUpdateUserDepartments,
 } from "./utils/api";
@@ -377,6 +378,22 @@ export function App() {
     return null;
   }
 
+  async function handleResetUserPassword(userId: string, newPassword: string): Promise<string | null> {
+    if (!newPassword) return "Lütfen yeni bir şifre girin.";
+    if (isLiveMode && sessionToken) {
+      const res = await apiResetUserPassword(gatewayUrl, sessionToken, userId, newPassword);
+      if (!res.ok) {
+        return res.errorMessage ?? "Şifre güncellenemedi.";
+      }
+      return null;
+    }
+    const { hashHex, saltHex } = await hashPasswordPbkdf2(newPassword);
+    setUsers((prev) =>
+      prev.map((u) => (u.id === userId ? { ...u, passwordHash: hashHex, passwordSalt: saltHex } : u)),
+    );
+    return null;
+  }
+
   async function handleCreateChannel(input: CreateChannelConnectionInput): Promise<string | null> {
     if (isLiveMode && sessionToken) {
       const res = await apiCreateChannel(gatewayUrl, sessionToken, input);
@@ -537,6 +554,7 @@ export function App() {
               onCreateUser={handleCreateUser}
               onToggleDepartment={handleToggleDepartment}
               onToggleActive={handleToggleActive}
+              onResetPassword={handleResetUserPassword}
               onRefresh={refreshLiveUsers}
             />
           )}

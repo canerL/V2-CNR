@@ -5,6 +5,7 @@ import {
   CreateUserInputSchema,
   QueueEventSchema,
   RequestOtpInputSchema,
+  ResetUserPasswordInputSchema,
   SessionClaimsSchema,
   UpdateUserDepartmentsInputSchema,
   VerifyOtpInputSchema,
@@ -705,6 +706,52 @@ app.put("/api/v1/admin/users/:id/departments", requireAuth, requireSuperAdmin, a
   }
 
   return c.json({ ok: true, data: { userId: targetUserId, departments: uniqueDepts } });
+});
+
+/**
+ * Super Admin Only: Reset/update password for any user in the tenant.
+ */
+app.put("/api/v1/admin/users/:id/password", requireAuth, requireSuperAdmin, async (c) => {
+  if (!c.env.DB) {
+    return c.json(
+      { ok: false, error: { code: "DB_UNAVAILABLE", message: "Database binding is not configured.", retryable: true } },
+      503,
+    );
+  }
+
+  const session = c.get("session");
+  const targetUserId = c.req.param("id");
+  const body: unknown = await c.req.json().catch(() => null);
+  const parsed = ResetUserPasswordInputSchema.safeParse(body);
+  if (!parsed.success || !targetUserId) {
+    return c.json(
+      { ok: false, error: { code: "INVALID_PASSWORD", message: "Geçerli bir yeni şifre girilmelidir.", retryable: false } },
+      422,
+    );
+  }
+
+  const targetUser = await c.env.DB.prepare(
+    `SELECT id FROM users WHERE id = ? AND tenant_id = ? LIMIT 1`,
+  )
+    .bind(targetUserId, session.tenantId)
+    .first<{ id: string }>();
+
+  if (!targetUser) {
+    return c.json(
+      { ok: false, error: { code: "USER_NOT_FOUND", message: "Kullanıcı bulunamadı.", retryable: false } },
+      404,
+    );
+  }
+
+  const { hashHex, saltHex } = await hashPasswordPbkdf2(parsed.data.password);
+  const nowIso = new Date().toISOString();
+  await c.env.DB.prepare(
+    `UPDATE users SET password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ? AND tenant_id = ?`,
+  )
+    .bind(hashHex, saltHex, nowIso, targetUserId, session.tenantId)
+    .run();
+
+  return c.json({ ok: true, data: { userId: targetUserId, updated: true } });
 });
 
 /**

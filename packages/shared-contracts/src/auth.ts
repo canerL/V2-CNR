@@ -89,6 +89,11 @@ export const UpdateUserDepartmentsInputSchema = z.object({
 });
 export type UpdateUserDepartmentsInput = z.infer<typeof UpdateUserDepartmentsInputSchema>;
 
+export const ResetUserPasswordInputSchema = z.object({
+  password: z.string().min(1).max(128),
+});
+export type ResetUserPasswordInput = z.infer<typeof ResetUserPasswordInputSchema>;
+
 export const CreateChannelConnectionInputSchema = z.object({
   category: z.enum(["ecommerce", "marketplace", "accounting", "shipping"]),
   providerCode: z.string().min(2).max(64).regex(/^[a-z0-9_-]+$/),

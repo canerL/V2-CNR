@@ -11,6 +11,7 @@ interface UsersPageProps {
   readonly onCreateUser: (input: CreateUserInput) => Promise<string | null>;
   readonly onToggleDepartment: (userId: string, department: DepartmentCode) => Promise<string | null>;
   readonly onToggleActive: (userId: string) => Promise<string | null>;
+  readonly onResetPassword: (userId: string, newPassword: string) => Promise<string | null>;
   readonly onRefresh: () => Promise<void>;
 }
 
@@ -34,6 +35,7 @@ export function UsersPage({
   onCreateUser,
   onToggleDepartment,
   onToggleActive,
+  onResetPassword,
   onRefresh,
 }: UsersPageProps) {
   const [username, setUsername] = useState<string>("");
@@ -46,6 +48,9 @@ export function UsersPage({
   const [error, setError] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
+  const [editingPasswordUserId, setEditingPasswordUserId] = useState<string | null>(null);
+  const [newPasswordInput, setNewPasswordInput] = useState<string>("");
+  const [savingPassword, setSavingPassword] = useState<boolean>(false);
 
   function toggleNewUserDept(code: DepartmentCode): void {
     setSelectedDepts((prev) =>
@@ -138,6 +143,28 @@ export function UsersPage({
     const err = await onToggleActive(userId);
     if (err) {
       setError(err);
+    }
+  }
+
+  async function handleSaveNewPassword(userId: string, targetUsername: string): Promise<void> {
+    setError(null);
+    setActionMessage(null);
+    if (!newPasswordInput) {
+      setError("Lütfen yeni bir şifre girin.");
+      return;
+    }
+    setSavingPassword(true);
+    try {
+      const err = await onResetPassword(userId, newPasswordInput);
+      if (err) {
+        setError(err);
+        return;
+      }
+      setEditingPasswordUserId(null);
+      setNewPasswordInput("");
+      setActionMessage(`@${targetUsername} kullanıcısının şifresi güncellendi.`);
+    } finally {
+      setSavingPassword(false);
     }
   }
 
@@ -323,15 +350,64 @@ export function UsersPage({
                       {user.isActive ? "Aktif" : "Askıda"}
                     </span>
                   </td>
-                  <td style={{ textAlign: "right" }}>
-                    {!isSelf && (
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => void handleActiveClick(user.id)}
-                      >
-                        {user.isActive ? "Askıya Al" : "Aktifleştir"}
-                      </button>
+                  <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                    {editingPasswordUserId === user.id ? (
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                        <input
+                          type="text"
+                          className="input"
+                          style={{ width: "130px", padding: "5px 8px", fontSize: "12px" }}
+                          placeholder="Yeni şifre"
+                          value={newPasswordInput}
+                          onChange={(e) => setNewPasswordInput(e.target.value)}
+                          autoFocus
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ padding: "5px 10px", fontSize: "12px" }}
+                          disabled={savingPassword}
+                          onClick={() => void handleSaveNewPassword(user.id, user.username)}
+                        >
+                          {savingPassword ? "..." : "Kaydet"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: "5px 8px", fontSize: "12px" }}
+                          disabled={savingPassword}
+                          onClick={() => {
+                            setEditingPasswordUserId(null);
+                            setNewPasswordInput("");
+                          }}
+                        >
+                          İptal
+                        </button>
+                      </div>
+                    ) : (
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            setEditingPasswordUserId(user.id);
+                            setNewPasswordInput("");
+                            setError(null);
+                            setActionMessage(null);
+                          }}
+                        >
+                          Şifre Değiştir
+                        </button>
+                        {!isSelf && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => void handleActiveClick(user.id)}
+                          >
+                            {user.isActive ? "Askıya Al" : "Aktifleştir"}
+                          </button>
+                        )}
+                      </div>
                     )}
                   </td>
                 </tr>
