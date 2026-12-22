@@ -24,6 +24,9 @@ export function LoginView({
   onGatewayUrlChange,
   onAuthenticated,
 }: LoginViewProps) {
+  const [tenantCode, setTenantCode] = useState<string>(
+    () => window.localStorage.getItem("commerce_hub_tenant_code") ?? "",
+  );
   const [username, setUsername] = useState<string>("");
   const [password, setPassword] = useState<string>("");
   const [channel, setChannel] = useState<OtpChannel>("email");
@@ -53,11 +56,13 @@ export function LoginView({
     event.preventDefault();
     setError(null);
 
+    const normalizedTenantCode = tenantCode.trim().toLowerCase();
     const normalizedUsername = username.trim().toLowerCase();
     if (!normalizedUsername || !password) {
       setError("Lütfen kullanıcı adı ve şifrenizi girin.");
       return;
     }
+    window.localStorage.setItem("commerce_hub_tenant_code", normalizedTenantCode);
 
     const trimmedGateway = gatewayUrl.trim().replace(/\/$/, "");
     if (trimmedGateway) {
@@ -66,7 +71,12 @@ export function LoginView({
         const res = await fetch(`${trimmedGateway}/api/v1/auth/otp/request`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ username: normalizedUsername, password, channel }),
+          body: JSON.stringify({
+            ...(normalizedTenantCode ? { tenantCode: normalizedTenantCode } : {}),
+            username: normalizedUsername,
+            password,
+            channel,
+          }),
           signal: AbortSignal.timeout(20000),
         });
         const json = (await res.json()) as {
@@ -161,9 +171,12 @@ export function LoginView({
             session?: {
               sub: string;
               tenantId: string;
+              tenantCode?: string;
+              tenantName?: string;
               username: string;
               fullName: string;
               role: "super_admin" | "staff";
+              isPlatformAdmin?: boolean;
               departments: ManagedUser["departments"];
             };
           };
@@ -178,9 +191,12 @@ export function LoginView({
           {
             id: s.sub,
             tenantId: s.tenantId,
+            ...(s.tenantCode ? { tenantCode: s.tenantCode } : {}),
+            ...(s.tenantName ? { tenantName: s.tenantName } : {}),
             username: s.username,
             fullName: s.fullName,
             role: s.role,
+            ...(s.isPlatformAdmin ? { isPlatformAdmin: true } : {}),
             departments: s.departments,
             isActive: true,
             createdAtIso: new Date().toISOString(),
@@ -225,6 +241,44 @@ export function LoginView({
 
         {step === "credentials" ? (
           <form onSubmit={(e) => void handleStep1Submit(e)} style={{ display: "flex", flexDirection: "column", gap: "13px" }}>
+            {!gatewayUrl.trim() && (
+              <div
+                className="badge badge-warning"
+                style={{
+                  borderRadius: "8px",
+                  padding: "8px 10px",
+                  lineHeight: 1.4,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                }}
+              >
+                <span>Sunucu adresi ayarlı değil (Çevrimdışı Önizleme).</span>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: "3px 8px", fontSize: "11px", flexShrink: 0 }}
+                  onClick={() => setShowServerConfig(true)}
+                >
+                  Sunucu Gir
+                </button>
+              </div>
+            )}
+
+            <div>
+              <label className="field-label" htmlFor="login-tenant-code">Firma Kodu</label>
+              <input
+                id="login-tenant-code"
+                className="input"
+                type="text"
+                autoComplete="organization"
+                value={tenantCode}
+                placeholder="Örn: firma-kodu (tek firmada opsiyonel)"
+                onChange={(e) => setTenantCode(e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ""))}
+              />
+            </div>
+
             <div>
               <label className="field-label" htmlFor="login-username">Kullanıcı Adı</label>
               <input

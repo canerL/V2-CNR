@@ -14,6 +14,7 @@ import { OrdersPage } from "./components/OrdersPage";
 import { ProductsPage } from "./components/ProductsPage";
 import { SettingsPage } from "./components/SettingsPage";
 import { UsersPage } from "./components/UsersPage";
+import { PlatformTenantsPage } from "./components/PlatformTenantsPage";
 import { LoginView } from "./components/LoginView";
 import { IconLogOut, IconMoon, IconPlus, IconSun } from "./components/Icons";
 import {
@@ -58,8 +59,13 @@ const SECTION_META: Record<NavSection, { readonly title: string; readonly subtit
   warehouse: { title: "Depo Yönetimi", subtitle: "Merkezi SKU, raf, mal kabul ve barkodlu sipariş toplama" },
   accounting: { title: "Muhasebe & e-Fatura", subtitle: "Otomatik fatura kesimi ve ERP cari senkronizasyonu" },
   users: { title: "Kullanıcılar & Departman Yetkileri", subtitle: "Yalnızca tam yetkili yönetici kullanıcı ekleyebilir" },
+  platform_tenants: { title: "Firmalar & Lisans Yönetimi", subtitle: "Platform yöneticisi — yeni firma açma, paket, modül ve kullanıcı limiti" },
   settings: { title: "Ayarlar & Güncelleme", subtitle: "Gateway, çoklu firma profilleri ve GitHub Releases" },
 };
+
+const DEFAULT_GATEWAY_URL = (
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DEFAULT_GATEWAY_URL ?? ""
+).trim();
 
 const INITIAL_TENANTS: readonly TenantProfile[] = [
   { id: "tenant_default", code: "default-workspace", displayName: "Varsayılan Çalışma Alanı" },
@@ -108,7 +114,7 @@ export function App() {
   const [orders] = useState<readonly OrderRowView[]>([]);
   const [products] = useState<readonly ProductRowView[]>([]);
   const [gatewayUrl, setGatewayUrl] = useState<string>(
-    () => window.localStorage.getItem(STORAGE_KEYS.gatewayUrl) ?? "",
+    () => window.localStorage.getItem(STORAGE_KEYS.gatewayUrl)?.trim() || DEFAULT_GATEWAY_URL,
   );
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatus>({
     state: "idle",
@@ -258,9 +264,13 @@ export function App() {
   }
 
   const allowedDepartments = currentUser.departments;
-  const effectiveSection: NavSection = allowedDepartments.includes(activeSection)
-    ? activeSection
-    : (allowedDepartments[0] ?? "overview");
+  const isPlatformAdminLive = Boolean(currentUser.isPlatformAdmin && isLiveMode);
+  const effectiveSection: NavSection =
+    activeSection === "platform_tenants" && isPlatformAdminLive
+      ? "platform_tenants"
+      : activeSection !== "platform_tenants" && allowedDepartments.includes(activeSection)
+        ? activeSection
+        : (allowedDepartments[0] ?? "overview");
 
   const tenantChannels = isLiveMode ? channels : channels.filter((c) => c.tenantId === activeTenantId);
   const tenantOrders = orders.filter((o) => o.tenantId === activeTenantId);
@@ -484,6 +494,9 @@ export function App() {
       <Sidebar
         activeSection={effectiveSection}
         allowedDepartments={allowedDepartments}
+        isPlatformAdmin={isPlatformAdminLive}
+        tenantName={currentUser.tenantName}
+        tenantCode={currentUser.tenantCode}
         onSelect={setActiveSection}
         version={version}
         channelCount={tenantChannels.length}
@@ -610,6 +623,13 @@ export function App() {
               onResetPassword={handleResetUserPassword}
               onUpdateUser={handleUpdateUser}
               onRefresh={refreshLiveUsers}
+            />
+          )}
+          {effectiveSection === "platform_tenants" && isPlatformAdminLive && (
+            <PlatformTenantsPage
+              gatewayUrl={gatewayUrl}
+              sessionToken={sessionToken}
+              currentTenantId={currentUser.tenantId}
             />
           )}
           {effectiveSection === "settings" && (

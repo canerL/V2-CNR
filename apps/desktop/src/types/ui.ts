@@ -6,7 +6,7 @@ import type {
   UserAccount,
 } from "@omni-commerce/shared-contracts";
 
-export type NavSection = DepartmentCode;
+export type NavSection = DepartmentCode | "platform_tenants";
 
 export interface TenantProfile {
   readonly id: string;

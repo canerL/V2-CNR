@@ -2,16 +2,22 @@ import { Hono, type Context, type Next } from "hono";
 import { cors } from "hono/cors";
 import {
   CreateChannelConnectionInputSchema,
+  CreatePlatformTenantInputSchema,
   CreateUserInputSchema,
+  DepartmentCodeSchema,
   QueueEventSchema,
   RequestOtpInputSchema,
   ResetUserPasswordInputSchema,
   SessionClaimsSchema,
+  UpdatePlatformTenantInputSchema,
   UpdateUserDepartmentsInputSchema,
   UpdateUserInputSchema,
   VerifyOtpInputSchema,
   type DepartmentCode,
+  type PlatformTenantSummary,
   type SessionClaims,
+  type TenantPlanCode,
+  type TenantStatus,
 } from "@omni-commerce/shared-contracts";
 import {
   createMaskedLogger,
@@ -80,6 +86,72 @@ async function ensureConnectPermissionSchema(db: D1Database): Promise<void> {
     db.prepare(`ALTER TABLE user_department_permissions_new RENAME TO user_department_permissions`),
   ]);
   connectPermSchemaVerified = true;
+}
+
+let saasSchemaVerified = false;
+
+async function ensureSaasPlatformSchema(db: D1Database): Promise<void> {
+  if (saasSchemaVerified) return;
+  const [tenantCols, userCols] = await Promise.all([
+    db.prepare(`PRAGMA table_info(tenants)`).all<{ name: string }>(),
+    db.prepare(`PRAGMA table_info(users)`).all<{ name: string }>(),
+  ]);
+  const tNames = new Set(tenantCols.results.map((r) => r.name));
+  const uNames = new Set(userCols.results.map((r) => r.name));
+  const alters: string[] = [];
+  if (!tNames.has("plan_code")) alters.push(`ALTER TABLE tenants ADD COLUMN plan_code TEXT NOT NULL DEFAULT 'standard'`);
+  if (!tNames.has("license_expires_at")) alters.push(`ALTER TABLE tenants ADD COLUMN license_expires_at TEXT`);
+  if (!tNames.has("max_users")) alters.push(`ALTER TABLE tenants ADD COLUMN max_users INTEGER NOT NULL DEFAULT 10`);
+  if (!tNames.has("enabled_modules_json")) {
+    alters.push(
+      `ALTER TABLE tenants ADD COLUMN enabled_modules_json TEXT NOT NULL DEFAULT '["overview","connect","channels","orders","products","warehouse","accounting","users","settings"]'`,
+    );
+  }
+  if (!tNames.has("notes")) alters.push(`ALTER TABLE tenants ADD COLUMN notes TEXT`);
+  if (!uNames.has("is_platform_admin")) alters.push(`ALTER TABLE users ADD COLUMN is_platform_admin INTEGER NOT NULL DEFAULT 0`);
+  for (const sql of alters) {
+    await db.prepare(sql).run().catch(() => null);
+  }
+
+  const adminCount = await db
+    .prepare(`SELECT COUNT(*) AS cnt FROM users WHERE is_platform_admin = 1`)
+    .first<{ cnt: number }>();
+  if (!adminCount || adminCount.cnt === 0) {
+    await db
+      .prepare(
+        `UPDATE users
+         SET is_platform_admin = 1
+         WHERE id = (
+           SELECT id FROM users WHERE role = 'super_admin' AND is_active = 1 ORDER BY created_at ASC LIMIT 1
+         )`,
+      )
+      .run()
+      .catch(() => null);
+  }
+  saasSchemaVerified = true;
+}
+
+function parseEnabledModules(raw: string | null | undefined): DepartmentCode[] {
+  if (!raw) return [...ALL_SUPER_ADMIN_DEPARTMENTS];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [...ALL_SUPER_ADMIN_DEPARTMENTS];
+    const valid = parsed
+      .map((item) => DepartmentCodeSchema.safeParse(item))
+      .filter((r): r is { success: true; data: DepartmentCode } => r.success)
+      .map((r) => r.data);
+    return valid.length > 0 ? Array.from(new Set(valid)) : [...ALL_SUPER_ADMIN_DEPARTMENTS];
+  } catch {
+    return [...ALL_SUPER_ADMIN_DEPARTMENTS];
+  }
+}
+
+function isTenantLicenseExpired(licenseExpiresAt: string | null | undefined): boolean {
+  const raw = licenseExpiresAt?.trim();
+  if (!raw) return false;
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T23:59:59Z` : raw;
+  const ts = Date.parse(normalized);
+  return Number.isFinite(ts) && ts < Date.now();
 }
 
 const app = new Hono<{ Bindings: GatewayBindings; Variables: GatewayVariables }>();
@@ -200,20 +272,42 @@ async function requireAuth(
 
   const tokenHash = await sha256Hex(rawToken);
   if (c.env.DB) {
+    await ensureSaasPlatformSchema(c.env.DB);
     const sessionRow = await c.env.DB.prepare(
-      `SELECT s.revoked_at, u.is_active
+      `SELECT s.revoked_at, u.is_active, u.is_platform_admin, t.status AS tenant_status, t.license_expires_at
        FROM auth_sessions s
        INNER JOIN users u ON u.id = s.user_id AND u.tenant_id = s.tenant_id
+       INNER JOIN tenants t ON t.id = u.tenant_id
        WHERE s.token_hash = ? AND s.tenant_id = ? LIMIT 1`,
     )
       .bind(tokenHash, parsed.data.tenantId)
-      .first<{ revoked_at: string | null; is_active: number }>();
+      .first<{
+        revoked_at: string | null;
+        is_active: number;
+        is_platform_admin: number;
+        tenant_status: string;
+        license_expires_at: string | null;
+      }>();
 
     if (!sessionRow || sessionRow.revoked_at !== null || sessionRow.is_active !== 1) {
       return c.json(
-        { ok: false, error: { code: "SESSION_REVOKED", message: "Session has been revoked or user is inactive.", retryable: false } },
+        { ok: false, error: { code: "SESSION_REVOKED", message: "Oturum sonlandırılmış veya kullanıcı pasif.", retryable: false } },
         401,
       );
+    }
+    if (sessionRow.is_platform_admin !== 1) {
+      if (sessionRow.tenant_status !== "active") {
+        return c.json(
+          { ok: false, error: { code: "TENANT_SUSPENDED", message: "Firma hesabı askıya alınmış. Platform yöneticisiyle iletişime geçin.", retryable: false } },
+          403,
+        );
+      }
+      if (isTenantLicenseExpired(sessionRow.license_expires_at)) {
+        return c.json(
+          { ok: false, error: { code: "LICENSE_EXPIRED", message: "Firma lisans süresi dolmuş. Platform yöneticisiyle iletişime geçin.", retryable: false } },
+          403,
+        );
+      }
     }
   }
 
@@ -231,6 +325,22 @@ function requireSuperAdmin(
     return Promise.resolve(
       c.json(
         { ok: false, error: { code: "FORBIDDEN", message: "Super admin permission required.", retryable: false } },
+        403,
+      ),
+    );
+  }
+  return next();
+}
+
+function requirePlatformAdmin(
+  c: Context<{ Bindings: GatewayBindings; Variables: GatewayVariables }>,
+  next: Next,
+): Promise<Response | void> {
+  const session = c.get("session");
+  if (!session.isPlatformAdmin) {
+    return Promise.resolve(
+      c.json(
+        { ok: false, error: { code: "FORBIDDEN", message: "Platform yöneticisi yetkisi gereklidir.", retryable: false } },
         403,
       ),
     );
@@ -278,35 +388,98 @@ app.post("/api/v1/auth/otp/request", async (c) => {
     );
   }
 
+  await ensureSaasPlatformSchema(c.env.DB);
+
   const username = parsed.data.username.trim().toLowerCase();
-  const userAllowed = await checkAndIncrementRateLimit(c.env.DB, `user:${username}`);
+  const tenantCode = parsed.data.tenantCode?.trim().toLowerCase() ?? "";
+  const rateKey = tenantCode ? `user:${tenantCode}:${username}` : `user:${username}`;
+  const userAllowed = await checkAndIncrementRateLimit(c.env.DB, rateKey);
   if (!userAllowed) {
-    logger.warn("OTP request rate-limited by username", { username });
+    logger.warn("OTP request rate-limited by username", { username, tenantCode: tenantCode || undefined });
     return c.json(
       { ok: false, error: { code: "RATE_LIMITED", message: "Bu hesap için çok fazla deneme yapıldı. Lütfen 20 saniye sonra tekrar deneyin.", retryable: true } },
       429,
     );
   }
 
-  const userRow = await c.env.DB.prepare(
-    `SELECT id, tenant_id, password_hash, password_salt, email, phone_e164
-     FROM users WHERE LOWER(username) = ? AND is_active = 1 LIMIT 1`,
-  )
-    .bind(username)
-    .first<{
-      id: string;
-      tenant_id: string;
-      password_hash: string;
-      password_salt: string;
-      email: string | null;
-      phone_e164: string | null;
-    }>();
+  type LoginUserRow = {
+    id: string;
+    tenant_id: string;
+    password_hash: string;
+    password_salt: string;
+    email: string | null;
+    phone_e164: string | null;
+    is_platform_admin: number;
+    tenant_status: string;
+    license_expires_at: string | null;
+  };
+
+  let userRow: LoginUserRow | null = null;
+  if (tenantCode) {
+    userRow = await c.env.DB.prepare(
+      `SELECT u.id, u.tenant_id, u.password_hash, u.password_salt, u.email, u.phone_e164, u.is_platform_admin,
+              t.status AS tenant_status, t.license_expires_at
+       FROM users u
+       INNER JOIN tenants t ON t.id = u.tenant_id
+       WHERE LOWER(t.code) = ? AND LOWER(u.username) = ? AND u.is_active = 1
+       LIMIT 1`,
+    )
+      .bind(tenantCode, username)
+      .first<LoginUserRow>();
+  } else {
+    const matches = await c.env.DB.prepare(
+      `SELECT u.id, u.tenant_id, u.password_hash, u.password_salt, u.email, u.phone_e164, u.is_platform_admin,
+              t.status AS tenant_status, t.license_expires_at
+       FROM users u
+       INNER JOIN tenants t ON t.id = u.tenant_id
+       WHERE LOWER(u.username) = ? AND u.is_active = 1
+       LIMIT 2`,
+    )
+      .bind(username)
+      .all<LoginUserRow>();
+    if (matches.results.length > 1) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: "TENANT_CODE_REQUIRED",
+            message: "Birden fazla firmada aynı kullanıcı adı bulunduğu için lütfen Firma Kodu alanını doldurun.",
+            retryable: false,
+          },
+        },
+        400,
+      );
+    }
+    userRow = matches.results[0] ?? null;
+  }
 
   if (!userRow) {
     return c.json(
-      { ok: false, error: { code: "INVALID_CREDENTIALS", message: "Kullanıcı adı veya şifre hatalı.", retryable: false } },
+      {
+        ok: false,
+        error: {
+          code: "INVALID_CREDENTIALS",
+          message: tenantCode ? "Firma kodu, kullanıcı adı veya şifre hatalı." : "Kullanıcı adı veya şifre hatalı.",
+          retryable: false,
+        },
+      },
       401,
     );
+  }
+
+  if (userRow.is_platform_admin !== 1) {
+    if (userRow.tenant_status !== "active") {
+      return c.json(
+        { ok: false, error: { code: "TENANT_SUSPENDED", message: "Firma hesabı askıya alınmış. Platform yöneticisiyle iletişime geçin.", retryable: false } },
+        403,
+      );
+    }
+    if (isTenantLicenseExpired(userRow.license_expires_at)) {
+      return c.json(
+        { ok: false, error: { code: "LICENSE_EXPIRED", message: "Firma lisans süresi dolmuş. Platform yöneticisiyle iletişime geçin.", retryable: false } },
+        403,
+      );
+    }
   }
 
   const passwordValid = await verifyPasswordPbkdf2(
@@ -452,11 +625,31 @@ app.post("/api/v1/auth/otp/verify", async (c) => {
     .bind(new Date().toISOString(), challenge.id)
     .run();
 
+  await ensureSaasPlatformSchema(c.env.DB);
+
   const user = await c.env.DB.prepare(
-    `SELECT id, tenant_id, username, full_name, role FROM users WHERE id = ? AND tenant_id = ? AND is_active = 1 LIMIT 1`,
+    `SELECT u.id, u.tenant_id, u.username, u.full_name, u.role, u.is_platform_admin,
+            t.code AS tenant_code, t.display_name AS tenant_name, t.status AS tenant_status,
+            t.license_expires_at, t.enabled_modules_json
+     FROM users u
+     INNER JOIN tenants t ON t.id = u.tenant_id
+     WHERE u.id = ? AND u.tenant_id = ? AND u.is_active = 1
+     LIMIT 1`,
   )
     .bind(challenge.user_id, challenge.tenant_id)
-    .first<{ id: string; tenant_id: string; username: string; full_name: string; role: "super_admin" | "staff" }>();
+    .first<{
+      id: string;
+      tenant_id: string;
+      username: string;
+      full_name: string;
+      role: "super_admin" | "staff";
+      is_platform_admin: number;
+      tenant_code: string;
+      tenant_name: string;
+      tenant_status: string;
+      license_expires_at: string | null;
+      enabled_modules_json: string | null;
+    }>();
 
   if (!user) {
     return c.json(
@@ -465,24 +658,49 @@ app.post("/api/v1/auth/otp/verify", async (c) => {
     );
   }
 
+  const isPlatformAdmin = user.is_platform_admin === 1;
+  if (!isPlatformAdmin) {
+    if (user.tenant_status !== "active") {
+      return c.json(
+        { ok: false, error: { code: "TENANT_SUSPENDED", message: "Firma hesabı askıya alınmış. Platform yöneticisiyle iletişime geçin.", retryable: false } },
+        403,
+      );
+    }
+    if (isTenantLicenseExpired(user.license_expires_at)) {
+      return c.json(
+        { ok: false, error: { code: "LICENSE_EXPIRED", message: "Firma lisans süresi dolmuş. Platform yöneticisiyle iletişime geçin.", retryable: false } },
+        403,
+      );
+    }
+  }
+
   const permRows = await c.env.DB.prepare(
     `SELECT department_code FROM user_department_permissions WHERE tenant_id = ? AND user_id = ?`,
   )
     .bind(user.tenant_id, user.id)
     .all<{ department_code: DepartmentCode }>();
 
+  const enabledModules = parseEnabledModules(user.enabled_modules_json);
+  const rawDepts: DepartmentCode[] =
+    user.role === "super_admin"
+      ? [...ALL_SUPER_ADMIN_DEPARTMENTS]
+      : permRows.results.map((r) => r.department_code);
+  const effectiveDepartments = isPlatformAdmin
+    ? rawDepts
+    : rawDepts.filter((d) => enabledModules.includes(d));
+
   const nowSec = Math.floor(Date.now() / 1000);
   const expSec = nowSec + 12 * 60 * 60;
   const claims: SessionClaims = {
     sub: user.id,
     tenantId: user.tenant_id,
+    tenantCode: user.tenant_code,
+    tenantName: user.tenant_name,
     username: user.username,
     fullName: user.full_name,
     role: user.role,
-    departments:
-      user.role === "super_admin"
-        ? [...ALL_SUPER_ADMIN_DEPARTMENTS]
-        : permRows.results.map((r) => r.department_code),
+    isPlatformAdmin,
+    departments: effectiveDepartments.length > 0 ? effectiveDepartments : ["overview"],
     iat: nowSec,
     exp: expSec,
   };
@@ -617,6 +835,29 @@ app.post("/api/v1/admin/users", requireAuth, requireSuperAdmin, async (c) => {
     return c.json(
       { ok: false, error: { code: "INVALID_USER_INPUT", message: "Geçersiz kullanıcı bilgileri.", retryable: false } },
       422,
+    );
+  }
+
+  const [tenantLimitRow, userCountRow] = await Promise.all([
+    c.env.DB.prepare(`SELECT max_users FROM tenants WHERE id = ? LIMIT 1`)
+      .bind(session.tenantId)
+      .first<{ max_users: number | null }>(),
+    c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM users WHERE tenant_id = ?`)
+      .bind(session.tenantId)
+      .first<{ cnt: number }>(),
+  ]);
+  const maxUsers = tenantLimitRow?.max_users ?? 10;
+  if (!session.isPlatformAdmin && (userCountRow?.cnt ?? 0) >= maxUsers) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "MAX_USERS_REACHED",
+          message: `Firmanızın kullanıcı limiti (${maxUsers}) doldu. Limit artırımı için platform yöneticisiyle iletişime geçin.`,
+          retryable: false,
+        },
+      },
+      403,
     );
   }
 
@@ -1240,6 +1481,258 @@ app.all("/api/v1/connect/*", requireAuth, requireDepartment("connect"), async (c
       "content-type": upstream.headers.get("content-type") ?? "application/json; charset=utf-8",
     },
   });
+});
+
+/**
+ * Platform Admin Only: List all tenants (companies), plans, license dates, and user counts.
+ */
+app.get("/api/v1/platform/tenants", requireAuth, requirePlatformAdmin, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ ok: false, error: { code: "CONFIG_ERROR", message: "Veritabanı bağlantısı yok.", retryable: false } }, 503);
+  }
+  await ensureSaasPlatformSchema(c.env.DB);
+
+  const rows = await c.env.DB.prepare(
+    `SELECT t.id, t.code, t.display_name, t.tax_number, t.status, t.plan_code,
+            t.license_expires_at, t.max_users, t.enabled_modules_json, t.notes,
+            t.created_at, t.updated_at,
+            (SELECT COUNT(*) FROM users u WHERE u.tenant_id = t.id) AS user_count
+     FROM tenants t
+     ORDER BY t.created_at ASC`,
+  ).all<{
+    id: string;
+    code: string;
+    display_name: string;
+    tax_number: string | null;
+    status: TenantStatus;
+    plan_code: TenantPlanCode;
+    license_expires_at: string | null;
+    max_users: number;
+    enabled_modules_json: string | null;
+    notes: string | null;
+    created_at: string;
+    updated_at: string;
+    user_count: number;
+  }>();
+
+  const data: PlatformTenantSummary[] = rows.results.map((r) => ({
+    id: r.id,
+    code: r.code,
+    displayName: r.display_name,
+    ...(r.tax_number ? { taxNumber: r.tax_number } : {}),
+    status: r.status === "suspended" ? "suspended" : "active",
+    planCode: (["trial", "standard", "pro", "enterprise"].includes(r.plan_code) ? r.plan_code : "standard") as TenantPlanCode,
+    ...(r.license_expires_at ? { licenseExpiresAt: r.license_expires_at } : {}),
+    maxUsers: Number(r.max_users ?? 10),
+    enabledModules: parseEnabledModules(r.enabled_modules_json),
+    ...(r.notes ? { notes: r.notes } : {}),
+    userCount: Number(r.user_count ?? 0),
+    createdAtIso: r.created_at,
+    updatedAtIso: r.updated_at,
+  }));
+
+  return c.json({ ok: true, data });
+});
+
+/**
+ * Platform Admin Only: Create a new tenant (company) and provision its initial super_admin user.
+ */
+app.post("/api/v1/platform/tenants", requireAuth, requirePlatformAdmin, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ ok: false, error: { code: "CONFIG_ERROR", message: "Veritabanı bağlantısı yok.", retryable: false } }, 503);
+  }
+  await Promise.all([ensureSaasPlatformSchema(c.env.DB), ensureConnectPermissionSchema(c.env.DB)]);
+
+  const body: unknown = await c.req.json().catch(() => null);
+  const parsed = CreatePlatformTenantInputSchema.safeParse(body);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]?.message ?? "Geçersiz firma bilgileri.";
+    return c.json({ ok: false, error: { code: "INVALID_TENANT_INPUT", message: firstIssue, retryable: false } }, 422);
+  }
+
+  const d = parsed.data;
+  const normalizedCode = d.code.trim().toLowerCase();
+  const existingTenant = await c.env.DB.prepare(`SELECT id FROM tenants WHERE LOWER(code) = ? LIMIT 1`)
+    .bind(normalizedCode)
+    .first<{ id: string }>();
+  if (existingTenant) {
+    return c.json(
+      { ok: false, error: { code: "TENANT_CODE_EXISTS", message: "Bu firma kodu zaten kullanımda.", retryable: false } },
+      409,
+    );
+  }
+
+  const tenantId = `tenant_${crypto.randomUUID().slice(0, 12)}`;
+  const adminUserId = crypto.randomUUID();
+  const nowIso = new Date().toISOString();
+  const { hashHex, saltHex } = await hashPasswordPbkdf2(d.adminPassword);
+  const enabledModules = Array.from(new Set(d.enabledModules));
+  const session = c.get("session");
+
+  const statements: D1PreparedStatement[] = [
+    c.env.DB.prepare(
+      `INSERT INTO tenants (id, code, display_name, tax_number, status, plan_code, license_expires_at, max_users, enabled_modules_json, notes, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      tenantId,
+      normalizedCode,
+      d.displayName.trim(),
+      d.taxNumber?.trim() || null,
+      d.planCode,
+      d.licenseExpiresAt?.trim() || null,
+      d.maxUsers,
+      JSON.stringify(enabledModules),
+      d.notes?.trim() || null,
+      nowIso,
+      nowIso,
+    ),
+    c.env.DB.prepare(
+      `INSERT INTO users (id, tenant_id, username, password_hash, password_salt, full_name, email, phone_e164, role, is_active, is_platform_admin, created_by_user_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'super_admin', 1, 0, ?, ?, ?)`,
+    ).bind(
+      adminUserId,
+      tenantId,
+      d.adminUsername.trim().toLowerCase(),
+      hashHex,
+      saltHex,
+      d.adminFullName.trim(),
+      d.adminEmail?.trim().toLowerCase() || null,
+      d.adminPhoneE164?.trim() || null,
+      session.sub,
+      nowIso,
+      nowIso,
+    ),
+  ];
+
+  for (const mod of enabledModules) {
+    statements.push(
+      c.env.DB.prepare(
+        `INSERT INTO user_department_permissions (tenant_id, user_id, department_code, granted_by_user_id)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(tenant_id, user_id, department_code) DO NOTHING`,
+      ).bind(tenantId, adminUserId, mod, session.sub),
+    );
+  }
+
+  await c.env.DB.batch(statements);
+
+  const summary: PlatformTenantSummary = {
+    id: tenantId,
+    code: normalizedCode,
+    displayName: d.displayName.trim(),
+    ...(d.taxNumber?.trim() ? { taxNumber: d.taxNumber.trim() } : {}),
+    status: "active",
+    planCode: d.planCode,
+    ...(d.licenseExpiresAt?.trim() ? { licenseExpiresAt: d.licenseExpiresAt.trim() } : {}),
+    maxUsers: d.maxUsers,
+    enabledModules,
+    ...(d.notes?.trim() ? { notes: d.notes.trim() } : {}),
+    userCount: 1,
+    createdAtIso: nowIso,
+    updatedAtIso: nowIso,
+  };
+
+  return c.json({ ok: true, data: summary }, 201);
+});
+
+/**
+ * Platform Admin Only: Update tenant plan, license expiration, status, max users, or enabled modules.
+ */
+app.patch("/api/v1/platform/tenants/:id", requireAuth, requirePlatformAdmin, async (c) => {
+  if (!c.env.DB) {
+    return c.json({ ok: false, error: { code: "CONFIG_ERROR", message: "Veritabanı bağlantısı yok.", retryable: false } }, 503);
+  }
+  await ensureSaasPlatformSchema(c.env.DB);
+
+  const targetTenantId = c.req.param("id");
+  const session = c.get("session");
+  const body: unknown = await c.req.json().catch(() => null);
+  const parsed = UpdatePlatformTenantInputSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ ok: false, error: { code: "INVALID_TENANT_UPDATE", message: "Geçersiz güncelleme verisi.", retryable: false } }, 422);
+  }
+
+  if (targetTenantId === session.tenantId && parsed.data.status === "suspended") {
+    return c.json(
+      { ok: false, error: { code: "CANNOT_SUSPEND_OWN_TENANT", message: "Platform yöneticisinin kendi firması askıya alınamaz.", retryable: false } },
+      400,
+    );
+  }
+
+  const existing = await c.env.DB.prepare(
+    `SELECT id, code, display_name, tax_number, status, plan_code, license_expires_at, max_users, enabled_modules_json, notes, created_at
+     FROM tenants WHERE id = ? LIMIT 1`,
+  )
+    .bind(targetTenantId)
+    .first<{
+      id: string;
+      code: string;
+      display_name: string;
+      tax_number: string | null;
+      status: TenantStatus;
+      plan_code: TenantPlanCode;
+      license_expires_at: string | null;
+      max_users: number;
+      enabled_modules_json: string | null;
+      notes: string | null;
+      created_at: string;
+    }>();
+
+  if (!existing) {
+    return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Firma bulunamadı.", retryable: false } }, 404);
+  }
+
+  const d = parsed.data;
+  const nextDisplayName = d.displayName !== undefined ? d.displayName.trim() : existing.display_name;
+  const nextTaxNumber = d.taxNumber !== undefined ? (d.taxNumber.trim() || null) : existing.tax_number;
+  const nextStatus: TenantStatus = d.status ?? existing.status;
+  const nextPlanCode: TenantPlanCode = d.planCode ?? existing.plan_code;
+  const nextLicenseExpiresAt = d.licenseExpiresAt !== undefined ? (d.licenseExpiresAt.trim() || null) : existing.license_expires_at;
+  const nextMaxUsers = d.maxUsers ?? existing.max_users;
+  const nextModules = d.enabledModules ? Array.from(new Set(d.enabledModules)) : parseEnabledModules(existing.enabled_modules_json);
+  const nextNotes = d.notes !== undefined ? (d.notes.trim() || null) : existing.notes;
+  const nowIso = new Date().toISOString();
+
+  await c.env.DB.prepare(
+    `UPDATE tenants
+     SET display_name = ?, tax_number = ?, status = ?, plan_code = ?, license_expires_at = ?, max_users = ?, enabled_modules_json = ?, notes = ?, updated_at = ?
+     WHERE id = ?`,
+  )
+    .bind(
+      nextDisplayName,
+      nextTaxNumber,
+      nextStatus,
+      nextPlanCode,
+      nextLicenseExpiresAt,
+      nextMaxUsers,
+      JSON.stringify(nextModules),
+      nextNotes,
+      nowIso,
+      targetTenantId,
+    )
+    .run();
+
+  const userCountRow = await c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM users WHERE tenant_id = ?`)
+    .bind(targetTenantId)
+    .first<{ cnt: number }>();
+
+  const summary: PlatformTenantSummary = {
+    id: existing.id,
+    code: existing.code,
+    displayName: nextDisplayName,
+    ...(nextTaxNumber ? { taxNumber: nextTaxNumber } : {}),
+    status: nextStatus,
+    planCode: nextPlanCode,
+    ...(nextLicenseExpiresAt ? { licenseExpiresAt: nextLicenseExpiresAt } : {}),
+    maxUsers: nextMaxUsers,
+    enabledModules: nextModules,
+    ...(nextNotes ? { notes: nextNotes } : {}),
+    userCount: Number(userCountRow?.cnt ?? 0),
+    createdAtIso: existing.created_at,
+    updatedAtIso: nowIso,
+  };
+
+  return c.json({ ok: true, data: summary });
 });
 
 export default app;

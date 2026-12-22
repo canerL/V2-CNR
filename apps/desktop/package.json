@@ -1,6 +1,6 @@
 {
   "name": "@omni-commerce/desktop",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "private": true,
   "description": "White-label desktop client with GitHub Releases auto-update",
   "main": "dist-electron/main.js",
@@ -25,12 +25,14 @@
     "@vitejs/plugin-react": "^4.3.4",
     "electron": "^35.0.0",
     "electron-builder": "^25.1.8",
+    "rcedit": "^5.0.2",
     "typescript": "^5.8.2",
     "vite": "^6.2.0"
   },
   "build": {
     "appId": "com.omnicommerce.desktop",
     "productName": "CONNECT Portal V2",
+    "afterPack": "scripts/embed-win-icon.cjs",
     "directories": {
       "buildResources": "resources",
       "output": "release"

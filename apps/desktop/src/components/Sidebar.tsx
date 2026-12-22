@@ -19,6 +19,9 @@ import {
 interface SidebarProps {
   readonly activeSection: NavSection;
   readonly allowedDepartments: readonly DepartmentCode[];
+  readonly isPlatformAdmin?: boolean;
+  readonly tenantName?: string | undefined;
+  readonly tenantCode?: string | undefined;
   readonly onSelect: (section: NavSection) => void;
   readonly version: string;
   readonly channelCount: number;
@@ -41,12 +44,16 @@ const NAV_ITEMS: ReadonlyArray<{
   { id: "warehouse", label: "Depo", icon: <IconWarehouse /> },
   { id: "accounting", label: "Muhasebe", icon: <IconAccounting /> },
   { id: "users", label: "Kullanıcılar & Yetki", icon: <IconUsers /> },
+  { id: "platform_tenants", label: "Firmalar & Lisans", icon: <IconChannels /> },
   { id: "settings", label: "Ayarlar", icon: <IconSettings /> },
 ];
 
 export function Sidebar({
   activeSection,
   allowedDepartments,
+  isPlatformAdmin = false,
+  tenantName,
+  tenantCode,
   onSelect,
   version,
   channelCount,
@@ -55,7 +62,11 @@ export function Sidebar({
   onCheckUpdates,
   onInstallUpdate,
 }: SidebarProps) {
-  const visibleItems = NAV_ITEMS.filter((item) => allowedDepartments.includes(item.id));
+  const visibleItems = NAV_ITEMS.filter((item) =>
+    item.id === "platform_tenants"
+      ? isPlatformAdmin
+      : allowedDepartments.includes(item.id),
+  );
   const isDownloaded = updateState.status === "downloaded";
   const isAvailable = updateState.status === "available";
   const isChecking = updateState.status === "checking";
@@ -66,9 +77,15 @@ export function Sidebar({
     <aside className="sidebar">
       <div className="brand-block">
         <AppLogoIcon size={36} />
-        <div>
+        <div style={{ minWidth: 0 }}>
           <h1 className="brand-title">CONNECT Portal V2</h1>
-          <p className="brand-sub">Çoklu Firma Otomasyon</p>
+          <p
+            className="brand-sub"
+            title={tenantCode ? `Firma Kodu: ${tenantCode}` : undefined}
+            style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
+          >
+            {tenantName || "Çoklu Firma Otomasyon"}
+          </p>
         </div>
       </div>
 

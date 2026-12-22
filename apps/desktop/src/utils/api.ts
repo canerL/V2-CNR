@@ -3,8 +3,11 @@ import type {
   CatalogModelOverride,
   ConnectOverviewStats,
   CreateChannelConnectionInput,
+  CreatePlatformTenantInput,
   CreateUserInput,
   DepartmentCode,
+  PlatformTenantSummary,
+  UpdatePlatformTenantInput,
   UpdateUserInput,
   UserAccount,
   ErpConnectionSummary,
@@ -815,5 +818,47 @@ export async function apiConnectToggleStorefrontActive(
       body: JSON.stringify(payload),
     },
     25000,
+  );
+}
+
+export async function apiPlatformListTenants(
+  gatewayUrl: string,
+  token: string,
+): Promise<ApiCallResult<readonly PlatformTenantSummary[]>> {
+  return requestGateway<readonly PlatformTenantSummary[]>(gatewayUrl, token, "/api/v1/platform/tenants");
+}
+
+export async function apiPlatformCreateTenant(
+  gatewayUrl: string,
+  token: string,
+  payload: CreatePlatformTenantInput,
+): Promise<ApiCallResult<PlatformTenantSummary>> {
+  return requestGateway<PlatformTenantSummary>(
+    gatewayUrl,
+    token,
+    "/api/v1/platform/tenants",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    20000,
+  );
+}
+
+export async function apiPlatformUpdateTenant(
+  gatewayUrl: string,
+  token: string,
+  tenantId: string,
+  payload: UpdatePlatformTenantInput,
+): Promise<ApiCallResult<PlatformTenantSummary>> {
+  return requestGateway<PlatformTenantSummary>(
+    gatewayUrl,
+    token,
+    `/api/v1/platform/tenants/${encodeURIComponent(tenantId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    },
+    20000,
   );
 }

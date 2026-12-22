@@ -93,6 +93,10 @@ ipcMain.handle("updater:install", () => {
   return { ok: true };
 });
 
+if (process.platform === "win32") {
+  app.setAppUserModelId("com.omnicommerce.desktop");
+}
+
 void app.whenReady().then(() => {
   setupAutoUpdater();
   createMainWindow();
