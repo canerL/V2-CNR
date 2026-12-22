@@ -42,7 +42,7 @@ function createMainWindow(): void {
     minWidth: 1024,
     minHeight: 680,
     title: "CONNECT Portal V2",
-    icon: path.join(__dirname, "../build/icon.ico"),
+    icon: path.join(__dirname, "../resources/icon.ico"),
     backgroundColor: "#f8fafc",
     autoHideMenuBar: true,
     webPreferences: {

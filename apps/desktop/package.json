@@ -1,6 +1,6 @@
 {
   "name": "@omni-commerce/desktop",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "private": true,
   "description": "White-label desktop client with GitHub Releases auto-update",
   "main": "dist-electron/main.js",
@@ -32,17 +32,17 @@
     "appId": "com.omnicommerce.desktop",
     "productName": "CONNECT Portal V2",
     "directories": {
-      "buildResources": "build",
+      "buildResources": "resources",
       "output": "release"
     },
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
-      "build/icon.ico",
-      "build/icon.png"
+      "resources/icon.ico",
+      "resources/icon.png"
     ],
     "win": {
-      "icon": "build/icon.ico",
+      "icon": "resources/icon.ico",
       "signAndEditExecutable": false,
       "target": [
         "nsis",
@@ -55,8 +55,8 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "CONNECT Portal V2",
-      "installerIcon": "build/icon.ico",
-      "uninstallerIcon": "build/icon.ico"
+      "installerIcon": "resources/icon.ico",
+      "uninstallerIcon": "resources/icon.ico"
     },
     "publish": [
       {
