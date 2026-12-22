@@ -907,10 +907,16 @@ app.get("/internal/catalog/model", async (c) => {
   }
 
   try {
+    const legacyKey = groupKey.replace("::", "__");
+    const productPrefix = groupKey.split("::")[0] ?? "";
+    const stdLegacyKey = productPrefix ? `${productPrefix}__STD` : legacyKey;
     const row = await c.env.DB.prepare(
-      `SELECT * FROM catalog_models WHERE tenant_id = ? AND connection_id = ? AND group_key = ? LIMIT 1`,
+      `SELECT * FROM catalog_models
+       WHERE tenant_id = ? AND connection_id = ? AND group_key IN (?, ?, ?)
+       ORDER BY CASE WHEN group_key = ? THEN 0 WHEN group_key = ? THEN 1 ELSE 2 END
+       LIMIT 1`,
     )
-      .bind(tenantId, connectionId, groupKey)
+      .bind(tenantId, connectionId, groupKey, legacyKey, stdLegacyKey, groupKey, legacyKey)
       .first<{
         group_key: string;
         connection_id: string;

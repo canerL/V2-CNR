@@ -14,11 +14,14 @@ import type {
   SaveCatalogModelInput,
   SaveErpConnectionInput,
   SaveStorefrontConnectionInput,
+  StorefrontAssignedFilter,
   StorefrontConnectionSummary,
   StorefrontCustomerGroup,
+  StorefrontLiveProductDetail,
   StorefrontPullCategoriesResult,
   StorefrontPullProductsResult,
   StorefrontPushModelResult,
+  StorefrontRelatedProduct,
 } from "@omni-commerce/shared-contracts";
 import type { ChannelConnectionSummary, ManagedUser } from "../types/ui";
 
@@ -549,6 +552,52 @@ export async function apiConnectPullStorefrontProducts(
   });
 }
 
+export async function apiConnectSetStorefrontDealerGroup(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+  defaultDealerGroupId: string,
+): Promise<ApiCallResult<{ readonly storefront: StorefrontConnectionSummary | null }>> {
+  return requestGateway(gatewayUrl, token, `/api/v1/connect/storefronts/${encodeURIComponent(id)}/dealer-group`, {
+    method: "PATCH",
+    body: JSON.stringify({ defaultDealerGroupId }),
+  });
+}
+
+export async function apiConnectGetLiveStorefrontProduct(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+  externalProductId: string,
+): Promise<ApiCallResult<StorefrontLiveProductDetail>> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/storefronts/${encodeURIComponent(id)}/live-product/${encodeURIComponent(externalProductId)}`,
+    { method: "GET" },
+    25000,
+  );
+}
+
+export async function apiConnectSearchStorefrontProducts(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+  q: string,
+  mode: "prefix" | "search" = "search",
+): Promise<ApiCallResult<readonly StorefrontRelatedProduct[]>> {
+  const params = new URLSearchParams({ q: q.trim(), mode });
+  const res = await requestGateway<{ readonly products: readonly StorefrontRelatedProduct[] }>(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/storefronts/${encodeURIComponent(id)}/search-products?${params.toString()}`,
+    { method: "GET" },
+    20000,
+  );
+  if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
+  return { ok: true, data: res.data?.products ?? [] };
+}
+
 export async function apiConnectPushStorefrontModel(
   gatewayUrl: string,
   token: string,
@@ -561,11 +610,23 @@ export async function apiConnectPushStorefrontModel(
       readonly pushCategories?: boolean;
       readonly pushStockPrices?: boolean;
       readonly pushDealerPrice?: boolean;
+      readonly pushRelated?: boolean;
+      readonly crossRelate?: boolean;
+      readonly pushFilters?: boolean;
     };
+    readonly filterAssignments?: readonly (StorefrontAssignedFilter & {
+      readonly inputType?: "multi" | "single" | "decimal";
+    })[];
   },
 ): Promise<ApiCallResult<StorefrontPushModelResult>> {
-  return requestGateway(gatewayUrl, token, `/api/v1/connect/storefronts/${encodeURIComponent(id)}/push-model`, {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/storefronts/${encodeURIComponent(id)}/push-model`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    30000,
+  );
 }

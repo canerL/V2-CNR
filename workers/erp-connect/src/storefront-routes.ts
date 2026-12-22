@@ -1,8 +1,10 @@
 import { Hono } from "hono";
 import {
   SaveStorefrontConnectionInputSchema,
+  type StorefrontAssignedFilter,
   type StorefrontConnectionSummary,
   type StorefrontCustomerGroup,
+  type StorefrontLiveProductDetail,
   type StorefrontPullCategoriesResult,
   type StorefrontPullProductsResult,
   type StorefrontPushModelResult,
@@ -11,10 +13,17 @@ import { decryptAesGcm, encryptAesGcm } from "@omni-commerce/core-security";
 import {
   normalizeStoreDomain,
   tsoftBatchProductAction,
+  tsoftCrossRelateProduct,
   tsoftFetchAllCategories,
+  tsoftFetchFilterGroupsAndOptions,
+  tsoftFetchProductFilters,
+  tsoftFetchProductImages,
+  tsoftFetchProductRelateds,
   tsoftFetchProductsPage,
+  tsoftFetchSingleProduct,
   tsoftPatchProduct,
   tsoftRequestAccessToken,
+  tsoftSearchProducts,
   tsoftTestConnection,
 } from "./tsoft-v3.js";
 
@@ -55,6 +64,43 @@ interface StorefrontCredentials {
   readonly clientSecret: string;
 }
 
+interface ParsedGroupsMeta {
+  readonly groups: readonly StorefrontCustomerGroup[];
+  readonly defaultDealerGroupId?: string;
+}
+
+function parseCustomerGroupsBlob(raw: string | null | undefined): ParsedGroupsMeta {
+  try {
+    const parsed = JSON.parse(raw || "[]") as
+      | StorefrontCustomerGroup[]
+      | { groups?: StorefrontCustomerGroup[]; defaultDealerGroupId?: string };
+    if (Array.isArray(parsed)) {
+      return { groups: parsed };
+    }
+    const groups = Array.isArray(parsed?.groups) ? parsed.groups : [];
+    const defaultDealerGroupId =
+      typeof parsed?.defaultDealerGroupId === "string" && parsed.defaultDealerGroupId.trim()
+        ? parsed.defaultDealerGroupId.trim()
+        : undefined;
+    return {
+      groups,
+      ...(defaultDealerGroupId ? { defaultDealerGroupId } : {}),
+    };
+  } catch {
+    return { groups: [] };
+  }
+}
+
+function serializeCustomerGroupsBlob(
+  groups: readonly StorefrontCustomerGroup[],
+  defaultDealerGroupId?: string,
+): string {
+  return JSON.stringify({
+    groups,
+    ...(defaultDealerGroupId ? { defaultDealerGroupId } : {}),
+  });
+}
+
 async function sealSecret(plaintext: string, encryptionKey: string): Promise<string> {
   const enc = await encryptAesGcm(plaintext, encryptionKey);
   return JSON.stringify(enc);
@@ -88,12 +134,7 @@ async function toStorefrontSummary(
   } catch {
     clientIdMasked = "****";
   }
-  let customerGroups: StorefrontCustomerGroup[] = [];
-  try {
-    customerGroups = JSON.parse(row.customer_groups_json || "[]") as StorefrontCustomerGroup[];
-  } catch {
-    customerGroups = [];
-  }
+  const { groups, defaultDealerGroupId } = parseCustomerGroupsBlob(row.customer_groups_json);
   return {
     id: row.id,
     tenantId: row.tenant_id,
@@ -103,7 +144,8 @@ async function toStorefrontSummary(
     storeDomain: row.store_domain,
     apiVersion: row.api_version,
     clientIdMasked,
-    customerGroups,
+    customerGroups: groups,
+    ...(defaultDealerGroupId ? { defaultDealerGroupId } : {}),
     isEnabled: row.is_enabled === 1,
     ...(row.last_sync_at ? { lastSyncAt: row.last_sync_at } : {}),
     ...(row.last_sync_status ? { lastSyncStatus: row.last_sync_status } : {}),
@@ -256,6 +298,35 @@ storefrontRoutes.post("/", async (c) => {
   return c.json({ ok: true, data: { storefront: summary } }, 201);
 });
 
+storefrontRoutes.patch("/:id/dealer-group", async (c) => {
+  if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
+    return c.json({ ok: false, error: { code: "CONFIG_ERROR", message: "DB veya anahtar eksik.", retryable: false } }, 503);
+  }
+  const tenantId = c.get("tenantId");
+  const id = c.req.param("id");
+  const body = (await c.req.json().catch(() => null)) as { defaultDealerGroupId?: string } | null;
+  const row = await c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
+    .bind(tenantId, id)
+    .first<StorefrontDbRow>();
+  if (!row) {
+    return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Mağaza bağlantısı bulunamadı.", retryable: false } }, 404);
+  }
+  const existing = parseCustomerGroupsBlob(row.customer_groups_json);
+  const nextDefault = body?.defaultDealerGroupId?.trim() || undefined;
+  const serialized = serializeCustomerGroupsBlob(existing.groups, nextDefault);
+  const nowIso = new Date().toISOString();
+  await c.env.DB.prepare(
+    `UPDATE storefront_connections SET customer_groups_json = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+  )
+    .bind(serialized, nowIso, tenantId, id)
+    .run();
+  const updated = await c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
+    .bind(tenantId, id)
+    .first<StorefrontDbRow>();
+  const summary = updated ? await toStorefrontSummary(updated, c.env.ENCRYPTION_KEY) : null;
+  return c.json({ ok: true, data: { storefront: summary } });
+});
+
 storefrontRoutes.delete("/:id", async (c) => {
   if (!c.env.DB) {
     return c.json({ ok: false, error: { code: "DB_UNAVAILABLE", message: "DB yok.", retryable: true } }, 503);
@@ -281,6 +352,7 @@ storefrontRoutes.post("/:id/test", async (c) => {
   try {
     const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, row, true);
     const result = await tsoftTestConnection(row.store_domain, row.api_version, token);
+    const prevMeta = parseCustomerGroupsBlob(row.customer_groups_json);
     const nowIso = new Date().toISOString();
     const message = `T-Soft Admin API v3 bağlantısı başarılı (${result.totalProducts} ürün, ${result.customerGroups.length} müşteri grubu bulundu).`;
     await c.env.DB.prepare(
@@ -288,7 +360,14 @@ storefrontRoutes.post("/:id/test", async (c) => {
        SET customer_groups_json = ?, last_sync_at = ?, last_sync_status = 'ok', last_sync_message = ?, updated_at = ?
        WHERE tenant_id = ? AND id = ?`,
     )
-      .bind(JSON.stringify(result.customerGroups), nowIso, message, nowIso, tenantId, id)
+      .bind(
+        serializeCustomerGroupsBlob(result.customerGroups, prevMeta.defaultDealerGroupId),
+        nowIso,
+        message,
+        nowIso,
+        tenantId,
+        id,
+      )
       .run();
     return c.json({
       ok: true,
@@ -301,6 +380,84 @@ storefrontRoutes.post("/:id/test", async (c) => {
   } catch (err) {
     const msg = err instanceof Error ? err.message : "T-Soft bağlantı testi başarısız.";
     return c.json({ ok: false, error: { code: "TSOFT_TEST_FAILED", message: msg, retryable: true } }, 502);
+  }
+});
+
+storefrontRoutes.get("/:id/live-product/:externalProductId", async (c) => {
+  if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
+    return c.json({ ok: false, error: { code: "CONFIG_ERROR", message: "DB veya anahtar eksik.", retryable: false } }, 503);
+  }
+  const tenantId = c.get("tenantId");
+  const id = c.req.param("id");
+  const externalProductId = c.req.param("externalProductId").trim();
+  const row = await c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
+    .bind(tenantId, id)
+    .first<StorefrontDbRow>();
+  if (!row) {
+    return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Mağaza bağlantısı bulunamadı.", retryable: false } }, 404);
+  }
+
+  try {
+    const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, row);
+    const [singleProduct, productImages, relatedProducts, filterGroups, assignedFilters] = await Promise.all([
+      tsoftFetchSingleProduct(row.store_domain, row.api_version, token, externalProductId).catch(() => null),
+      tsoftFetchProductImages(row.store_domain, row.api_version, token, externalProductId),
+      tsoftFetchProductRelateds(row.store_domain, row.api_version, token, externalProductId),
+      tsoftFetchFilterGroupsAndOptions(row.store_domain, row.api_version, token),
+      tsoftFetchProductFilters(row.store_domain, row.api_version, token, externalProductId),
+    ]);
+
+    const mergedImages =
+      productImages.length > 0 ? productImages : (singleProduct?.images ?? []);
+
+    const detail: StorefrontLiveProductDetail = {
+      externalProductId,
+      name: singleProduct?.name ?? "",
+      productCode: singleProduct?.productCode ?? "",
+      descriptionHtml: singleProduct?.descriptionHtml ?? "",
+      visibility: singleProduct?.visibility ?? true,
+      seoTitle: singleProduct?.seoTitle ?? "",
+      seoDescription: singleProduct?.seoDescription ?? "",
+      slug: singleProduct?.slug ?? "",
+      images: mergedImages,
+      relatedProducts,
+      filterGroups,
+      assignedFilters,
+    };
+
+    return c.json({ ok: true, data: detail });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Canlı mağaza ürün bilgisi okunamadı.";
+    return c.json({ ok: false, error: { code: "TSOFT_LIVE_PRODUCT_FAILED", message: msg, retryable: true } }, 502);
+  }
+});
+
+storefrontRoutes.get("/:id/search-products", async (c) => {
+  if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
+    return c.json({ ok: false, error: { code: "CONFIG_ERROR", message: "DB veya anahtar eksik.", retryable: false } }, 503);
+  }
+  const tenantId = c.get("tenantId");
+  const id = c.req.param("id");
+  const q = c.req.query("q")?.trim() ?? "";
+  const mode = c.req.query("mode")?.trim() ?? "search";
+  if (!q) {
+    return c.json({ ok: true, data: { products: [] } });
+  }
+  const row = await c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
+    .bind(tenantId, id)
+    .first<StorefrontDbRow>();
+  if (!row) {
+    return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Mağaza bağlantısı bulunamadı.", retryable: false } }, 404);
+  }
+  try {
+    const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, row);
+    const searchFields =
+      mode === "prefix" ? "productCode,catalogCode,name" : "name,productCode,catalogCode,barcode";
+    const products = await tsoftSearchProducts(row.store_domain, row.api_version, token, q, searchFields);
+    return c.json({ ok: true, data: { products } });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Mağaza ürün araması başarısız.";
+    return c.json({ ok: false, error: { code: "TSOFT_SEARCH_FAILED", message: msg, retryable: true } }, 502);
   }
 });
 
@@ -504,7 +661,13 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
                external_product_id = excluded.external_product_id,
                external_product_code = excluded.external_product_code,
                external_synced_at = excluded.external_synced_at,
-               updated_at = excluded.updated_at`,
+               updated_at = excluded.updated_at
+             WHERE NOT (
+               catalog_models.is_published = 1
+               AND catalog_models.external_product_id != ''
+               AND catalog_models.external_product_id != excluded.external_product_id
+               AND excluded.is_published = 0
+             )`,
           ).bind(
             tenantId,
             row.erp_connection_id,
@@ -581,7 +744,11 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
       pushCategories?: boolean;
       pushStockPrices?: boolean;
       pushDealerPrice?: boolean;
+      pushRelated?: boolean;
+      crossRelate?: boolean;
+      pushFilters?: boolean;
     };
+    filterAssignments?: readonly (StorefrontAssignedFilter & { inputType?: "multi" | "single" | "decimal" })[];
   } | null;
 
   if (!body?.connectionId || !body.groupKey) {
@@ -596,6 +763,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
       .bind(tenantId, body.connectionId, body.groupKey)
       .first<{
         custom_title: string;
+        description_html: string;
         is_published: number;
         dealer_active: number;
         dealer_group_code: string;
@@ -604,6 +772,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         seo_title: string;
         seo_description: string;
         seo_slug: string;
+        related_codes_json: string;
         external_product_id?: string;
       }>(),
   ]);
@@ -641,6 +810,28 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
     if (body.flags?.pushCategories && catRow.primary_category_id && /^\d+$/.test(catRow.primary_category_id)) {
       patchAttrs.categoryId = Number(catRow.primary_category_id);
     }
+
+    let numericRelatedIds: number[] = [];
+    if (body.flags?.pushRelated) {
+      let rawIds: string[] = [];
+      try {
+        rawIds = JSON.parse(catRow.related_codes_json || "[]") as string[];
+      } catch {
+        rawIds = [];
+      }
+      const seen = new Set<number>();
+      const selfNum = Number(externalId);
+      for (const r of rawIds) {
+        const s = String(r).trim();
+        if (!/^\d+$/.test(s)) continue;
+        const n = Number(s);
+        if (n === selfNum || seen.has(n)) continue;
+        seen.add(n);
+        numericRelatedIds.push(n);
+      }
+      patchAttrs.relatedProductIds = numericRelatedIds;
+    }
+
     if (body.flags?.pushStockPrices) {
       const erpAgg = await c.env.DB.prepare(
         `SELECT SUM(stock_quantity) AS total_stock, MAX(site_list_minor) AS list_m, MAX(site_sale_minor) AS sale_m
@@ -657,7 +848,56 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
 
     if (Object.keys(patchAttrs).length > 0) {
       await tsoftPatchProduct(sfRow.store_domain, sfRow.api_version, token, externalId, patchAttrs);
-      actionsApplied.push("Ürün bilgileri/durum güncellendi");
+      actionsApplied.push(body.flags?.pushRelated ? "Ürün bilgileri & ilişkili ürünler güncellendi" : "Ürün bilgileri/durum güncellendi");
+    }
+
+    if (body.flags?.pushRelated && body.flags?.crossRelate && numericRelatedIds.length > 0) {
+      await tsoftCrossRelateProduct(sfRow.store_domain, sfRow.api_version, token, externalId, "related");
+      actionsApplied.push("İlişkili ürünler çapraz (karşılıklı) bağlandı");
+    }
+
+    if (body.flags?.pushFilters && Array.isArray(body.filterAssignments) && body.filterAssignments.length > 0) {
+      let appliedFilterGroups = 0;
+      for (const fa of body.filterAssignments) {
+        if (!/^\d+$/.test(fa.groupId)) continue;
+        const groupId = Number(fa.groupId);
+        const numericOpts = fa.optionIds
+          .filter((o: string) => /^\d+$/.test(o))
+          .map((o: string) => Number(o));
+        if (numericOpts.length === 0 && !fa.decimalValue) {
+          await tsoftBatchProductAction(sfRow.store_domain, sfRow.api_version, token, externalId, "filterAssignment", {
+            type: "remove",
+            groupId,
+          });
+          appliedFilterGroups += 1;
+          continue;
+        }
+        if (fa.inputType === "decimal" && fa.decimalValue) {
+          await tsoftBatchProductAction(sfRow.store_domain, sfRow.api_version, token, externalId, "filterAssignment", {
+            type: "add",
+            groupId,
+            decimalValue: Number(fa.decimalValue),
+          });
+          appliedFilterGroups += 1;
+        } else if (fa.inputType === "single" && numericOpts[0] !== undefined) {
+          await tsoftBatchProductAction(sfRow.store_domain, sfRow.api_version, token, externalId, "filterAssignment", {
+            type: "add",
+            groupId,
+            single: numericOpts[0],
+          });
+          appliedFilterGroups += 1;
+        } else if (numericOpts.length > 0) {
+          await tsoftBatchProductAction(sfRow.store_domain, sfRow.api_version, token, externalId, "filterAssignment", {
+            type: "add",
+            groupId,
+            multi: numericOpts,
+          });
+          appliedFilterGroups += 1;
+        }
+      }
+      if (appliedFilterGroups > 0) {
+        actionsApplied.push(`${appliedFilterGroups} filtre grubu gönderildi`);
+      }
     }
 
     if (body.flags?.pushDealerPrice && /^\d+$/.test(catRow.dealer_group_code)) {

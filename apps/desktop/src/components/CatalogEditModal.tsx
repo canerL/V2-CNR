@@ -1,17 +1,23 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import type {
   CatalogCategoryNode,
   CatalogFilterItem,
   CatalogImageItem,
   ErpGroupedModelRow,
+  StorefrontAssignedFilter,
   StorefrontConnectionSummary,
+  StorefrontCustomerGroup,
+  StorefrontFilterGroup,
+  StorefrontRelatedProduct,
 } from "@omni-commerce/shared-contracts";
 import {
   apiConnectGetCatalogModel,
+  apiConnectGetLiveStorefrontProduct,
   apiConnectListCategories,
   apiConnectPushStorefrontModel,
   apiConnectSaveCatalogModel,
   apiConnectSaveCategory,
+  apiConnectSearchStorefrontProducts,
   apiConnectSuggestCategories,
 } from "../utils/api";
 
@@ -32,6 +38,33 @@ interface SuggestedCategory {
   readonly reason: string;
 }
 
+function resolveDealerGroupsForModal(
+  storefront: StorefrontConnectionSummary | undefined,
+): readonly StorefrontCustomerGroup[] {
+  if (!storefront || storefront.customerGroups.length === 0) return [];
+  if (storefront.defaultDealerGroupId) {
+    const exact = storefront.customerGroups.find((g) => g.id === storefront.defaultDealerGroupId);
+    if (exact) return [exact];
+  }
+  const dealerMatches = storefront.customerGroups.filter((g) =>
+    g.name.toLocaleLowerCase("tr").includes("bayi"),
+  );
+  if (dealerMatches.length === 1) return dealerMatches;
+  if (dealerMatches.length > 1) {
+    // Prefer the most specific / newest dealer group (e.g. "Bayi Yeni" over generic "Bayi")
+    const specific = [...dealerMatches].sort((a, b) => Number(b.id) - Number(a.id))[0];
+    return specific ? [specific] : dealerMatches;
+  }
+  return storefront.customerGroups;
+}
+
+function isUsableLocalDescription(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (/^\d{1,6}$/.test(trimmed)) return false;
+  return true;
+}
+
 export function CatalogEditModal({
   gatewayUrl,
   sessionToken,
@@ -41,8 +74,10 @@ export function CatalogEditModal({
   onSaved,
 }: CatalogEditModalProps) {
   const [loading, setLoading] = useState<boolean>(true);
+  const [liveLoading, setLiveLoading] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
   const [customTitle, setCustomTitle] = useState<string>(model.customTitle || model.productName || model.productCode);
   const [desi, setDesi] = useState<number>(0);
@@ -73,29 +108,82 @@ export function CatalogEditModal({
   const [seoDescription, setSeoDescription] = useState<string>("");
   const [seoSlug, setSeoSlug] = useState<string>("");
 
+  // Related Products (rich cards + search + auto-match)
   const [relatedOpen, setRelatedOpen] = useState<boolean>(false);
-  const [relatedCodes, setRelatedCodes] = useState<readonly string[]>([]);
-  const [relatedInput, setRelatedInput] = useState<string>("");
+  const [relatedItems, setRelatedItems] = useState<readonly StorefrontRelatedProduct[]>([]);
+  const [relatedSearchQuery, setRelatedSearchQuery] = useState<string>("");
+  const [relatedSearchResults, setRelatedSearchResults] = useState<readonly StorefrontRelatedProduct[]>([]);
+  const [searchingRelated, setSearchingRelated] = useState<boolean>(false);
+  const [pushRelated, setPushRelated] = useState<boolean>(false);
+  const [crossRelate, setCrossRelate] = useState<boolean>(true);
 
+  // T-Soft Product Filters
   const [filtersOpen, setFiltersOpen] = useState<boolean>(false);
   const [filters, setFilters] = useState<readonly CatalogFilterItem[]>([]);
   const [filterKeyInput, setFilterKeyInput] = useState<string>("");
   const [filterValInput, setFilterValInput] = useState<string>("");
+  const [tsoftFilterGroups, setTsoftFilterGroups] = useState<readonly StorefrontFilterGroup[]>([]);
+  const [assignedFiltersMap, setAssignedFiltersMap] = useState<Record<string, readonly string[]>>({});
+  const [filterGroupSearch, setFilterGroupSearch] = useState<Record<string, string>>({});
+  const [onlySelectedFilterGroups, setOnlySelectedFilterGroups] = useState<boolean>(false);
+  const [pushFilters, setPushFilters] = useState<boolean>(false);
 
-  // Dealer / Special Group Price
-  const [dealerGroupCode, setDealerGroupCode] = useState<string>("T9");
+  // Dealer / Special Group Price (filtered to single configured dealer group)
+  const visibleDealerGroups = useMemo(() => resolveDealerGroupsForModal(storefront), [storefront]);
+  const defaultDealerId = visibleDealerGroups[0]?.id ?? "";
+  const [dealerGroupCode, setDealerGroupCode] = useState<string>(defaultDealerId);
   const [dealerPriceText, setDealerPriceText] = useState<string>("");
   const [dealerActive, setDealerActive] = useState<boolean>(model.dealerActive);
 
-  // Outbox Push Flags (ready for Phase 2B storefront connectors)
+  // Outbox / Storefront Push Flags
   const [pushImages, setPushImages] = useState<boolean>(false);
   const [pushCategories, setPushCategories] = useState<boolean>(false);
   const [pushStockPrices, setPushStockPrices] = useState<boolean>(false);
   const [pushDealerPrice, setPushDealerPrice] = useState<boolean>(false);
 
+  const hydrateLiveStorefront = useCallback(async () => {
+    if (!storefront || !model.externalProductId) return;
+    setLiveLoading(true);
+    try {
+      const liveRes = await apiConnectGetLiveStorefrontProduct(
+        gatewayUrl,
+        sessionToken,
+        storefront.id,
+        model.externalProductId,
+      );
+      if (!liveRes.ok || !liveRes.data) return;
+      const live = liveRes.data;
+
+      if (live.descriptionHtml && isUsableLocalDescription(live.descriptionHtml)) {
+        setDescriptionHtml(live.descriptionHtml);
+      }
+      if (live.images.length > 0) {
+        setImages(live.images);
+      }
+      if (live.seoTitle) setSeoTitle((prev) => prev || live.seoTitle);
+      if (live.seoDescription) setSeoDescription((prev) => prev || live.seoDescription);
+      if (live.slug) setSeoSlug((prev) => prev || live.slug);
+
+      if (live.relatedProducts.length > 0) {
+        setRelatedItems(live.relatedProducts);
+      }
+      if (live.filterGroups.length > 0) {
+        setTsoftFilterGroups(live.filterGroups);
+      }
+      const nextMap: Record<string, readonly string[]> = {};
+      for (const af of live.assignedFilters) {
+        nextMap[af.groupId] = af.optionIds;
+      }
+      setAssignedFiltersMap(nextMap);
+    } finally {
+      setLiveLoading(false);
+    }
+  }, [gatewayUrl, model.externalProductId, sessionToken, storefront]);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
+    setInfoMsg(null);
     try {
       const [ovRes, catRes] = await Promise.all([
         apiConnectGetCatalogModel(gatewayUrl, sessionToken, model.connectionId, model.groupKey),
@@ -111,16 +199,31 @@ export function CatalogEditModal({
         setCustomTitle(ov.customTitle || model.productName || model.productCode);
         setDesi(ov.desi);
         setIsPublished(ov.isPublished);
-        setDescriptionHtml(ov.descriptionHtml);
+        setDescriptionHtml(isUsableLocalDescription(ov.descriptionHtml) ? ov.descriptionHtml : "");
         setImages(ov.images);
         setSelectedCategoryIds(ov.categoryIds);
         setPrimaryCategoryId(ov.primaryCategoryId);
         setSeoTitle(ov.seoTitle);
         setSeoDescription(ov.seoDescription);
         setSeoSlug(ov.seoSlug);
-        setRelatedCodes(ov.relatedCodes);
+        setRelatedItems(
+          ov.relatedCodes
+            .filter((code) => code !== model.externalProductId)
+            .map((code) => ({
+              id: code,
+              name: `Ürün #${code}`,
+              productCode: "",
+              stock: 0,
+            })),
+        );
         setFilters(ov.filters);
-        setDealerGroupCode(ov.dealerGroupCode || "T9");
+        const resolvedDealer =
+          visibleDealerGroups.length === 1
+            ? visibleDealerGroups[0]!.id
+            : ov.dealerGroupCode && visibleDealerGroups.some((g) => g.id === ov.dealerGroupCode)
+              ? ov.dealerGroupCode
+              : defaultDealerId || ov.dealerGroupCode || "";
+        setDealerGroupCode(resolvedDealer);
         setDealerActive(ov.dealerActive);
         setDealerPriceText(ov.dealerPriceMinor > 0 ? (ov.dealerPriceMinor / 100).toFixed(2) : "");
       } else if (!ovRes.ok) {
@@ -129,11 +232,21 @@ export function CatalogEditModal({
     } finally {
       setLoading(false);
     }
-  }, [gatewayUrl, model.connectionId, model.groupKey, model.productCode, model.productName, sessionToken]);
+  }, [
+    defaultDealerId,
+    gatewayUrl,
+    model.connectionId,
+    model.externalProductId,
+    model.groupKey,
+    model.productCode,
+    model.productName,
+    sessionToken,
+    visibleDealerGroups,
+  ]);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    void loadData().then(() => hydrateLiveStorefront());
+  }, [loadData, hydrateLiveStorefront]);
 
   useEffect(() => {
     if (!showHtmlSource && editorRef.current && editorRef.current.innerHTML !== descriptionHtml) {
@@ -294,11 +407,103 @@ export function CatalogEditModal({
     setDealerPriceText(exVat.toFixed(2));
   }
 
-  function addRelatedCode(): void {
-    const code = relatedInput.trim();
-    if (!code || relatedCodes.includes(code)) return;
-    setRelatedCodes((prev) => [...prev, code]);
-    setRelatedInput("");
+  async function handleAutoMatchSameModel(): Promise<void> {
+    if (!storefront) {
+      setErrorMsg("Otomatik eşleştirme için bağlı bir T-Soft mağazası gereklidir.");
+      return;
+    }
+    const baseCode = model.productCode.trim();
+    if (!baseCode) {
+      setErrorMsg("Bu kaydın model kodu boş.");
+      return;
+    }
+    setSearchingRelated(true);
+    setErrorMsg(null);
+    setInfoMsg(null);
+    try {
+      const res = await apiConnectSearchStorefrontProducts(gatewayUrl, sessionToken, storefront.id, baseCode, "prefix");
+      if (!res.ok || !res.data) {
+        setErrorMsg(res.errorMessage ?? "Aynı modelin diğer renkleri aranamadı.");
+        return;
+      }
+      const candidates = res.data.filter((p) => p.id !== model.externalProductId);
+      if (candidates.length === 0) {
+        setInfoMsg(`"${baseCode}" koduna bağlı başka renk/ürün bulunamadı.`);
+        return;
+      }
+      let addedCount = 0;
+      setRelatedItems((prev) => {
+        const existing = new Set(prev.map((x) => x.id));
+        const next = [...prev];
+        for (const cand of candidates) {
+          if (!existing.has(cand.id)) {
+            next.push(cand);
+            existing.add(cand.id);
+            addedCount += 1;
+          }
+        }
+        return next;
+      });
+      setPushRelated(true);
+      setInfoMsg(
+        addedCount > 0
+          ? `"${baseCode}" modeline ait ${addedCount} kardeş renk ilişkili ürünlere eklendi.`
+          : `"${baseCode}" modelinin tüm kardeş renkleri (${candidates.length}) zaten listede.`,
+      );
+    } finally {
+      setSearchingRelated(false);
+    }
+  }
+
+  async function handleSearchRelatedProducts(): Promise<void> {
+    const q = relatedSearchQuery.trim();
+    if (!q) return;
+    if (!storefront) {
+      if (!relatedItems.some((r) => r.id === q)) {
+        setRelatedItems((prev) => [...prev, { id: q, name: `Ürün #${q}`, productCode: q, stock: 0 }]);
+        setRelatedSearchQuery("");
+      }
+      return;
+    }
+    setSearchingRelated(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiConnectSearchStorefrontProducts(gatewayUrl, sessionToken, storefront.id, q, "search");
+      if (!res.ok || !res.data) {
+        setErrorMsg(res.errorMessage ?? "Ürün araması başarısız.");
+        return;
+      }
+      setRelatedSearchResults(res.data.filter((p) => p.id !== model.externalProductId));
+    } finally {
+      setSearchingRelated(false);
+    }
+  }
+
+  function addRelatedProduct(prod: StorefrontRelatedProduct): void {
+    if (prod.id === model.externalProductId) return;
+    setRelatedItems((prev) => {
+      if (prev.some((x) => x.id === prod.id)) return prev;
+      return [...prev, prod];
+    });
+    setPushRelated(true);
+  }
+
+  function removeRelatedProduct(prodId: string): void {
+    setRelatedItems((prev) => prev.filter((x) => x.id !== prodId));
+    setPushRelated(true);
+  }
+
+  function toggleFilterOption(group: StorefrontFilterGroup, optionId: string): void {
+    setAssignedFiltersMap((prev) => {
+      const current = prev[group.id] ?? [];
+      if (group.inputType === "single") {
+        const next = current.includes(optionId) ? [] : [optionId];
+        return { ...prev, [group.id]: next };
+      }
+      const next = current.includes(optionId) ? current.filter((id) => id !== optionId) : [...current, optionId];
+      return { ...prev, [group.id]: next };
+    });
+    setPushFilters(true);
   }
 
   function addFilterItem(): void {
@@ -310,12 +515,33 @@ export function CatalogEditModal({
     setFilterValInput("");
   }
 
+  const totalSelectedFilterOptions = useMemo(() => {
+    if (tsoftFilterGroups.length === 0) return filters.length;
+    return Object.values(assignedFiltersMap).reduce((sum, list) => sum + list.length, 0);
+  }, [assignedFiltersMap, filters.length, tsoftFilterGroups.length]);
+
   async function handleSave(): Promise<void> {
     setSaving(true);
     setErrorMsg(null);
     try {
       const parsedDealer = Number.parseFloat(dealerPriceText.replace(",", "."));
       const dealerPriceMinor = Number.isFinite(parsedDealer) && parsedDealer > 0 ? Math.round(parsedDealer * 100) : 0;
+
+      // Mirror T-Soft filter selections into local CatalogFilterItem list for offline reference
+      const localFilters: CatalogFilterItem[] =
+        tsoftFilterGroups.length > 0
+          ? tsoftFilterGroups.flatMap((g) => {
+              const selIds = assignedFiltersMap[g.id] ?? [];
+              return selIds
+                .map((optId) => {
+                  const opt = g.options.find((o) => o.id === optId);
+                  return opt ? { key: g.name, value: opt.name } : null;
+                })
+                .filter((x): x is CatalogFilterItem => x !== null);
+            })
+          : [...filters];
+
+      const relatedIds = relatedItems.map((r) => r.id);
 
       const res = await apiConnectSaveCatalogModel(gatewayUrl, sessionToken, {
         connectionId: model.connectionId,
@@ -327,7 +553,7 @@ export function CatalogEditModal({
         desi: Number.isFinite(desi) && desi >= 0 ? desi : 0,
         isPublished,
         dealerActive,
-        dealerGroupCode: dealerGroupCode.trim() || "T9",
+        dealerGroupCode: dealerGroupCode.trim() || defaultDealerId || "",
         dealerPriceMinor,
         images: [...images],
         categoryIds: [...selectedCategoryIds],
@@ -335,8 +561,8 @@ export function CatalogEditModal({
         seoTitle: seoTitle.trim(),
         seoDescription: seoDescription.trim(),
         seoSlug: seoSlug.trim(),
-        relatedCodes: [...relatedCodes],
-        filters: [...filters],
+        relatedCodes: relatedIds,
+        filters: localFilters,
         queueOutboxFlags: {
           pushActive: isPublished,
           pushImages,
@@ -355,11 +581,25 @@ export function CatalogEditModal({
         ? `"${customTitle.trim() || model.productCode}" yerel kataloğa kaydedildi ve gönderim kuyruğuna eklendi.`
         : `"${customTitle.trim() || model.productCode}" yerel kataloğa kaydedildi.`;
 
-      if (
-        storefront &&
-        model.externalProductId &&
-        (pushCategories || pushStockPrices || pushDealerPrice || isPublished !== model.isPublished)
-      ) {
+      const shouldPushToStorefront =
+        Boolean(storefront && model.externalProductId) &&
+        (pushCategories ||
+          pushStockPrices ||
+          pushDealerPrice ||
+          pushRelated ||
+          pushFilters ||
+          isPublished !== model.isPublished);
+
+      if (shouldPushToStorefront && storefront && model.externalProductId) {
+        const filterAssignments: (StorefrontAssignedFilter & { inputType?: "multi" | "single" | "decimal" })[] =
+          pushFilters
+            ? tsoftFilterGroups.map((g) => ({
+                groupId: g.id,
+                optionIds: assignedFiltersMap[g.id] ?? [],
+                inputType: g.inputType,
+              }))
+            : [];
+
         const pushRes = await apiConnectPushStorefrontModel(gatewayUrl, sessionToken, storefront.id, {
           connectionId: model.connectionId,
           groupKey: model.groupKey,
@@ -368,7 +608,11 @@ export function CatalogEditModal({
             pushCategories,
             pushStockPrices,
             pushDealerPrice,
+            pushRelated,
+            crossRelate: pushRelated && crossRelate,
+            pushFilters,
           },
+          ...(filterAssignments.length > 0 ? { filterAssignments } : {}),
         });
         if (pushRes.ok && pushRes.data) {
           finalMsg = `${finalMsg} ${pushRes.data.message}`;
@@ -391,6 +635,11 @@ export function CatalogEditModal({
     return cat.name.toLocaleLowerCase("tr").includes(q) || cat.fullPath.toLocaleLowerCase("tr").includes(q);
   });
 
+  const displayedFilterGroups = tsoftFilterGroups.filter((g) => {
+    if (!onlySelectedFilterGroups) return true;
+    return (assignedFiltersMap[g.id]?.length ?? 0) > 0;
+  });
+
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Ürün Düzenleme">
       <div className="modal-panel">
@@ -405,6 +654,7 @@ export function CatalogEditModal({
               {model.externalProductId && (
                 <span className="badge badge-success">Mağaza ID: #{model.externalProductId}</span>
               )}
+              {liveLoading && <span className="badge badge-neutral">Canlı mağaza verisi çekiliyor...</span>}
             </div>
           </div>
           <button type="button" className="btn btn-secondary" onClick={onClose}>
@@ -419,6 +669,14 @@ export function CatalogEditModal({
               style={{ padding: "10px 14px", borderColor: "rgba(239, 68, 68, 0.45)", color: "#ef4444" }}
             >
               {errorMsg}
+            </div>
+          )}
+          {infoMsg && (
+            <div
+              className="card"
+              style={{ padding: "10px 14px", borderColor: "var(--accent)", background: "var(--accent-soft)", fontSize: "13px" }}
+            >
+              {infoMsg}
             </div>
           )}
 
@@ -471,7 +729,7 @@ export function CatalogEditModal({
                     {images.map((img, idx) => (
                       <div key={img.id} className="image-card">
                         <span className="cover-pill">{idx === 0 ? "#1 Kapak" : `#${idx + 1}`}</span>
-                        <img src={img.url} alt={`Görsel ${idx + 1}`} />
+                        <img src={img.url} alt={`Görsel ${idx + 1}`} referrerPolicy="no-referrer" />
                         <div style={{ display: "flex", justifyContent: "space-between", gap: "4px" }}>
                           <button
                             type="button"
@@ -649,85 +907,290 @@ export function CatalogEditModal({
               {/* ACCORDION: RELATED PRODUCTS */}
               <div className="accordion-box">
                 <button type="button" className="accordion-trigger" onClick={() => setRelatedOpen((p) => !p)}>
-                  <span>İlişkili Ürünler ({relatedCodes.length})</span>
+                  <span>İlişkili Ürünler ({relatedItems.length})</span>
                   <span>{relatedOpen ? "▾ Kapat" : "▸ Aç"}</span>
                 </button>
                 {relatedOpen && (
                   <div className="accordion-content">
-                    <div style={{ display: "flex", gap: "8px" }}>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", justifyContent: "space-between" }}>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
+                        {storefront && (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            style={{ padding: "6px 12px", fontSize: "12px" }}
+                            disabled={searchingRelated}
+                            onClick={() => void handleAutoMatchSameModel()}
+                          >
+                            {searchingRelated ? "Aranıyor..." : "⚡ Aynı Modeli Otomatik Eşleştir"}
+                          </button>
+                        )}
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={crossRelate}
+                            onChange={(e) => setCrossRelate(e.target.checked)}
+                          />
+                          ⇄ Çapraz (Karşılıklı) Bağla
+                        </label>
+                      </div>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={pushRelated}
+                          onChange={(e) => setPushRelated(e.target.checked)}
+                        />
+                        Mağazaya Gönder
+                      </label>
+                    </div>
+
+                    {/* Linked items list */}
+                    {relatedItems.length === 0 ? (
+                      <div style={{ fontSize: "12px", color: "var(--text-muted)", padding: "8px 0" }}>
+                        Henüz ilişkili ürün ekli değil. Yukarıdan aynı modeli otomatik eşleştirebilir veya aşağıdan ürün adı/kodu ile arayabilirsiniz.
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                        {relatedItems.map((item, idx) => (
+                          <div key={item.id} className="related-list-row">
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: "13px", fontWeight: 600 }}>
+                                <span style={{ color: "var(--text-muted)", marginRight: "6px" }}>#{idx + 1}</span>
+                                {item.name}
+                              </div>
+                              <div style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "2px" }}>
+                                {item.productCode ? `${item.productCode} · ` : ""}
+                                ID: {item.id} · Stok: {item.stock}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ padding: "4px 9px", fontSize: "12px", color: "#ef4444" }}
+                              onClick={() => removeRelatedProduct(item.id)}
+                            >
+                              Kaldır
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Search bar */}
+                    <div style={{ display: "flex", gap: "8px", marginTop: "4px" }}>
                       <input
                         className="input"
-                        placeholder="İlişkili model veya ürün kodu ekleyin..."
-                        value={relatedInput}
-                        onChange={(e) => setRelatedInput(e.target.value)}
+                        placeholder="Ürün adı veya Webservis kodu ile ara..."
+                        value={relatedSearchQuery}
+                        onChange={(e) => setRelatedSearchQuery(e.target.value)}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") {
                             e.preventDefault();
-                            addRelatedCode();
+                            void handleSearchRelatedProducts();
                           }
                         }}
                       />
-                      <button type="button" className="btn btn-secondary" onClick={addRelatedCode}>
-                        Ekle
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={searchingRelated}
+                        onClick={() => void handleSearchRelatedProducts()}
+                      >
+                        {searchingRelated ? "Aranıyor..." : "Ara"}
                       </button>
                     </div>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                      {relatedCodes.map((code) => (
-                        <span key={code} className="badge badge-neutral" style={{ display: "inline-flex", gap: "6px" }}>
-                          {code}
+
+                    {relatedSearchResults.length > 0 && (
+                      <div
+                        className="card"
+                        style={{ padding: "10px", display: "flex", flexDirection: "column", gap: "6px", maxHeight: "220px", overflowY: "auto" }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "11px", color: "var(--text-muted)" }}>
+                          <span>Arama Sonuçları ({relatedSearchResults.length})</span>
                           <button
                             type="button"
-                            style={{ border: "none", background: "none", cursor: "pointer", padding: 0, color: "inherit" }}
-                            onClick={() => setRelatedCodes((prev) => prev.filter((c) => c !== code))}
+                            className="btn btn-secondary"
+                            style={{ padding: "2px 8px", fontSize: "11px" }}
+                            onClick={() => setRelatedSearchResults([])}
                           >
-                            ×
+                            Temizle
                           </button>
-                        </span>
-                      ))}
-                    </div>
+                        </div>
+                        {relatedSearchResults.map((resItem) => {
+                          const alreadyAdded = relatedItems.some((r) => r.id === resItem.id);
+                          return (
+                            <div key={resItem.id} className="related-list-row" style={{ padding: "7px 10px" }}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: "12px", fontWeight: 600 }}>{resItem.name}</div>
+                                <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>
+                                  {resItem.productCode ? `${resItem.productCode} · ` : ""}
+                                  ID: {resItem.id} · Stok: {resItem.stock}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                className={`btn ${alreadyAdded ? "btn-secondary" : "btn-primary"}`}
+                                style={{ padding: "4px 10px", fontSize: "11px" }}
+                                disabled={alreadyAdded}
+                                onClick={() => addRelatedProduct(resItem)}
+                              >
+                                {alreadyAdded ? "✓ Eklendi" : "+ Ekle"}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
 
-              {/* ACCORDION: FILTERS */}
+              {/* ACCORDION: PRODUCT FILTERS (T-SOFT) */}
               <div className="accordion-box">
                 <button type="button" className="accordion-trigger" onClick={() => setFiltersOpen((p) => !p)}>
-                  <span>Ürün Filtreleri & Özellikleri ({filters.length})</span>
+                  <span>Ürün Filtreleri & Özellikleri ({totalSelectedFilterOptions})</span>
                   <span>{filtersOpen ? "▾ Kapat" : "▸ Aç"}</span>
                 </button>
                 {filtersOpen && (
                   <div className="accordion-content">
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: "8px" }}>
-                      <input
-                        className="input"
-                        placeholder="Özellik (ör. Materyal, Kalıp)"
-                        value={filterKeyInput}
-                        onChange={(e) => setFilterKeyInput(e.target.value)}
-                      />
-                      <input
-                        className="input"
-                        placeholder="Değer (ör. Hakiki Deri, Geniş Kalıp)"
-                        value={filterValInput}
-                        onChange={(e) => setFilterValInput(e.target.value)}
-                      />
-                      <button type="button" className="btn btn-secondary" onClick={addFilterItem}>
-                        Ekle
-                      </button>
-                    </div>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                      {filters.map((f, idx) => (
-                        <span key={`${f.key}_${idx}`} className="badge badge-neutral" style={{ display: "inline-flex", gap: "6px" }}>
-                          <strong>{f.key}:</strong> {f.value}
-                          <button
-                            type="button"
-                            style={{ border: "none", background: "none", cursor: "pointer", padding: 0, color: "inherit" }}
-                            onClick={() => setFilters((prev) => prev.filter((_, i) => i !== idx))}
-                          >
-                            ×
+                    {tsoftFilterGroups.length > 0 ? (
+                      <>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", justifyContent: "space-between" }}>
+                          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ padding: "5px 10px", fontSize: "12px" }}
+                              disabled={liveLoading}
+                              onClick={() => void hydrateLiveStorefront()}
+                            >
+                              {liveLoading ? "Yenileniyor..." : "Filtreleri Yenile"}
+                            </button>
+                            <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", cursor: "pointer" }}>
+                              <input
+                                type="checkbox"
+                                checked={onlySelectedFilterGroups}
+                                onChange={(e) => setOnlySelectedFilterGroups(e.target.checked)}
+                              />
+                              Sadece Seçili Gruplar
+                            </label>
+                          </div>
+                          <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", cursor: "pointer" }}>
+                            <input
+                              type="checkbox"
+                              checked={pushFilters}
+                              onChange={(e) => setPushFilters(e.target.checked)}
+                            />
+                            Mağazaya Gönder
+                          </label>
+                        </div>
+
+                        <div className="filter-groups-grid">
+                          {displayedFilterGroups.map((group) => {
+                            const selectedOptIds = assignedFiltersMap[group.id] ?? [];
+                            const searchVal = filterGroupSearch[group.id] ?? "";
+                            const visibleOptions = group.options.filter((opt) =>
+                              !searchVal.trim()
+                                ? true
+                                : opt.name.toLocaleLowerCase("tr").includes(searchVal.trim().toLocaleLowerCase("tr")),
+                            );
+                            return (
+                              <div key={group.id} className="filter-group-card">
+                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
+                                  <strong style={{ fontSize: "12px" }}>{group.name}</strong>
+                                  {selectedOptIds.length > 0 && (
+                                    <span className="badge badge-success" style={{ fontSize: "10px", padding: "1px 6px" }}>
+                                      {selectedOptIds.length}
+                                    </span>
+                                  )}
+                                </div>
+                                {group.options.length > 8 && (
+                                  <input
+                                    className="input"
+                                    style={{ padding: "4px 8px", fontSize: "11px" }}
+                                    placeholder={`${group.name} içinde ara...`}
+                                    value={searchVal}
+                                    onChange={(e) =>
+                                      setFilterGroupSearch((prev) => ({ ...prev, [group.id]: e.target.value }))
+                                    }
+                                  />
+                                )}
+                                <div className="filter-options-list">
+                                  {visibleOptions.length === 0 ? (
+                                    <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>Seçenek yok</span>
+                                  ) : (
+                                    visibleOptions.map((opt) => {
+                                      const checked = selectedOptIds.includes(opt.id);
+                                      return (
+                                        <label
+                                          key={opt.id}
+                                          style={{
+                                            display: "inline-flex",
+                                            alignItems: "center",
+                                            gap: "6px",
+                                            fontSize: "12px",
+                                            cursor: "pointer",
+                                          }}
+                                        >
+                                          <input
+                                            type={group.inputType === "single" ? "radio" : "checkbox"}
+                                            name={`filter_grp_${group.id}`}
+                                            checked={checked}
+                                            onChange={() => toggleFilterOption(group, opt.id)}
+                                          />
+                                          <span>{opt.name}</span>
+                                        </label>
+                                      );
+                                    })
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                          {storefront && model.externalProductId
+                            ? liveLoading
+                              ? "T-Soft filtre grupları yükleniyor..."
+                              : "T-Soft mağazasından filtre grubu bulunamadı. Manuel özellik ekleyebilirsiniz:"
+                            : "Yerel özellik ekleyebilirsiniz:"}
+                        </div>
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: "8px" }}>
+                          <input
+                            className="input"
+                            placeholder="Özellik (ör. Materyal, Kalıp)"
+                            value={filterKeyInput}
+                            onChange={(e) => setFilterKeyInput(e.target.value)}
+                          />
+                          <input
+                            className="input"
+                            placeholder="Değer (ör. Hakiki Deri, Geniş Kalıp)"
+                            value={filterValInput}
+                            onChange={(e) => setFilterValInput(e.target.value)}
+                          />
+                          <button type="button" className="btn btn-secondary" onClick={addFilterItem}>
+                            Ekle
                           </button>
-                        </span>
-                      ))}
-                    </div>
+                        </div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                          {filters.map((f, idx) => (
+                            <span key={`${f.key}_${idx}`} className="badge badge-neutral" style={{ display: "inline-flex", gap: "6px" }}>
+                              <strong>{f.key}:</strong> {f.value}
+                              <button
+                                type="button"
+                                style={{ border: "none", background: "none", cursor: "pointer", padding: 0, color: "inherit" }}
+                                onClick={() => setFilters((prev) => prev.filter((_, i) => i !== idx))}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -738,15 +1201,15 @@ export function CatalogEditModal({
                 <div className="settings-grid">
                   <div>
                     <label className="field-label" htmlFor="dealer-group">Üye Grubu (Bayi)</label>
-                    {storefront && storefront.customerGroups.length > 0 ? (
+                    {visibleDealerGroups.length > 0 ? (
                       <select
                         id="dealer-group"
                         className="input"
                         value={dealerGroupCode}
                         onChange={(e) => setDealerGroupCode(e.target.value)}
                       >
-                        <option value="">Grup Seçin...</option>
-                        {storefront.customerGroups.map((g) => (
+                        {visibleDealerGroups.length > 1 && <option value="">Grup Seçin...</option>}
+                        {visibleDealerGroups.map((g) => (
                           <option key={g.id} value={g.id}>
                             {g.name} (ID: {g.id}{g.code ? ` · ${g.code}` : ""})
                           </option>
@@ -756,6 +1219,7 @@ export function CatalogEditModal({
                       <input
                         id="dealer-group"
                         className="input"
+                        placeholder="Grup ID"
                         value={dealerGroupCode}
                         onChange={(e) => setDealerGroupCode(e.target.value)}
                       />
@@ -782,7 +1246,7 @@ export function CatalogEditModal({
                   </label>
                   <label className="card" style={{ padding: "7px 12px", display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
                     <input type="checkbox" checked={pushDealerPrice} onChange={(e) => setPushDealerPrice(e.target.checked)} />
-                    Özel Grup (Bayi) Fiyatını Kuyruğa Al
+                    Özel Grup (Bayi) Fiyatını Gönder
                   </label>
                   <button type="button" className="btn btn-secondary" onClick={pullErpDealerPrice}>
                     ERP Bağlantılı Fiyatı Çek
@@ -905,7 +1369,7 @@ export function CatalogEditModal({
                 {filteredCategories.length === 0 ? (
                   <div className="empty-state" style={{ padding: "20px" }}>
                     <strong>Kategori bulunamadı</strong>
-                    <span>Yukarıdan kategori ekleyebilir veya Faz 2B'de mağazadan otomatik çekebilirsiniz.</span>
+                    <span>Yukarıdan kategori ekleyebilir veya Mağaza sekmesinden otomatik çekebilirsiniz.</span>
                   </div>
                 ) : (
                   filteredCategories.map((cat) => {
@@ -948,13 +1412,9 @@ export function CatalogEditModal({
             </div>
 
             <div className="modal-footer">
-              <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px" }}>
-                <input
-                  type="checkbox"
-                  checked={onlySelectedCats}
-                  onChange={(e) => setOnlySelectedCats(e.target.checked)}
-                />
-                Sadece Seçililer
+              <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", cursor: "pointer" }}>
+                <input type="checkbox" checked={onlySelectedCats} onChange={(e) => setOnlySelectedCats(e.target.checked)} />
+                Sadece seçilenleri göster
               </label>
               <button type="button" className="btn btn-primary" onClick={() => setCategoryDrawerOpen(false)}>
                 Tamam

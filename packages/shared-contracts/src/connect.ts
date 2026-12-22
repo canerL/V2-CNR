@@ -296,12 +296,55 @@ export interface StorefrontConnectionSummary {
   readonly apiVersion: string;
   readonly clientIdMasked: string;
   readonly customerGroups: readonly StorefrontCustomerGroup[];
+  readonly defaultDealerGroupId?: string;
   readonly isEnabled: boolean;
   readonly lastSyncAt?: string;
   readonly lastSyncStatus?: string;
   readonly lastSyncMessage?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface StorefrontRelatedProduct {
+  readonly id: string;
+  readonly name: string;
+  readonly productCode: string;
+  readonly stock: number;
+  readonly visibility?: boolean;
+}
+
+export interface StorefrontFilterOption {
+  readonly id: string;
+  readonly groupId: string;
+  readonly name: string;
+}
+
+export interface StorefrontFilterGroup {
+  readonly id: string;
+  readonly name: string;
+  readonly inputType: "multi" | "single" | "decimal";
+  readonly options: readonly StorefrontFilterOption[];
+}
+
+export interface StorefrontAssignedFilter {
+  readonly groupId: string;
+  readonly optionIds: readonly string[];
+  readonly decimalValue?: string;
+}
+
+export interface StorefrontLiveProductDetail {
+  readonly externalProductId: string;
+  readonly name: string;
+  readonly productCode: string;
+  readonly descriptionHtml: string;
+  readonly visibility: boolean;
+  readonly seoTitle: string;
+  readonly seoDescription: string;
+  readonly slug: string;
+  readonly images: readonly CatalogImageItem[];
+  readonly relatedProducts: readonly StorefrontRelatedProduct[];
+  readonly filterGroups: readonly StorefrontFilterGroup[];
+  readonly assignedFilters: readonly StorefrontAssignedFilter[];
 }
 
 export interface StorefrontPullCategoriesResult {

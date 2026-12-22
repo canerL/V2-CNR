@@ -5,6 +5,7 @@ import {
   apiConnectPullStorefrontCategories,
   apiConnectPullStorefrontProducts,
   apiConnectSaveStorefront,
+  apiConnectSetStorefrontDealerGroup,
   apiConnectTestStorefront,
 } from "../utils/api";
 
@@ -321,7 +322,51 @@ export function StorefrontTab({
                         <code>{sf.clientIdMasked}</code>
                       </td>
                       <td>
-                        <span className="badge badge-neutral">{sf.customerGroups.length} grup</span>
+                        <div style={{ display: "flex", flexDirection: "column", gap: "6px", minWidth: "170px" }}>
+                          <span className="badge badge-neutral">{sf.customerGroups.length} grup</span>
+                          {sf.customerGroups.length > 0 && (
+                            <select
+                              className="input"
+                              style={{ padding: "5px 8px", fontSize: "12px" }}
+                              aria-label="Varsayılan Bayi Grubu"
+                              disabled={isBusy}
+                              value={sf.defaultDealerGroupId ?? ""}
+                              onChange={async (e) => {
+                                const val = e.target.value;
+                                setBusyId(sf.id);
+                                onError(null);
+                                try {
+                                  const res = await apiConnectSetStorefrontDealerGroup(
+                                    gatewayUrl,
+                                    sessionToken,
+                                    sf.id,
+                                    val,
+                                  );
+                                  if (!res.ok) {
+                                    onError(res.errorMessage ?? "Bayi grubu kaydedilemedi.");
+                                    return;
+                                  }
+                                  await onRefreshStorefronts();
+                                  const picked = sf.customerGroups.find((g) => g.id === val);
+                                  onNotice(
+                                    picked
+                                      ? `Varsayılan bayi grubu "${picked.name} (ID: ${picked.id})" olarak kaydedildi.`
+                                      : "Varsayılan bayi grubu seçimi temizlendi.",
+                                  );
+                                } finally {
+                                  setBusyId(null);
+                                }
+                              }}
+                            >
+                              <option value="">Varsayılan Bayi Grubu Seç...</option>
+                              {sf.customerGroups.map((g) => (
+                                <option key={g.id} value={g.id}>
+                                  {g.name} (ID: {g.id})
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
                       </td>
                       <td style={{ maxWidth: "240px" }}>
                         <span className={`badge ${sf.lastSyncStatus === "ok" ? "badge-success" : "badge-neutral"}`}>
