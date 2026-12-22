@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain } from "electron";
+import { app, BrowserWindow, ipcMain, shell } from "electron";
 import path from "node:path";
 import { autoUpdater } from "electron-updater";
 
@@ -41,7 +41,8 @@ function createMainWindow(): void {
     height: 820,
     minWidth: 1024,
     minHeight: 680,
-    title: "Commerce Hub",
+    title: "CONNECT Portal V2",
+    icon: path.join(__dirname, "../build/icon.ico"),
     backgroundColor: "#f8fafc",
     autoHideMenuBar: true,
     webPreferences: {
@@ -52,8 +53,13 @@ function createMainWindow(): void {
     },
   });
 
-  // Security: Deny arbitrary popups and external navigations inside Electron
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  // Security: Open explicit https/http links in system browser and deny arbitrary Electron popups
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: "deny" };
+  });
   mainWindow.webContents.on("will-navigate", (event, targetUrl) => {
     const devServerUrl = process.env["VITE_DEV_SERVER_URL"];
     const isAllowedDev = Boolean(devServerUrl && targetUrl.startsWith(devServerUrl));

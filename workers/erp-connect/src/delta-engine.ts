@@ -48,6 +48,25 @@ interface ExistingSkuState {
   readonly dealer_minor: number;
   readonly vat_rate_bps: number;
   readonly payload_hash: string;
+  readonly last_movement_at: string | null;
+  readonly last_movement_source: string | null;
+}
+
+let ensuredLastMovementColumns = false;
+
+export async function ensureLastMovementColumns(db: D1Database): Promise<void> {
+  if (ensuredLastMovementColumns) return;
+  try {
+    await db.prepare(`ALTER TABLE erp_sku_state ADD COLUMN last_movement_at TEXT`).run();
+  } catch {
+    // Column already exists
+  }
+  try {
+    await db.prepare(`ALTER TABLE erp_sku_state ADD COLUMN last_movement_source TEXT`).run();
+  } catch {
+    // Column already exists
+  }
+  ensuredLastMovementColumns = true;
 }
 
 export interface SyncExecutionResult {
@@ -106,6 +125,9 @@ export async function runErpConnectionSync(
 ): Promise<SyncExecutionResult> {
   const startedAt = Date.now();
   const nowIso = new Date(startedAt).toISOString();
+  const todayIso = nowIso.slice(0, 10);
+
+  await ensureLastMovementColumns(db);
 
   const conn = await db
     .prepare(`SELECT * FROM erp_connections WHERE id = ? AND tenant_id = ? LIMIT 1`)
@@ -165,7 +187,7 @@ export async function runErpConnectionSync(
       .prepare(
         `SELECT barcode, stock_quantity, site_list_minor, site_sale_minor,
                 marketplace_list_minor, marketplace_sale_minor, dealer_minor,
-                vat_rate_bps, payload_hash
+                vat_rate_bps, payload_hash, last_movement_at, last_movement_source
          FROM erp_sku_state
          WHERE tenant_id = ? AND connection_id = ?`,
       )
@@ -231,6 +253,11 @@ export async function runErpConnectionSync(
         vatRateBps,
       ].join("|");
       const payloadHash = await sha256Hex(hashInput);
+      const stockChanged = prev !== undefined && prev.stock_quantity !== row.stockQuantity;
+      const effectiveLastMovementAt =
+        row.lastMovementAt ?? (stockChanged ? todayIso : (prev?.last_movement_at ?? null));
+      const effectiveLastMovementSource =
+        row.lastMovementAt || stockChanged ? "erp" : (prev?.last_movement_source ?? null);
 
       if (!prev || prev.payload_hash !== payloadHash) {
         changedRows += 1;
@@ -242,8 +269,9 @@ export async function runErpConnectionSync(
                  color_code, color_name, size_code, size_name,
                  stock_quantity, site_list_minor, site_sale_minor,
                  marketplace_list_minor, marketplace_sale_minor, dealer_minor,
-                 vat_rate_bps, currency, payload_hash, is_active, last_synced_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                 vat_rate_bps, currency, payload_hash, is_active, last_synced_at,
+                 last_movement_at, last_movement_source, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                ON CONFLICT(tenant_id, connection_id, barcode) DO UPDATE SET
                  product_code = excluded.product_code,
                  product_name = excluded.product_name,
@@ -262,6 +290,8 @@ export async function runErpConnectionSync(
                  payload_hash = excluded.payload_hash,
                  is_active = 1,
                  last_synced_at = excluded.last_synced_at,
+                 last_movement_at = COALESCE(excluded.last_movement_at, erp_sku_state.last_movement_at),
+                 last_movement_source = COALESCE(excluded.last_movement_source, erp_sku_state.last_movement_source),
                  updated_at = excluded.updated_at`,
             )
             .bind(
@@ -284,6 +314,8 @@ export async function runErpConnectionSync(
               config.currency,
               payloadHash,
               nowIso,
+              effectiveLastMovementAt,
+              effectiveLastMovementSource,
               nowIso,
             ),
         );
@@ -316,6 +348,16 @@ export async function runErpConnectionSync(
               nowIso,
             ),
         );
+      } else if (row.lastMovementAt && row.lastMovementAt !== prev.last_movement_at) {
+        writeStatements.push(
+          db
+            .prepare(
+              `UPDATE erp_sku_state
+               SET last_movement_at = ?, last_movement_source = 'erp', updated_at = ?
+               WHERE tenant_id = ? AND connection_id = ? AND barcode = ?`,
+            )
+            .bind(row.lastMovementAt, nowIso, tenantId, connectionId, row.barcode),
+        );
       }
     }
 
@@ -343,10 +385,11 @@ export async function runErpConnectionSync(
             db
               .prepare(
                 `UPDATE erp_sku_state
-                 SET stock_quantity = 0, payload_hash = ?, last_synced_at = ?, updated_at = ?
+                 SET stock_quantity = 0, payload_hash = ?, last_synced_at = ?,
+                     last_movement_at = ?, last_movement_source = 'erp', updated_at = ?
                  WHERE tenant_id = ? AND connection_id = ? AND barcode = ?`,
               )
-              .bind(zeroHash, nowIso, nowIso, tenantId, connectionId, barcode),
+              .bind(zeroHash, nowIso, todayIso, nowIso, tenantId, connectionId, barcode),
           );
 
           writeStatements.push(

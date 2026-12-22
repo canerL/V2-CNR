@@ -1,7 +1,8 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import type { OtpChannel } from "@omni-commerce/shared-contracts";
 import { generateNumericOtp, verifyPasswordPbkdf2 } from "@omni-commerce/core-security";
 import type { ManagedUser } from "../types/ui";
+import { AppLogoIcon } from "./Icons";
 
 interface LoginViewProps {
   readonly users: readonly ManagedUser[];
@@ -35,6 +36,18 @@ export function LoginView({
   const [localTestCode, setLocalTestCode] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
+
+  // Gizli kısayol (Ctrl+Shift+U): yönetici gerekirse sunucu adresini değiştirebilir
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "u") {
+        e.preventDefault();
+        setShowServerConfig((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   async function handleStep1Submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -203,9 +216,9 @@ export function LoginView({
     >
       <div className="card" style={{ width: "100%", maxWidth: "430px", padding: "28px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: "12px", marginBottom: "22px" }}>
-          <div className="brand-mark">CH</div>
+          <AppLogoIcon size={40} />
           <div>
-            <h1 className="brand-title" style={{ fontSize: "18px" }}>Commerce Hub</h1>
+            <h1 className="brand-title" style={{ fontSize: "18px" }}>CONNECT Portal V2</h1>
             <p className="brand-sub">2 Aşamalı Güvenli Giriş (Şifre + SMS / E-posta)</p>
           </div>
         </div>
@@ -269,45 +282,21 @@ export function LoginView({
               {busy ? "Doğrulanıyor..." : "Devam Et ve Kod Gönder"}
             </button>
 
-            <p style={{ margin: "4px 0 0", fontSize: "12px", color: "var(--text-muted)", lineHeight: 1.5 }}>
-              Kayıt olma kapalıdır. Sisteme yalnızca tam yetkili yönetici tarafından eklenen kullanıcılar şifre + SMS/e-posta doğrulamasıyla girebilir.
-              {!gatewayUrl.trim() && (
-                <>
-                  <br />
-                  <strong>Yerel test yönetici:</strong> kullanıcı adı <code>admin</code> · şifre <code>Admin123!</code>
-                </>
-              )}
-            </p>
-
-            <div style={{ borderTop: "1px solid var(--border-color)", paddingTop: "12px", marginTop: "4px" }}>
-              <button
-                type="button"
-                className="btn"
-                style={{ width: "100%", fontSize: "12px" }}
-                onClick={() => setShowServerConfig((prev) => !prev)}
-              >
-                {showServerConfig
-                  ? "Sunucu Adresi Ayarını Gizle"
-                  : gatewayUrl.trim()
-                    ? "Cloudflare Sunucusu Bağlı (Değiştir)"
-                    : "Canlı Cloudflare Sunucusuna Bağlan"}
-              </button>
-              {showServerConfig && (
-                <div style={{ marginTop: "10px" }}>
-                  <label className="field-label" htmlFor="login-gateway-url">
-                    Cloudflare API Gateway Adresi
-                  </label>
-                  <input
-                    id="login-gateway-url"
-                    className="input"
-                    type="url"
-                    value={gatewayUrl}
-                    placeholder="https://...workers.dev"
-                    onChange={(e) => onGatewayUrlChange(e.target.value)}
-                  />
-                </div>
-              )}
-            </div>
+            {showServerConfig && (
+              <div style={{ borderTop: "1px solid var(--border-color)", paddingTop: "12px", marginTop: "4px" }}>
+                <label className="field-label" htmlFor="login-gateway-url">
+                  API Gateway Sunucu Adresi
+                </label>
+                <input
+                  id="login-gateway-url"
+                  className="input"
+                  type="url"
+                  value={gatewayUrl}
+                  placeholder="https://...workers.dev"
+                  onChange={(e) => onGatewayUrlChange(e.target.value)}
+                />
+              </div>
+            )}
           </form>
         ) : (
           <form onSubmit={(e) => void handleStep2Verify(e)} style={{ display: "flex", flexDirection: "column", gap: "14px" }}>

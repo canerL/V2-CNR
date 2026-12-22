@@ -71,8 +71,8 @@ export function UsersPage({
       setError("Bu kullanıcı adı zaten kayıtlı.");
       return;
     }
-    if (password.length < 8) {
-      setError("Şifre en az 8 karakter olmalıdır.");
+    if (password.length === 0) {
+      setError("Lütfen bir şifre girin.");
       return;
     }
     if (trimmedName.length < 2) {
@@ -165,13 +165,13 @@ export function UsersPage({
               />
             </div>
             <div>
-              <label className="field-label" htmlFor="new-user-password">Başlangıç Şifresi (Min. 8 karakter)</label>
+              <label className="field-label" htmlFor="new-user-password">Başlangıç Şifresi</label>
               <input
                 id="new-user-password"
                 className="input"
                 type="password"
                 value={password}
-                placeholder="Güçlü şifre belirleyin"
+                placeholder="Şifre belirleyin"
                 onChange={(e) => setPassword(e.target.value)}
               />
             </div>

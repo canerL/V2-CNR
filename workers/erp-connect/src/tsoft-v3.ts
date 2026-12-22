@@ -163,9 +163,12 @@ function extractImageUrlFromObject(attrs: Record<string, unknown>): string {
 
 function isUsableDescription(val: unknown): val is string {
   if (typeof val !== "string") return false;
-  const trimmed = val.trim();
-  if (!trimmed) return false;
-  if (/^\d{1,6}$/.test(trimmed)) return false;
+  const plain = val
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .trim();
+  if (!plain) return false;
+  if (/^\d{1,6}$/.test(plain)) return false;
   return true;
 }
 
@@ -397,12 +400,77 @@ export async function tsoftTestConnection(
   return { totalProducts, customerGroups };
 }
 
+function isCategoryRecordActive(attrs: Record<string, unknown>): boolean {
+  const passiveRaw = attrs.isPassive ?? attrs.passive ?? attrs.isDeleted ?? attrs.deleted;
+  if (passiveRaw !== undefined && passiveRaw !== null) {
+    const s = String(passiveRaw).trim().toLowerCase();
+    if (passiveRaw === true || s === "1" || s === "true") return false;
+  }
+  const activeRaw = attrs.isActive ?? attrs.active ?? attrs.isVisible ?? attrs.visibility ?? attrs.status;
+  if (activeRaw !== undefined && activeRaw !== null) {
+    const s = String(activeRaw).trim().toLowerCase();
+    if (activeRaw === false || s === "0" || s === "false" || s === "passive" || s === "inactive") return false;
+  }
+  return true;
+}
+
 export async function tsoftFetchAllCategories(
   storeDomain: string,
   apiVersion: string,
   accessToken: string,
   maxPages = 20,
 ): Promise<{ categories: readonly CatalogCategoryNode[]; pagesProcessed: number }> {
+  // Pass 1: Prefer T-Soft's official nested storefront category tree (excludes old/duplicate raw records)
+  try {
+    const treeJson = await tsoftGetJson(storeDomain, apiVersion, accessToken, "/catalog/category-trees?page[size]=200");
+    const treeItems = Array.isArray(treeJson.data) ? (treeJson.data as Array<Record<string, unknown>>) : [];
+    if (treeItems.length > 0) {
+      const flattened: CatalogCategoryNode[] = [];
+      const seen = new Set<string>();
+
+      const walkTreeNode = (raw: Record<string, unknown>, parentId: string, parentPath: string[], depth: number): void => {
+        if (depth > 12) return;
+        const attrs = (raw.attributes && typeof raw.attributes === "object" ? raw.attributes : raw) as Record<string, unknown>;
+        const id = String(raw.id ?? attrs.id ?? attrs.categoryId ?? "").trim();
+        if (!id || id === "0" || seen.has(id)) return;
+        if (!isCategoryRecordActive(attrs)) return;
+        seen.add(id);
+
+        const name = String(attrs.name ?? attrs.title ?? `Kategori ${id}`).trim();
+        const sortOrder = Number(attrs.listNo ?? attrs.sortOrder ?? attrs.order ?? attrs.sequence ?? 0) || 0;
+        const nextPath = [...parentPath, name];
+        flattened.push({
+          categoryId: id,
+          parentId,
+          name,
+          fullPath: nextPath.join(" > "),
+          sortOrder,
+          isActive: true,
+        });
+
+        const children = attrs.children ?? raw.children;
+        if (Array.isArray(children)) {
+          for (const child of children) {
+            if (child && typeof child === "object") {
+              walkTreeNode(child as Record<string, unknown>, id, nextPath, depth + 1);
+            }
+          }
+        }
+      };
+
+      for (const root of treeItems) {
+        walkTreeNode(root, "", [], 0);
+      }
+
+      const hasAnyChild = flattened.some((c) => c.parentId !== "");
+      if (flattened.length > 0 && hasAnyChild) {
+        return { categories: flattened, pagesProcessed: 1 };
+      }
+    }
+  } catch {
+    // Fallback to paginated /catalog/categories
+  }
+
   const rawNodes: Array<{
     categoryId: string;
     parentId: string;
@@ -438,19 +506,7 @@ export async function tsoftFetchAllCategories(
         parentVal === null || parentVal === undefined || String(parentVal) === "0" ? "" : String(parentVal).trim();
       const name = String(attrs.name ?? attrs.title ?? `Kategori ${id}`).trim();
       const sortOrder = Number(attrs.listNo ?? attrs.sortOrder ?? attrs.order ?? attrs.sequence ?? 0) || 0;
-      const hasPassiveFlag = attrs.isPassive !== undefined && attrs.isPassive !== null;
-      const isPassiveVal =
-        hasPassiveFlag &&
-        attrs.isPassive !== false &&
-        String(attrs.isPassive) !== "0" &&
-        String(attrs.isPassive).toLowerCase() !== "false";
-      const isActive = hasPassiveFlag
-        ? !isPassiveVal
-        : attrs.isActive !== undefined
-          ? Boolean(attrs.isActive)
-          : attrs.visibility !== undefined
-            ? Number(attrs.visibility) !== 0
-            : true;
+      const isActive = isCategoryRecordActive(attrs);
       rawNodes.push({ categoryId: id, parentId, name, sortOrder, isActive });
     }
     page += 1;
@@ -620,22 +676,12 @@ export async function tsoftFetchSingleProduct(
   accessToken: string,
   productId: string,
 ): Promise<TsoftProductRecord | null> {
-  let json: Record<string, unknown>;
-  try {
-    json = await tsoftGetJson(
-      storeDomain,
-      apiVersion,
-      accessToken,
-      `/catalog/products/${encodeURIComponent(productId)}?include=images,categories`,
-    );
-  } catch {
-    json = await tsoftGetJson(
-      storeDomain,
-      apiVersion,
-      accessToken,
-      `/catalog/products/${encodeURIComponent(productId)}?include=images`,
-    );
-  }
+  const json = await tsoftGetJson(
+    storeDomain,
+    apiVersion,
+    accessToken,
+    `/catalog/products/${encodeURIComponent(productId)}?include=images`,
+  );
   const item = (json.data ?? null) as Record<string, unknown> | null;
   if (!item) return null;
   const included = Array.isArray(json.included) ? (json.included as Array<Record<string, unknown>>) : [];
@@ -668,42 +714,6 @@ export async function tsoftFetchProductDesiFromVariants(
   }
 }
 
-export async function tsoftFetchProductCategoryIds(
-  storeDomain: string,
-  apiVersion: string,
-  accessToken: string,
-  productId: string,
-): Promise<readonly string[]> {
-  try {
-    const json = await tsoftGetJson(
-      storeDomain,
-      apiVersion,
-      accessToken,
-      `/catalog/product-categories?filter[productId]=${encodeURIComponent(productId)}&page[size]=50`,
-    );
-    const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
-    if (items.length === 0) return [];
-    const ids = new Set<string>();
-    for (const item of items) {
-      const attrs = (item.attributes ?? {}) as Record<string, unknown>;
-      const rels = (item.relationships ?? {}) as Record<string, { data?: { id?: string } | null }>;
-      const itemProdId = String(attrs.productId ?? attrs.product_id ?? rels.product?.data?.id ?? "").trim();
-      const itemType = String(item.type ?? "").toLowerCase();
-      if (itemProdId && itemProdId !== productId) continue;
-      if (!itemProdId && !itemType.includes("product-categor") && items.length > 20) {
-        return [];
-      }
-      const cid = String(
-        attrs.categoryId ?? attrs.category_id ?? rels.category?.data?.id ?? "",
-      ).trim();
-      if (cid && /^\d+$/.test(cid) && cid !== "0") ids.add(cid);
-    }
-    return Array.from(ids);
-  } catch {
-    return [];
-  }
-}
-
 async function probeImageReachable(url: string, referer: string): Promise<boolean> {
   try {
     const res = await fetch(url, {
@@ -723,7 +733,71 @@ async function probeImageReachable(url: string, referer: string): Promise<boolea
   }
 }
 
-async function scrapeProductPageImages(storeDomain: string, slug: string): Promise<readonly CatalogImageItem[]> {
+function imageSizeRank(url: string): number {
+  if (/-B\.(?:jpe?g|png|webp|avif)/i.test(url) || /\/(?:buyuk|orjinal|original|large)\//i.test(url)) return 3;
+  if (/-O\.(?:jpe?g|png|webp|avif)/i.test(url) || /\/(?:orta|medium)\//i.test(url)) return 2;
+  if (/-K\.(?:jpe?g|png|webp|avif)/i.test(url) || /\/(?:kucuk|thumb|minik|small)\//i.test(url)) return 0;
+  return 1;
+}
+
+function imageDedupKey(url: string): string {
+  const clean = url.split("?")[0] ?? url;
+  return clean
+    .replace(/-(?:B|O|K)(?=\.(?:jpe?g|png|webp|avif)$)/i, "")
+    .replace(/\/(?:buyuk|orjinal|original|large|orta|medium|kucuk|thumb|minik|small)\//i, "/")
+    .toLowerCase();
+}
+
+function normalizeAltMatch(val: string): string {
+  return val
+    .replace(/&amp;/gi, "&")
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .toLocaleLowerCase("tr")
+    .replace(/ı/g, "i")
+    .replace(/ğ/g, "g")
+    .replace(/ü/g, "u")
+    .replace(/ş/g, "s")
+    .replace(/ö/g, "o")
+    .replace(/ç/g, "c")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function extractBestSrcFromImgTag(tag: string): string {
+  const attrNames = [
+    "data-zoom-image",
+    "data-big",
+    "data-large",
+    "data-original",
+    "data-src",
+    "data-lazy",
+    "src",
+  ];
+  for (const attr of attrNames) {
+    const re = new RegExp(`\\b${attr}\\s*=\\s*["']([^"']+)["']`, "i");
+    const m = tag.match(re);
+    const val = m?.[1]?.trim() ?? "";
+    if (val && !val.startsWith("data:") && !val.includes("blank.") && !val.includes("placeholder")) {
+      return val;
+    }
+  }
+  const srcsetMatch = tag.match(/\b(?:data-)?srcset\s*=\s*["']([^"']+)["']/i);
+  if (srcsetMatch?.[1]) {
+    const parts = srcsetMatch[1]
+      .split(",")
+      .map((p) => p.trim().split(/\s+/)[0] ?? "")
+      .filter((u) => u && !u.startsWith("data:"));
+    if (parts.length > 0) return parts[parts.length - 1]!;
+  }
+  return "";
+}
+
+async function scrapeProductPageImages(
+  storeDomain: string,
+  slug: string,
+  productName = "",
+): Promise<readonly CatalogImageItem[]> {
   const cleanSlug = slug.trim().replace(/^\/+/, "");
   if (!cleanSlug) return [];
   const domain = normalizeStoreDomain(storeDomain);
@@ -739,33 +813,133 @@ async function scrapeProductPageImages(storeDomain: string, slug: string): Promi
     });
     if (!res.ok) return [];
     const html = await res.text();
-    const found = new Set<string>();
-    const addUrl = (raw: string): void => {
-      const u = resolveImageUrl(domain, raw.replace(/&amp;/g, "&"));
+
+    const bestByKey = new Map<string, { url: string; rank: number; order: number }>();
+    let seq = 0;
+    const registerUrl = (raw: string, allowSmall = false, allowAnyImageUrl = false): void => {
+      const cleaned = raw.trim().replace(/&amp;/g, "&").replace(/\\\//g, "/");
+      if (!cleaned || cleaned.startsWith("data:") || cleaned.endsWith(".svg")) return;
+      const u = resolveImageUrl(domain, cleaned);
       if (!u || !/^https:\/\//i.test(u)) return;
-      if (/\.(jpe?g|png|webp|avif)(\?.*)?$/i.test(u) || u.includes("/Data/")) {
-        found.add(u);
+      if (!allowAnyImageUrl && !/\.(?:jpe?g|png|webp|avif)(?:\?.*)?$/i.test(u)) return;
+      const rank = imageSizeRank(u);
+      if (!allowSmall && rank === 0) return;
+      const key = imageDedupKey(u);
+      const existing = bestByKey.get(key);
+      if (!existing) {
+        bestByKey.set(key, { url: u, rank, order: seq++ });
+      } else if (rank > existing.rank) {
+        bestByKey.set(key, { url: u, rank, order: existing.order });
       }
     };
 
-    const ogMatches = html.matchAll(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/gi);
-    for (const m of ogMatches) {
-      if (m[1]) addUrl(m[1]);
-    }
-    const dataImgMatches = html.matchAll(/https?:\/\/[^"'\s<>]+\/Data\/(?:UrunResimleri|EcommerceCatalog)[^"'\s<>]+\.(?:jpe?g|png|webp)/gi);
-    for (const m of dataImgMatches) {
-      if (m[0] && !/\/kucuk\/|\/thumb\/|\/minik\//i.test(m[0])) addUrl(m[0]);
-    }
-    const relImgMatches = html.matchAll(/["'](\/Data\/(?:UrunResimleri|EcommerceCatalog)[^"'\s<>]+\.(?:jpe?g|png|webp))["']/gi);
-    for (const m of relImgMatches) {
-      if (m[1] && !/\/kucuk\/|\/thumb\/|\/minik\//i.test(m[1])) addUrl(m[1]);
+    // 1. Direct gallery <img> tags matching the product's name in alt (e.g. "Product Name - 1", "- 2", "- 3", "- 4")
+    const normProdName = normalizeAltMatch(productName);
+    if (normProdName.length >= 4) {
+      const numberedMatches: Array<{ num: number; url: string }> = [];
+      const plainMatches: string[] = [];
+      const imgTags = html.matchAll(/<img\b[^>]*>/gi);
+      for (const m of imgTags) {
+        const tag = m[0];
+        if (!tag) continue;
+        const altMatch = tag.match(/\balt\s*=\s*["']([^"']+)["']/i);
+        if (!altMatch?.[1]) continue;
+        const rawAlt = altMatch[1];
+        const normAlt = normalizeAltMatch(rawAlt);
+        if (!normAlt.startsWith(normProdName)) continue;
+        const src = extractBestSrcFromImgTag(tag);
+        if (!src) continue;
+        const numMatch = rawAlt.match(/[-–]\s*(\d{1,2})\s*$/);
+        if (numMatch?.[1]) {
+          numberedMatches.push({ num: Number(numMatch[1]), url: src });
+        } else {
+          plainMatches.push(src);
+        }
+      }
+      if (numberedMatches.length > 0) {
+        numberedMatches.sort((a, b) => a.num - b.num);
+        for (const item of numberedMatches) {
+          registerUrl(item.url, true, true);
+        }
+      } else {
+        for (const src of plainMatches) {
+          registerUrl(src, true, true);
+        }
+      }
     }
 
-    return Array.from(found)
+    // 2. og:image (cover image)
+    let ogUrl = "";
+    const ogMatch = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)
+      ?? html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
+    if (ogMatch?.[1]) {
+      ogUrl = resolveImageUrl(domain, ogMatch[1].replace(/&amp;/g, "&"));
+      registerUrl(ogUrl, true, true);
+    }
+
+    // 3. Schema.org JSON-LD Product.image array
+    const ldMatches = html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi);
+    for (const m of ldMatches) {
+      const body = m[1]?.trim();
+      if (!body) continue;
+      try {
+        const parsed = JSON.parse(body) as Record<string, unknown> | Array<Record<string, unknown>>;
+        const nodes = Array.isArray(parsed) ? parsed : [parsed];
+        for (const node of nodes) {
+          const imgField = node?.image;
+          if (typeof imgField === "string") {
+            registerUrl(imgField, true, true);
+          } else if (Array.isArray(imgField)) {
+            for (const entry of imgField) {
+              if (typeof entry === "string") registerUrl(entry, true, true);
+              else if (entry && typeof entry === "object" && typeof (entry as { url?: unknown }).url === "string") {
+                registerUrl((entry as { url: string }).url, true, true);
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore malformed JSON-LD
+      }
+    }
+
+    // 4. Fallback: scan HTML for slug / og-prefix / T-Soft Data URLs only if gallery wasn't already found
+    if (bestByKey.size <= 1) {
+      const slugParts = cleanSlug.toLowerCase().split("-").filter((w) => w.length >= 2);
+      const slugStem = slugParts.slice(0, Math.min(3, slugParts.length)).join("-");
+      let ogStem = "";
+      if (ogUrl) {
+        try {
+          const ogFile = new URL(ogUrl).pathname.split("/").pop() ?? "";
+          const ogParts = ogFile.toLowerCase().split("-").filter((w) => w.length >= 2);
+          if (ogParts.length >= 2) ogStem = ogParts.slice(0, Math.min(3, ogParts.length)).join("-");
+        } catch {
+          // ignore
+        }
+      }
+
+      const allImgCandidates = html.matchAll(/(?:https?:\/\/[^"'\s<>\\]+|\/[A-Za-z0-9_\-./%]+)\.(?:jpe?g|png|webp|avif)(?:\?[^"'\s<>\\]*)?/gi);
+      for (const m of allImgCandidates) {
+        const raw = m[0];
+        if (!raw) continue;
+        const low = raw.toLowerCase();
+        const matchesProduct =
+          (slugStem.length >= 5 && low.includes(slugStem)) ||
+          (ogStem.length >= 5 && low.includes(ogStem)) ||
+          low.includes("/data/urunresimleri/") ||
+          low.includes("/data/ecommercecatalog/");
+        if (matchesProduct) {
+          registerUrl(raw, false, false);
+        }
+      }
+    }
+
+    return Array.from(bestByKey.values())
+      .sort((a, b) => a.order - b.order)
       .slice(0, 12)
-      .map((url, idx) => ({
+      .map((entry, idx) => ({
         id: `page_${idx}`,
-        url,
+        url: entry.url,
         sortOrder: idx,
         isCover: idx === 0,
       }));
@@ -778,6 +952,7 @@ export async function tsoftResolveReachableImageUrls(
   storeDomain: string,
   images: readonly CatalogImageItem[],
   slug?: string,
+  productName?: string,
 ): Promise<readonly CatalogImageItem[]> {
   const domain = normalizeStoreDomain(storeDomain);
   const referer = `https://${domain}/`;
@@ -788,7 +963,6 @@ export async function tsoftResolveReachableImageUrls(
     const directOk = await probeImageReachable(first.url, referer);
     if (directOk) return images;
 
-    // Try standard T-Soft image path prefixes if API returned bare filenames or partial paths
     let tail = "";
     try {
       const parsed = new URL(first.url);
@@ -824,7 +998,7 @@ export async function tsoftResolveReachableImageUrls(
   }
 
   if (slug) {
-    const scraped = await scrapeProductPageImages(domain, slug);
+    const scraped = await scrapeProductPageImages(domain, slug, productName ?? "");
     if (scraped.length > 0) return scraped;
   }
 

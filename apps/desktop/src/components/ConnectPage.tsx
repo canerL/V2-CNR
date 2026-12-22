@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import type {
   ConnectOverviewStats,
   ErpConnectionSummary,
@@ -8,9 +8,12 @@ import type {
   ErpSyncErrorRow,
   ErpSyncLogRow,
   StorefrontConnectionSummary,
+  VariantLastMovementInfo,
 } from "@omni-commerce/shared-contracts";
 import {
   apiConnectDeleteConnection,
+  apiConnectFetchLastMovements,
+  apiConnectGetLiveStorefrontProduct,
   apiConnectListConnections,
   apiConnectListErrors,
   apiConnectListLogs,
@@ -23,6 +26,7 @@ import {
   apiConnectSaveConnection,
   apiConnectSetAutoSync,
   apiConnectTestConnection,
+  apiConnectToggleStorefrontDealer,
 } from "../utils/api";
 import { formatMinorMoney } from "../utils/format";
 import { CatalogEditModal } from "./CatalogEditModal";
@@ -36,6 +40,78 @@ interface ConnectPageProps {
 
 type ConnectTab = "overview" | "connections" | "storefronts" | "products" | "barcode" | "logs";
 
+interface FormattedMovement {
+  readonly primary: string;
+  readonly secondary: string;
+  readonly isStale: boolean;
+}
+
+function formatLastMovement(
+  isoDate: string | null | undefined,
+  source: string | null | undefined,
+): FormattedMovement {
+  if (!isoDate) {
+    return {
+      primary: "2+ yıldır hareket yok",
+      secondary: "ERP hareketi yok",
+      isStale: true,
+    };
+  }
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoDate.trim());
+  if (!match) {
+    return {
+      primary: "2+ yıldır hareket yok",
+      secondary: "ERP hareketi yok",
+      isStale: true,
+    };
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (Number.isNaN(dt.getTime())) {
+    return {
+      primary: "2+ yıldır hareket yok",
+      secondary: "ERP hareketi yok",
+      isStale: true,
+    };
+  }
+
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const diffDays = Math.max(0, Math.round((todayUtc - dt.getTime()) / 86_400_000));
+  if (diffDays >= 730) {
+    return {
+      primary: "2+ yıldır hareket yok",
+      secondary: "ERP hareketi yok",
+      isStale: true,
+    };
+  }
+
+  const dd = String(day).padStart(2, "0");
+  const mm = String(month).padStart(2, "0");
+  let relText: string;
+  if (diffDays === 0) {
+    relText = "Bugün";
+  } else if (diffDays === 1) {
+    relText = "Dün";
+  } else if (diffDays < 30) {
+    relText = `${diffDays} gün önce`;
+  } else if (diffDays < 365) {
+    const months = Math.max(1, Math.floor(diffDays / 30));
+    relText = `${months} ay önce`;
+  } else {
+    relText = "1 yıl önce";
+  }
+
+  const sourceLabel = source === "storefront" ? "Mağaza Stok" : "ERP Hareket";
+  return {
+    primary: `${dd}.${mm}.${year}`,
+    secondary: `${relText} · ${sourceLabel}`,
+    isStale: false,
+  };
+}
+
 export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPageProps) {
   const [activeTab, setActiveTab] = useState<ConnectTab>("overview");
   const [connections, setConnections] = useState<readonly ErpConnectionSummary[]>([]);
@@ -48,10 +124,14 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
   const [productsTotal, setProductsTotal] = useState<number>(0);
   const [productViewMode, setProductViewMode] = useState<"grouped" | "flat">("grouped");
   const [expandedModels, setExpandedModels] = useState<Readonly<Record<string, boolean>>>({});
+  const [variantMovements, setVariantMovements] = useState<Readonly<Record<string, VariantLastMovementInfo>>>({});
+  const [loadingMovementsByGroup, setLoadingMovementsByGroup] = useState<Readonly<Record<string, boolean>>>({});
   const [logs, setLogs] = useState<readonly ErpSyncLogRow[]>([]);
   const [errors, setErrors] = useState<readonly ErpSyncErrorRow[]>([]);
 
   const [productQuery, setProductQuery] = useState<string>("");
+  const [debouncedQuery, setDebouncedQuery] = useState<string>("");
+  const [searchPending, setSearchPending] = useState<boolean>(false);
   const [onlyInStock, setOnlyInStock] = useState<boolean>(true);
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "passive">("all");
   const [hasImageFilter, setHasImageFilter] = useState<"all" | "yes" | "no">("all");
@@ -61,8 +141,11 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
   const [barcodeMatches, setBarcodeMatches] = useState<readonly ErpSkuStateRow[] | null>(null);
 
   const [loading, setLoading] = useState<boolean>(false);
+  const requestSeqRef = useRef<number>(0);
   const [syncing, setSyncing] = useState<boolean>(false);
   const [togglingCron, setTogglingCron] = useState<boolean>(false);
+  const [togglingDealerKey, setTogglingDealerKey] = useState<string | null>(null);
+  const [openingSiteKey, setOpeningSiteKey] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -114,13 +197,16 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
   }, [gatewayUrl, isLiveMode, loadStorefronts, sessionToken]);
 
   const refreshActiveTabData = useCallback(
-    async (connIdOverride?: string): Promise<void> => {
+    async (connIdOverride?: string, queryOverride?: string): Promise<void> => {
       if (!isLiveMode || !sessionToken) return;
       const targetConnId = connIdOverride ?? selectedConnId;
+      const effectiveQuery = queryOverride !== undefined ? queryOverride : debouncedQuery;
+      const reqId = ++requestSeqRef.current;
       setLoading(true);
       setErrorMsg(null);
       try {
         const ovRes = await apiConnectOverview(gatewayUrl, sessionToken, targetConnId || undefined);
+        if (reqId !== requestSeqRef.current) return;
         if (ovRes.ok && ovRes.data) {
           setOverview(ovRes.data);
         } else if (!ovRes.ok) {
@@ -133,7 +219,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
               gatewayUrl,
               sessionToken,
               targetConnId,
-              productQuery,
+              effectiveQuery,
               onlyInStock,
               {
                 status: statusFilter,
@@ -141,6 +227,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                 dealer: dealerFilter,
               },
             );
+            if (reqId !== requestSeqRef.current) return;
             if (mRes.ok && mRes.data) {
               setModels(mRes.data.models);
               setModelsTotal(mRes.data.totalModels);
@@ -151,9 +238,10 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
               gatewayUrl,
               sessionToken,
               targetConnId,
-              productQuery,
+              effectiveQuery,
               onlyInStock,
             );
+            if (reqId !== requestSeqRef.current) return;
             if (pRes.ok && pRes.data) {
               setProducts(pRes.data.items);
               setProductsTotal(pRes.data.total);
@@ -166,27 +254,43 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
             apiConnectListLogs(gatewayUrl, sessionToken, targetConnId || undefined),
             apiConnectListErrors(gatewayUrl, sessionToken, targetConnId || undefined),
           ]);
+          if (reqId !== requestSeqRef.current) return;
           if (lRes.ok && lRes.data) setLogs(lRes.data);
           if (eRes.ok && eRes.data) setErrors(eRes.data);
         }
       } finally {
-        setLoading(false);
+        if (reqId === requestSeqRef.current) {
+          setLoading(false);
+          setSearchPending(false);
+        }
       }
     },
     [
       activeTab,
       dealerFilter,
+      debouncedQuery,
       gatewayUrl,
       hasImageFilter,
       isLiveMode,
       onlyInStock,
-      productQuery,
       productViewMode,
       selectedConnId,
       sessionToken,
       statusFilter,
     ],
   );
+
+  useEffect(() => {
+    if (productQuery === debouncedQuery) {
+      setSearchPending(false);
+      return;
+    }
+    setSearchPending(true);
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(productQuery);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [productQuery, debouncedQuery]);
 
   useEffect(() => {
     if (!isLiveMode || !sessionToken) return;
@@ -207,6 +311,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
     statusFilter,
     hasImageFilter,
     dealerFilter,
+    debouncedQuery,
     isLiveMode,
     sessionToken,
     refreshActiveTabData,
@@ -241,8 +346,113 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
     }
   }
 
-  function toggleModelRow(groupKey: string): void {
-    setExpandedModels((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  const activeStorefront =
+    storefronts.find((sf) => sf.erpConnectionId === selectedConnId && sf.isEnabled) ??
+    storefronts.find((sf) => sf.erpConnectionId === selectedConnId) ??
+    storefronts[0];
+
+  function toggleModelRow(model: ErpGroupedModelRow): void {
+    const willOpen = !expandedModels[model.groupKey];
+    setExpandedModels((prev) => ({ ...prev, [model.groupKey]: willOpen }));
+
+    if (!willOpen || !isLiveMode || !sessionToken) return;
+    const missingBarcodes = model.variants
+      .filter((v) => !v.lastMovementAt && variantMovements[v.barcode] === undefined)
+      .map((v) => v.barcode);
+    if (missingBarcodes.length === 0 || loadingMovementsByGroup[model.groupKey]) return;
+
+    setLoadingMovementsByGroup((prev) => ({ ...prev, [model.groupKey]: true }));
+    void apiConnectFetchLastMovements(gatewayUrl, sessionToken, {
+      connectionId: model.connectionId,
+      barcodes: missingBarcodes,
+      ...(activeStorefront?.id ? { storefrontConnectionId: activeStorefront.id } : {}),
+    })
+      .then((res) => {
+        if (res.ok && res.data) {
+          setVariantMovements((prev) => {
+            const next = { ...prev };
+            for (const item of res.data!) {
+              next[item.barcode] = item;
+            }
+            return next;
+          });
+        }
+      })
+      .finally(() => {
+        setLoadingMovementsByGroup((prev) => ({ ...prev, [model.groupKey]: false }));
+      });
+  }
+
+  async function handleQuickToggleDealer(model: ErpGroupedModelRow): Promise<void> {
+    if (!sessionToken) return;
+    if (!activeStorefront) {
+      setErrorMsg("Önce Mağaza / T-Soft sekmesinden bir mağaza bağlantısı tanımlayın.");
+      return;
+    }
+    const nextActive = !model.dealerActive;
+    if (nextActive && model.dealerMinor <= 0) {
+      setErrorMsg("Bağlantılı satış fiyatı 0 TL olan üründe bayi görünürlüğü aktif edilemez.");
+      return;
+    }
+    setTogglingDealerKey(model.groupKey);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await apiConnectToggleStorefrontDealer(gatewayUrl, sessionToken, activeStorefront.id, {
+        connectionId: model.connectionId,
+        groupKey: model.groupKey,
+        dealerActive: nextActive,
+        dealerPriceMinor: model.dealerMinor,
+        ...(activeStorefront.defaultDealerGroupId ? { dealerGroupId: activeStorefront.defaultDealerGroupId } : {}),
+      });
+      if (!res.ok || !res.data) {
+        setErrorMsg(res.errorMessage ?? "Bayi görünürlüğü güncellenemedi.");
+        return;
+      }
+      const updatedActive = res.data.dealerActive;
+      setModels((prev) =>
+        prev.map((m) => (m.groupKey === model.groupKey ? { ...m, dealerActive: updatedActive } : m)),
+      );
+      setNotice(res.data.message);
+    } finally {
+      setTogglingDealerKey(null);
+    }
+  }
+
+  async function handleOpenProductSite(model: ErpGroupedModelRow): Promise<void> {
+    if (!activeStorefront?.storeDomain) {
+      setErrorMsg("Mağaza alan adı bulunamadı. Mağaza / T-Soft sekmesini kontrol edin.");
+      return;
+    }
+    const cleanDomain = activeStorefront.storeDomain.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+    if (model.seoSlug?.trim()) {
+      const cleanSlug = model.seoSlug.trim().replace(/^\/+/, "");
+      window.open(`https://${cleanDomain}/${cleanSlug}`, "_blank", "noopener,noreferrer");
+      return;
+    }
+    if (sessionToken && model.externalProductId) {
+      setOpeningSiteKey(model.groupKey);
+      try {
+        const res = await apiConnectGetLiveStorefrontProduct(
+          gatewayUrl,
+          sessionToken,
+          activeStorefront.id,
+          model.externalProductId,
+        );
+        const liveSlug = res.ok ? res.data?.slug?.trim() : "";
+        if (liveSlug) {
+          setModels((prev) =>
+            prev.map((m) => (m.groupKey === model.groupKey ? { ...m, seoSlug: liveSlug } : m)),
+          );
+          window.open(`https://${cleanDomain}/${liveSlug.replace(/^\/+/, "")}`, "_blank", "noopener,noreferrer");
+          return;
+        }
+      } finally {
+        setOpeningSiteKey(null);
+      }
+    }
+    const fallbackQuery = encodeURIComponent(model.productCode || model.productName || "");
+    window.open(`https://${cleanDomain}/arama?q=${fallbackQuery}`, "_blank", "noopener,noreferrer");
   }
 
   function resetForm(): void {
@@ -969,12 +1179,122 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
       {/* TAB 3: PRODUCTS, STOCK & PRICES */}
       {activeTab === "products" && (
         <section className="card">
-          <div className="section-header">
-            <h3 className="section-title">
-              {productViewMode === "grouped"
-                ? `Model Bazlı Ürün & Beden Listesi (${modelsTotal} model · ${productsTotal} barkod)`
-                : `Düz Barkod Listesi (${productsTotal})`}
-            </h3>
+          <div style={{ display: "flex", flexDirection: "column", gap: "12px", marginBottom: "16px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+              <div style={{ position: "relative", flex: "1 1 320px", minWidth: "260px" }}>
+                {loading || searchPending ? (
+                  <span
+                    className="spinner"
+                    aria-hidden="true"
+                    style={{
+                      position: "absolute",
+                      left: "13px",
+                      top: "50%",
+                      marginTop: "-8px",
+                      width: "16px",
+                      height: "16px",
+                      borderWidth: "2.5px",
+                      pointerEvents: "none",
+                    }}
+                  />
+                ) : (
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                    style={{
+                      position: "absolute",
+                      left: "13px",
+                      top: "50%",
+                      transform: "translateY(-50%)",
+                      color: "var(--accent)",
+                      pointerEvents: "none",
+                    }}
+                  >
+                    <circle cx="11" cy="11" r="8" />
+                    <path d="m21 21-4.35-4.35" />
+                  </svg>
+                )}
+                <input
+                  className="input"
+                  style={{
+                    width: "100%",
+                    padding: "10px 36px 10px 38px",
+                    fontSize: "14px",
+                    fontWeight: 500,
+                    borderWidth: "1.5px",
+                    borderColor: "var(--accent)",
+                    boxShadow: "0 0 0 3px rgba(91, 61, 245, 0.08)",
+                  }}
+                  type="text"
+                  placeholder="Ürün adı, model kodu, barkod veya renk ara..."
+                  value={productQuery}
+                  onChange={(e) => setProductQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      setDebouncedQuery(productQuery);
+                      void refreshActiveTabData(undefined, productQuery);
+                    }
+                  }}
+                />
+                {productQuery && (
+                  <button
+                    type="button"
+                    aria-label="Aramayı temizle"
+                    onClick={() => {
+                      setProductQuery("");
+                      setDebouncedQuery("");
+                      void refreshActiveTabData(undefined, "");
+                    }}
+                    style={{
+                      position: "absolute",
+                      right: "10px",
+                      top: "50%",
+                      transform: "translateY(-50%)",
+                      border: "none",
+                      background: "transparent",
+                      cursor: "pointer",
+                      fontSize: "16px",
+                      lineHeight: 1,
+                      opacity: 0.65,
+                      color: "inherit",
+                      padding: "4px",
+                    }}
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{
+                  padding: "10px 18px",
+                  fontSize: "14px",
+                  fontWeight: 600,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "8px",
+                }}
+                disabled={loading || searchPending}
+                onClick={() => {
+                  setDebouncedQuery(productQuery);
+                  void refreshActiveTabData(undefined, productQuery);
+                }}
+              >
+                {(loading || searchPending) && (
+                  <span className="spinner spinner-white" style={{ width: "14px", height: "14px", borderWidth: "2px" }} />
+                )}
+                {loading || searchPending ? "Aranıyor..." : "Ara / Yenile"}
+              </button>
+            </div>
+
             <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
               <div style={{ display: "inline-flex", gap: "4px" }}>
                 <button
@@ -992,17 +1312,6 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                   Düz Barkod
                 </button>
               </div>
-              <input
-                className="input"
-                style={{ width: "220px" }}
-                type="text"
-                placeholder="Model kodu, barkod, ad veya renk..."
-                value={productQuery}
-                onChange={(e) => setProductQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void refreshActiveTabData();
-                }}
-              />
               {productViewMode === "grouped" && (
                 <>
                   <select
@@ -1048,18 +1357,23 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                 />
                 Sadece Stoklular
               </label>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={loading}
-                onClick={() => void refreshActiveTabData()}
-              >
-                {loading ? "Yükleniyor..." : "Ara / Yenile"}
-              </button>
             </div>
           </div>
 
-          {productViewMode === "grouped" ? (
+          {loading || searchPending ? (
+            <div className="search-loading-box" role="status" aria-live="polite">
+              <div className="search-loading-bar" />
+              <span className="spinner" style={{ width: "40px", height: "40px", borderWidth: "4px" }} />
+              <strong style={{ fontSize: "16px", color: "var(--accent)" }}>
+                {productQuery.trim()
+                  ? `"${productQuery.trim()}" için sonuçlar aranıyor...`
+                  : "Ürün listesi yükleniyor..."}
+              </strong>
+              <span style={{ fontSize: "13px", opacity: 0.72 }}>
+                Arama tamamlandığında sonuç listesi otomatik olarak açılacaktır.
+              </span>
+            </div>
+          ) : productViewMode === "grouped" ? (
             models.length === 0 ? (
               <div className="empty-state">
                 <strong>Gösterilecek model kaydı bulunamadı</strong>
@@ -1074,7 +1388,6 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                       <th>Model Kodu / Adı</th>
                       <th>Görsel</th>
                       <th>Renk</th>
-                      <th>Bedenler</th>
                       <th>Stok</th>
                       <th>Site (Liste / Satış)</th>
                       <th>Pazaryeri (Liste / Satış)</th>
@@ -1092,7 +1405,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                         <Fragment key={model.groupKey}>
                           <tr
                             style={{ cursor: "pointer" }}
-                            onClick={() => toggleModelRow(model.groupKey)}
+                            onClick={() => toggleModelRow(model)}
                           >
                             <td style={{ textAlign: "center", fontWeight: 700, opacity: 0.7 }}>
                               {isOpen ? "▾" : "▸"}
@@ -1114,27 +1427,6 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                             </td>
                             <td>{model.colorName || model.colorCode || "-"}</td>
                             <td>
-                              <div style={{ display: "flex", flexWrap: "wrap", gap: "4px", alignItems: "center" }}>
-                                <span className="badge badge-neutral">
-                                  {model.inStockVariantCount}/{model.variantCount} beden
-                                </span>
-                                {model.variants.slice(0, 5).map((v) => (
-                                  <span
-                                    key={v.barcode}
-                                    className={`badge ${v.stockQuantity > 0 ? "badge-success" : "badge-neutral"}`}
-                                    style={{ fontSize: "11px", padding: "2px 6px" }}
-                                  >
-                                    {v.sizeName || v.sizeCode || "STD"}: {v.stockQuantity}
-                                  </span>
-                                ))}
-                                {model.variants.length > 5 && (
-                                  <span style={{ fontSize: "11px", opacity: 0.7 }}>
-                                    +{model.variants.length - 5}
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-                            <td>
                               <span className={`badge ${model.totalStock > 0 ? "badge-success" : "badge-neutral"}`}>
                                 {model.totalStock}
                               </span>
@@ -1154,33 +1446,87 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                               </span>
                             </td>
                             <td>
-                              <span className={`badge ${model.dealerActive ? "badge-success" : "badge-neutral"}`}>
-                                {model.dealerActive ? "Bayi Aktif" : "Bayi Pasif"}
-                              </span>
-                            </td>
-                            <td>
                               <button
                                 type="button"
-                                className="btn btn-secondary"
-                                style={{ padding: "5px 10px", fontSize: "12px" }}
+                                className={`badge ${model.dealerActive ? "badge-success" : "badge-neutral"}`}
+                                disabled={togglingDealerKey === model.groupKey}
+                                title={
+                                  !model.dealerActive && model.dealerMinor <= 0
+                                    ? "Bayi fiyatı 0 TL olduğu için aktif edilemez"
+                                    : model.dealerActive
+                                      ? "Tıklayarak bayi görünürlüğünü pasif yap"
+                                      : "Tıklayarak bayi görünürlüğünü aktif yap"
+                                }
+                                style={{
+                                  cursor:
+                                    togglingDealerKey === model.groupKey
+                                      ? "wait"
+                                      : !model.dealerActive && model.dealerMinor <= 0
+                                        ? "not-allowed"
+                                        : "pointer",
+                                  border: model.dealerActive
+                                    ? "1px solid rgba(22, 163, 74, 0.35)"
+                                    : "1px solid rgba(100, 116, 139, 0.28)",
+                                  opacity: !model.dealerActive && model.dealerMinor <= 0 ? 0.65 : 1,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: "5px",
+                                  whiteSpace: "nowrap",
+                                }}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setEditingModel(model);
+                                  void handleQuickToggleDealer(model);
                                 }}
                               >
-                                Düzenle
+                                {togglingDealerKey === model.groupKey && (
+                                  <span className="spinner" style={{ width: "11px", height: "11px", borderWidth: "2px" }} />
+                                )}
+                                {togglingDealerKey === model.groupKey
+                                  ? "Güncelleniyor..."
+                                  : model.dealerActive
+                                    ? "Bayi Aktif"
+                                    : "Bayi Pasif"}
                               </button>
+                            </td>
+                            <td>
+                              <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  style={{ padding: "5px 10px", fontSize: "12px" }}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setEditingModel(model);
+                                  }}
+                                >
+                                  Düzenle
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  style={{ padding: "5px 10px", fontSize: "12px", whiteSpace: "nowrap" }}
+                                  disabled={openingSiteKey === model.groupKey || !activeStorefront}
+                                  title="Ürünü mağaza sitesinde aç"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleOpenProductSite(model);
+                                  }}
+                                >
+                                  {openingSiteKey === model.groupKey ? "..." : "Site ↗"}
+                                </button>
+                              </div>
                             </td>
                           </tr>
                           {isOpen && (
                             <tr>
-                              <td colSpan={12} style={{ padding: "10px 18px 16px 42px", background: "rgba(128,128,128,0.05)" }}>
+                              <td colSpan={11} style={{ padding: "10px 18px 16px 42px", background: "rgba(128,128,128,0.05)" }}>
                                 <table className="table" style={{ margin: 0 }}>
                                   <thead>
                                     <tr>
                                       <th>Beden</th>
                                       <th>Barkod</th>
                                       <th>Stok</th>
+                                      <th>Son Hareket</th>
                                       <th>Site (Liste / Satış)</th>
                                       <th>Pazaryeri (Liste / Satış)</th>
                                       <th>Bayi</th>
@@ -1188,29 +1534,57 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                                     </tr>
                                   </thead>
                                   <tbody>
-                                    {model.variants.map((v) => (
-                                      <tr key={v.barcode}>
-                                        <td><strong>{v.sizeName || v.sizeCode || "-"}</strong></td>
-                                        <td><code>{v.barcode}</code></td>
-                                        <td>
-                                          <span className={`badge ${v.stockQuantity > 0 ? "badge-success" : "badge-neutral"}`}>
-                                            {v.stockQuantity}
-                                          </span>
-                                        </td>
-                                        <td>
-                                          {formatMinorMoney(v.siteListMinor, model.currency)} /{" "}
-                                          <strong>{formatMinorMoney(v.siteSaleMinor, model.currency)}</strong>
-                                        </td>
-                                        <td>
-                                          {formatMinorMoney(v.marketplaceListMinor, model.currency)} /{" "}
-                                          <strong>{formatMinorMoney(v.marketplaceSaleMinor, model.currency)}</strong>
-                                        </td>
-                                        <td>{formatMinorMoney(v.dealerMinor, model.currency)}</td>
-                                        <td style={{ fontSize: "12px", opacity: 0.75 }}>
-                                          {v.lastSyncedAt.replace("T", " ").slice(0, 19)}
-                                        </td>
-                                      </tr>
-                                    ))}
+                                    {model.variants.map((v) => {
+                                      const fetchedMove = variantMovements[v.barcode];
+                                      const moveIso = v.lastMovementAt ?? fetchedMove?.lastMovementAt ?? null;
+                                      const moveSource = v.lastMovementSource ?? fetchedMove?.source ?? null;
+                                      const isMoveLoading =
+                                        !moveIso && fetchedMove === undefined && Boolean(loadingMovementsByGroup[model.groupKey]);
+                                      const formattedMove = formatLastMovement(moveIso, moveSource);
+                                      return (
+                                        <tr key={v.barcode}>
+                                          <td><strong>{v.sizeName || v.sizeCode || "-"}</strong></td>
+                                          <td><code>{v.barcode}</code></td>
+                                          <td>
+                                            <span className={`badge ${v.stockQuantity > 0 ? "badge-success" : "badge-neutral"}`}>
+                                              {v.stockQuantity}
+                                            </span>
+                                          </td>
+                                          <td>
+                                            {isMoveLoading ? (
+                                              <span style={{ fontSize: "12px", opacity: 0.65 }}>Kontrol ediliyor...</span>
+                                            ) : (
+                                              <div style={{ lineHeight: 1.3 }}>
+                                                <div
+                                                  style={{
+                                                    fontSize: "12.5px",
+                                                    fontWeight: formattedMove.isStale ? 600 : 500,
+                                                    color: formattedMove.isStale ? "#b45309" : "inherit",
+                                                  }}
+                                                >
+                                                  {formattedMove.primary}
+                                                </div>
+                                                <div style={{ fontSize: "11px", opacity: 0.65 }}>
+                                                  {formattedMove.secondary}
+                                                </div>
+                                              </div>
+                                            )}
+                                          </td>
+                                          <td>
+                                            {formatMinorMoney(v.siteListMinor, model.currency)} /{" "}
+                                            <strong>{formatMinorMoney(v.siteSaleMinor, model.currency)}</strong>
+                                          </td>
+                                          <td>
+                                            {formatMinorMoney(v.marketplaceListMinor, model.currency)} /{" "}
+                                            <strong>{formatMinorMoney(v.marketplaceSaleMinor, model.currency)}</strong>
+                                          </td>
+                                          <td>{formatMinorMoney(v.dealerMinor, model.currency)}</td>
+                                          <td style={{ fontSize: "12px", opacity: 0.75 }}>
+                                            {v.lastSyncedAt.replace("T", " ").slice(0, 19)}
+                                          </td>
+                                        </tr>
+                                      );
+                                    })}
                                   </tbody>
                                 </table>
                               </td>
@@ -1452,6 +1826,9 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
           model={editingModel}
           storefront={storefronts.find((s) => s.erpConnectionId === editingModel.connectionId)}
           onClose={() => setEditingModel(null)}
+          onUpdated={() => {
+            void refreshActiveTabData();
+          }}
           onSaved={(msg) => {
             setEditingModel(null);
             setNotice(msg);

@@ -41,7 +41,7 @@ export type UserAccount = z.infer<typeof UserAccountSchema>;
 export const CreateUserInputSchema = z
   .object({
     username: z.string().min(3).max(64).regex(/^[a-zA-Z0-9._-]+$/),
-    password: z.string().min(8).max(128),
+    password: z.string().min(1).max(128),
     fullName: z.string().min(2).max(120),
     email: z.string().email().optional(),
     phoneE164: z.string().regex(/^\+[1-9]\d{7,14}$/).optional(),

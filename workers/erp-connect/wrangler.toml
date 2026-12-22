@@ -13,6 +13,10 @@ binding = "DB"
 database_name = "omni-commerce-core"
 database_id = "f7b05a77-ece8-4b78-ab81-47aed74ef573"
 
+# AI destekli urun aciklama onerisi icin Cloudflare Workers AI baglantisi
+[ai]
+binding = "AI"
+
 # Otomatik stok/fiyat cekimi icin 5 dakikalik Cron tetikleyici
 [triggers]
 crons = ["*/5 * * * *"]

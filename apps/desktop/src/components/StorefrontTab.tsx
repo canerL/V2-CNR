@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { Fragment, useState, type FormEvent } from "react";
 import type { ErpConnectionSummary, StorefrontConnectionSummary } from "@omni-commerce/shared-contracts";
 import {
   apiConnectDeleteStorefront,
@@ -7,6 +7,7 @@ import {
   apiConnectSaveStorefront,
   apiConnectSetStorefrontDealerGroup,
   apiConnectTestStorefront,
+  apiConnectUpdateStorefrontRestV1,
 } from "../utils/api";
 
 interface StorefrontTabProps {
@@ -36,7 +37,13 @@ export function StorefrontTab({
   const [apiVersion, setApiVersion] = useState<string>("2026-01");
   const [clientId, setClientId] = useState<string>("");
   const [clientSecret, setClientSecret] = useState<string>("");
+  const [restV1Username, setRestV1Username] = useState<string>("");
+  const [restV1Password, setRestV1Password] = useState<string>("");
   const [saving, setSaving] = useState<boolean>(false);
+
+  const [editingRestV1Id, setEditingRestV1Id] = useState<string | null>(null);
+  const [editV1User, setEditV1User] = useState<string>("");
+  const [editV1Pass, setEditV1Pass] = useState<string>("");
 
   const [busyId, setBusyId] = useState<string | null>(null);
   const [pullProgress, setPullProgress] = useState<string | null>(null);
@@ -66,6 +73,9 @@ export function StorefrontTab({
         apiVersion: apiVersion.trim() || "2026-01",
         clientId: clientId.trim(),
         clientSecret: clientSecret.trim(),
+        ...(restV1Username.trim() && restV1Password.trim()
+          ? { restV1Username: restV1Username.trim(), restV1Password: restV1Password.trim() }
+          : {}),
       });
       if (!res.ok || !res.data) {
         onError(res.errorMessage ?? "Mağaza bağlantısı kaydedilemedi.");
@@ -75,6 +85,8 @@ export function StorefrontTab({
       setStoreDomain("");
       setClientId("");
       setClientSecret("");
+      setRestV1Username("");
+      setRestV1Password("");
       await onRefreshStorefronts();
       onNotice(`"${res.data.label}" AES-256-GCM ile şifrelenerek kaydedildi. Şimdi 'Test Et' ile doğrulayabilirsiniz.`);
     } finally {
@@ -152,6 +164,32 @@ export function StorefrontTab({
     } finally {
       setBusyId(null);
       setPullProgress(null);
+    }
+  }
+
+  async function handleSaveRestV1(sf: StorefrontConnectionSummary, clear = false): Promise<void> {
+    setBusyId(sf.id);
+    onError(null);
+    onNotice(null);
+    try {
+      const res = await apiConnectUpdateStorefrontRestV1(
+        gatewayUrl,
+        sessionToken,
+        sf.id,
+        clear ? "" : editV1User.trim(),
+        clear ? "" : editV1Pass.trim(),
+      );
+      if (!res.ok || !res.data) {
+        onError(res.errorMessage ?? "REST v1 ayarları kaydedilemedi.");
+        return;
+      }
+      setEditingRestV1Id(null);
+      setEditV1User("");
+      setEditV1Pass("");
+      await onRefreshStorefronts();
+      onNotice(res.data.message);
+    } finally {
+      setBusyId(null);
     }
   }
 
@@ -266,6 +304,27 @@ export function StorefrontTab({
                 onChange={(e) => setClientSecret(e.target.value)}
               />
             </div>
+            <div>
+              <label className="field-label" htmlFor="sf-v1-user">REST v1 Webservis Kullanıcı Adı (Opsiyonel)</label>
+              <input
+                id="sf-v1-user"
+                className="input"
+                placeholder="Ek kategoriler için webservis kullanıcısı"
+                value={restV1Username}
+                onChange={(e) => setRestV1Username(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="field-label" htmlFor="sf-v1-pass">REST v1 Webservis Şifresi (Opsiyonel)</label>
+              <input
+                id="sf-v1-pass"
+                className="input"
+                type="password"
+                placeholder="Webservis şifresi"
+                value={restV1Password}
+                onChange={(e) => setRestV1Password(e.target.value)}
+              />
+            </div>
           </div>
 
           <div>
@@ -307,7 +366,8 @@ export function StorefrontTab({
                 {storefronts.map((sf) => {
                   const isBusy = busyId === sf.id;
                   return (
-                    <tr key={sf.id}>
+                    <Fragment key={sf.id}>
+                    <tr>
                       <td>
                         <strong>{sf.label}</strong>
                         <div style={{ fontSize: "12px", opacity: 0.75 }}>
@@ -316,10 +376,20 @@ export function StorefrontTab({
                       </td>
                       <td>
                         <code>{sf.storeDomain}</code>
-                        <div style={{ fontSize: "11px", opacity: 0.7 }}>v3 / {sf.apiVersion}</div>
+                        <div style={{ display: "flex", alignItems: "center", gap: "6px", marginTop: "4px", flexWrap: "wrap" }}>
+                          <span style={{ fontSize: "11px", opacity: 0.7 }}>v3 / {sf.apiVersion}</span>
+                          <span className={`badge ${sf.hasRestV1 ? "badge-success" : "badge-neutral"}`} style={{ fontSize: "10px", padding: "2px 6px" }}>
+                            {sf.hasRestV1 ? "+ REST v1" : "Sadece v3"}
+                          </span>
+                        </div>
                       </td>
                       <td>
                         <code>{sf.clientIdMasked}</code>
+                        {sf.hasRestV1 && sf.restV1UsernameMasked && (
+                          <div style={{ fontSize: "11px", opacity: 0.7, marginTop: "2px" }}>
+                            v1: <code>{sf.restV1UsernameMasked}</code>
+                          </div>
+                        )}
                       </td>
                       <td>
                         <div style={{ display: "flex", flexDirection: "column", gap: "6px", minWidth: "170px" }}>
@@ -390,6 +460,22 @@ export function StorefrontTab({
                             type="button"
                             className="btn btn-secondary"
                             disabled={isBusy}
+                            onClick={() => {
+                              if (editingRestV1Id === sf.id) {
+                                setEditingRestV1Id(null);
+                              } else {
+                                setEditingRestV1Id(sf.id);
+                                setEditV1User("");
+                                setEditV1Pass("");
+                              }
+                            }}
+                          >
+                            {sf.hasRestV1 ? "REST v1 Düzenle" : "REST v1 Ekle"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            disabled={isBusy}
                             onClick={() => void handlePullCategories(sf)}
                           >
                             Kategorileri Çek
@@ -413,6 +499,72 @@ export function StorefrontTab({
                         </div>
                       </td>
                     </tr>
+                    {editingRestV1Id === sf.id && (
+                      <tr>
+                        <td colSpan={6} style={{ background: "var(--bg-subtle, rgba(148,163,184,0.08))", padding: "14px 16px" }}>
+                          <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                            <div style={{ fontSize: "13px", fontWeight: 600 }}>
+                              T-Soft REST v1 Webservis Ayarı ({sf.label})
+                            </div>
+                            <div style={{ fontSize: "12px", opacity: 0.8 }}>
+                              T-Soft panelinde <strong>Ayarlar &gt; Kullanıcı Yönetimi &gt; Web Servis Kullanıcıları</strong> bölümündeki kullanıcı adı ve şifreyi girin. Kaydederken oturum canlı olarak doğrulanır; ek kategoriler ve bayi özel fiyatları eksiksiz çekilir.
+                            </div>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: "10px", alignItems: "flex-end" }}>
+                              <div style={{ minWidth: "200px", flex: "1 1 200px" }}>
+                                <label className="field-label" htmlFor={`v1-u-${sf.id}`}>Webservis Kullanıcı Adı</label>
+                                <input
+                                  id={`v1-u-${sf.id}`}
+                                  className="input"
+                                  placeholder="Webservis kullanıcı adı"
+                                  value={editV1User}
+                                  onChange={(e) => setEditV1User(e.target.value)}
+                                />
+                              </div>
+                              <div style={{ minWidth: "200px", flex: "1 1 200px" }}>
+                                <label className="field-label" htmlFor={`v1-p-${sf.id}`}>Webservis Şifresi</label>
+                                <input
+                                  id={`v1-p-${sf.id}`}
+                                  className="input"
+                                  type="password"
+                                  placeholder="Webservis şifresi"
+                                  value={editV1Pass}
+                                  onChange={(e) => setEditV1Pass(e.target.value)}
+                                />
+                              </div>
+                              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-primary"
+                                  disabled={isBusy || !editV1User.trim() || !editV1Pass.trim()}
+                                  onClick={() => void handleSaveRestV1(sf, false)}
+                                >
+                                  {isBusy ? "Doğrulanıyor..." : "Doğrula ve Kaydet"}
+                                </button>
+                                {sf.hasRestV1 && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    disabled={isBusy}
+                                    onClick={() => void handleSaveRestV1(sf, true)}
+                                  >
+                                    REST v1 Kaldır
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  disabled={isBusy}
+                                  onClick={() => setEditingRestV1Id(null)}
+                                >
+                                  Vazgeç
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   );
                 })}
               </tbody>

@@ -10,6 +10,7 @@ import type {
   ErpSkuStateRow,
   ErpSyncErrorRow,
   ErpSyncLogRow,
+  FetchLastMovementsInput,
   SaveCatalogCategoryInput,
   SaveCatalogModelInput,
   SaveErpConnectionInput,
@@ -22,6 +23,7 @@ import type {
   StorefrontPullProductsResult,
   StorefrontPushModelResult,
   StorefrontRelatedProduct,
+  VariantLastMovementInfo,
 } from "@omni-commerce/shared-contracts";
 import type { ChannelConnectionSummary, ManagedUser } from "../types/ui";
 
@@ -385,6 +387,8 @@ export async function apiConnectSuggestCategories(
   connectionId: string,
   title: string,
   color: string,
+  description?: string,
+  filterValues?: readonly string[],
 ): Promise<ApiCallResult<readonly { readonly categoryId: string; readonly name: string; readonly fullPath: string; readonly score: number; readonly reason: string }[]>> {
   const res = await requestGateway<{
     readonly suggestions: readonly {
@@ -396,10 +400,42 @@ export async function apiConnectSuggestCategories(
     }[];
   }>(gatewayUrl, token, "/api/v1/connect/catalog/suggest-categories", {
     method: "POST",
-    body: JSON.stringify({ connectionId, title, color }),
+    body: JSON.stringify({
+      connectionId,
+      title,
+      color,
+      ...(description ? { description } : {}),
+      ...(filterValues && filterValues.length > 0 ? { filterValues } : {}),
+    }),
   });
   if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
   return { ok: true, data: res.data?.suggestions ?? [] };
+}
+
+export async function apiConnectSuggestDescription(
+  gatewayUrl: string,
+  token: string,
+  payload: {
+    readonly title: string;
+    readonly modelCode?: string;
+    readonly color?: string;
+    readonly desi?: number;
+    readonly categories?: readonly string[];
+    readonly filters?: ReadonlyArray<{ readonly groupName: string; readonly value: string }>;
+    readonly existingDescription?: string;
+  },
+): Promise<ApiCallResult<{ readonly descriptionHtml: string; readonly provider: string }>> {
+  const res = await requestGateway<{ readonly descriptionHtml: string; readonly provider: string }>(
+    gatewayUrl,
+    token,
+    "/api/v1/connect/catalog/suggest-description",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+  if (!res.ok || !res.data) return { ok: false, errorMessage: res.errorMessage ?? "AI açıklaması oluşturulamadı." };
+  return { ok: true, data: res.data };
 }
 
 export async function apiConnectListProducts(
@@ -419,6 +455,22 @@ export async function apiConnectListProducts(
   return requestGateway(gatewayUrl, token, `/api/v1/connect/products?${params.toString()}`, {
     method: "GET",
   });
+}
+
+export async function apiConnectFetchLastMovements(
+  gatewayUrl: string,
+  token: string,
+  input: FetchLastMovementsInput,
+): Promise<ApiCallResult<readonly VariantLastMovementInfo[]>> {
+  const res = await requestGateway<{ readonly movements: readonly VariantLastMovementInfo[] }>(
+    gatewayUrl,
+    token,
+    "/api/v1/connect/models/last-movements",
+    { method: "POST", body: JSON.stringify(input) },
+    25000,
+  );
+  if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
+  return { ok: true, data: res.data?.movements ?? [] };
 }
 
 export async function apiConnectLookupBarcode(
@@ -564,6 +616,24 @@ export async function apiConnectSetStorefrontDealerGroup(
   });
 }
 
+export async function apiConnectUpdateStorefrontRestV1(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+  restV1Username: string,
+  restV1Password: string,
+): Promise<
+  ApiCallResult<{
+    readonly storefront: StorefrontConnectionSummary | null;
+    readonly message: string;
+  }>
+> {
+  return requestGateway(gatewayUrl, token, `/api/v1/connect/storefronts/${encodeURIComponent(id)}/rest-v1`, {
+    method: "PATCH",
+    body: JSON.stringify({ restV1Username, restV1Password }),
+  });
+}
+
 export async function apiConnectGetLiveStorefrontProduct(
   gatewayUrl: string,
   token: string,
@@ -628,5 +698,35 @@ export async function apiConnectPushStorefrontModel(
       body: JSON.stringify(payload),
     },
     30000,
+  );
+}
+
+export async function apiConnectToggleStorefrontDealer(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+  payload: {
+    readonly connectionId: string;
+    readonly groupKey: string;
+    readonly dealerActive: boolean;
+    readonly dealerPriceMinor?: number;
+    readonly dealerGroupId?: string;
+  },
+): Promise<
+  ApiCallResult<{
+    readonly dealerActive: boolean;
+    readonly externalProductId: string;
+    readonly message: string;
+  }>
+> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/storefronts/${encodeURIComponent(id)}/toggle-dealer`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    25000,
   );
 }

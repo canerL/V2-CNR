@@ -8,6 +8,8 @@ import type {
   StorefrontConnectionSummary,
   StorefrontCustomerGroup,
   StorefrontFilterGroup,
+  StorefrontPushResultsMap,
+  StorefrontPushStepResult,
   StorefrontRelatedProduct,
 } from "@omni-commerce/shared-contracts";
 import {
@@ -19,6 +21,7 @@ import {
   apiConnectSaveCatalogModel,
   apiConnectSearchStorefrontProducts,
   apiConnectSuggestCategories,
+  apiConnectSuggestDescription,
 } from "../utils/api";
 
 interface CatalogEditModalProps {
@@ -28,6 +31,17 @@ interface CatalogEditModalProps {
   readonly storefront?: StorefrontConnectionSummary | undefined;
   readonly onClose: () => void;
   readonly onSaved: (message: string) => void;
+  readonly onUpdated?: (message: string) => void;
+}
+
+interface SaveLogEntry {
+  readonly ok: boolean;
+  readonly status: "success" | "partial" | "error";
+  readonly timestamp: string;
+  readonly summary: string;
+  readonly errors: readonly string[];
+  readonly results?: StorefrontPushResultsMap;
+  readonly rawJson: Record<string, unknown>;
 }
 
 interface SuggestedCategory {
@@ -59,9 +73,12 @@ function resolveDealerGroupsForModal(
 }
 
 function isUsableLocalDescription(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  if (/^\d{1,6}$/.test(trimmed)) return false;
+  const plain = raw
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .trim();
+  if (!plain) return false;
+  if (/^\d{1,6}$/.test(plain)) return false;
   return true;
 }
 
@@ -153,9 +170,11 @@ export function CatalogEditModal({
   storefront,
   onClose,
   onSaved,
+  onUpdated,
 }: CatalogEditModalProps) {
   const [loading, setLoading] = useState<boolean>(true);
   const [liveLoading, setLiveLoading] = useState<boolean>(false);
+  const [initialLoading, setInitialLoading] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
@@ -169,19 +188,23 @@ export function CatalogEditModal({
 
   // Images
   const [images, setImages] = useState<readonly CatalogImageItem[]>([]);
-  const [imageUrlInput, setImageUrlInput] = useState<string>("");
 
   // Categories
   const [categories, setCategories] = useState<readonly CatalogCategoryNode[]>([]);
   const [selectedCategoryIds, setSelectedCategoryIds] = useState<readonly string[]>([]);
   const [primaryCategoryId, setPrimaryCategoryId] = useState<string>("");
+  const primaryCategoryNode = useMemo(
+    () => (primaryCategoryId ? categories.find((cat) => cat.categoryId === primaryCategoryId) ?? null : null),
+    [categories, primaryCategoryId],
+  );
   const [categoryDrawerOpen, setCategoryDrawerOpen] = useState<boolean>(false);
   const [categorySearch, setCategorySearch] = useState<string>("");
   const [onlySelectedCats, setOnlySelectedCats] = useState<boolean>(false);
-  const [expandedCatIds, setExpandedCatIds] = useState<ReadonlySet<string>>(new Set());
+  const [expandOverrides, setExpandOverrides] = useState<Record<string, boolean>>({});
   const [refreshingCats, setRefreshingCats] = useState<boolean>(false);
   const [suggestions, setSuggestions] = useState<readonly SuggestedCategory[]>([]);
   const [suggestingCats, setSuggestingCats] = useState<boolean>(false);
+  const [suggestingDesc, setSuggestingDesc] = useState<boolean>(false);
 
   // Accordions: SEO, Related, Filters
   const [seoOpen, setSeoOpen] = useState<boolean>(false);
@@ -205,6 +228,7 @@ export function CatalogEditModal({
   const [filterValInput, setFilterValInput] = useState<string>("");
   const [tsoftFilterGroups, setTsoftFilterGroups] = useState<readonly StorefrontFilterGroup[]>([]);
   const [assignedFiltersMap, setAssignedFiltersMap] = useState<Record<string, readonly string[]>>({});
+  const initialFilterGroupIdsRef = useRef<Set<string>>(new Set());
   const [filterGroupSearch, setFilterGroupSearch] = useState<Record<string, string>>({});
   const [onlySelectedFilterGroups, setOnlySelectedFilterGroups] = useState<boolean>(false);
   const [pushFilters, setPushFilters] = useState<boolean>(false);
@@ -214,13 +238,19 @@ export function CatalogEditModal({
   const defaultDealerId = visibleDealerGroups[0]?.id ?? "";
   const [dealerGroupCode, setDealerGroupCode] = useState<string>(defaultDealerId);
   const [dealerPriceText, setDealerPriceText] = useState<string>("");
-  const [dealerActive, setDealerActive] = useState<boolean>(model.dealerActive);
+  const [dealerActive, setDealerActive] = useState<boolean>(model.dealerMinor > 0 ? model.dealerActive : false);
+  const hasAppDealerSettingRef = useRef<boolean>(false);
 
   // Outbox / Storefront Push Flags
   const [pushImages, setPushImages] = useState<boolean>(false);
   const [pushCategories, setPushCategories] = useState<boolean>(false);
   const [pushStockPrices, setPushStockPrices] = useState<boolean>(false);
   const [pushDealerPrice, setPushDealerPrice] = useState<boolean>(false);
+
+  // Save / Push Activity Log Panel
+  const [saveLog, setSaveLog] = useState<SaveLogEntry | null>(null);
+  const [logExpanded, setLogExpanded] = useState<boolean>(false);
+  const [logCopied, setLogCopied] = useState<boolean>(false);
 
   const hydrateLiveStorefront = useCallback(async () => {
     if (!storefront || !model.externalProductId) return;
@@ -244,8 +274,13 @@ export function CatalogEditModal({
       if (live.images.length > 0) {
         setImages(live.images);
       }
-      if (live.categoryIds.length > 0) {
+      if (live.categoryIds.length > 1) {
         setSelectedCategoryIds(live.categoryIds);
+      } else if (live.categoryIds.length === 1) {
+        setSelectedCategoryIds((prev) => {
+          if (prev.length === 0 || prev.length >= 25) return live.categoryIds;
+          return Array.from(new Set([...prev, ...live.categoryIds]));
+        });
       }
       if (live.primaryCategoryId) {
         setPrimaryCategoryId(live.primaryCategoryId);
@@ -254,22 +289,28 @@ export function CatalogEditModal({
       if (live.seoDescription) setSeoDescription((prev) => prev || live.seoDescription);
       if (live.slug) setSeoSlug((prev) => prev || live.slug);
       if (live.dealerPrice !== undefined && live.dealerPrice > 0) {
-        setDealerPriceText(live.dealerPrice.toFixed(2));
+        setDealerPriceText((prev) => (prev ? prev : live.dealerPrice!.toFixed(2)));
       }
       if (live.dealerActive !== undefined) {
-        setDealerActive(live.dealerActive);
+        setDealerActive(model.dealerMinor > 0 ? live.dealerActive : false);
       }
 
-      if (live.relatedProducts.length > 0) {
-        setRelatedItems(live.relatedProducts);
+      const filteredRelated = live.relatedProducts.filter((r) => r.id !== model.externalProductId);
+      if (filteredRelated.length > 0) {
+        setRelatedItems(filteredRelated);
       }
       if (live.filterGroups.length > 0) {
         setTsoftFilterGroups(live.filterGroups);
       }
       const nextMap: Record<string, readonly string[]> = {};
+      const initGroups = new Set<string>();
       for (const af of live.assignedFilters) {
         nextMap[af.groupId] = af.optionIds;
+        if (af.optionIds.length > 0 || af.decimalValue) {
+          initGroups.add(af.groupId);
+        }
       }
+      initialFilterGroupIdsRef.current = initGroups;
       setAssignedFiltersMap(nextMap);
     } finally {
       setLiveLoading(false);
@@ -320,9 +361,11 @@ export function CatalogEditModal({
               ? ov.dealerGroupCode
               : defaultDealerId || ov.dealerGroupCode || "";
         setDealerGroupCode(resolvedDealer);
-        setDealerActive(ov.dealerActive);
-        const initialDealerMinor = ov.dealerPriceMinor > 0 ? ov.dealerPriceMinor : model.dealerMinor;
+        hasAppDealerSettingRef.current = Boolean(ov.dealerGroupCode);
+        // Prefer ERP connected dealer price (BAGLANTILI SATIS FIYATI) automatically unless overridden
+        const initialDealerMinor = model.dealerMinor > 0 ? model.dealerMinor : ov.dealerPriceMinor;
         setDealerPriceText(initialDealerMinor > 0 ? (initialDealerMinor / 100).toFixed(2) : "");
+        setDealerActive(initialDealerMinor > 0 ? ov.dealerActive : false);
       } else if (!ovRes.ok) {
         setErrorMsg(ovRes.errorMessage ?? "Yerel katalog kaydı okunamadı.");
       }
@@ -343,14 +386,23 @@ export function CatalogEditModal({
   ]);
 
   useEffect(() => {
-    void loadData().then(() => hydrateLiveStorefront());
+    let active = true;
+    setInitialLoading(true);
+    void loadData()
+      .then(() => hydrateLiveStorefront())
+      .finally(() => {
+        if (active) setInitialLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [loadData, hydrateLiveStorefront]);
 
   useEffect(() => {
     if (!showHtmlSource && editorRef.current && editorRef.current.innerHTML !== descriptionHtml) {
       editorRef.current.innerHTML = descriptionHtml;
     }
-  }, [descriptionHtml, showHtmlSource, loading]);
+  }, [descriptionHtml, showHtmlSource, loading, initialLoading]);
 
   function normalizeImageOrder(list: readonly CatalogImageItem[]): readonly CatalogImageItem[] {
     return list.map((img, idx) => ({
@@ -391,25 +443,6 @@ export function CatalogEditModal({
     event.target.value = "";
   }
 
-  function handleAddImageUrl(): void {
-    const trimmed = imageUrlInput.trim();
-    if (!/^https?:\/\/.+/i.test(trimmed)) {
-      setErrorMsg("Geçerli bir görsel web adresi girin.");
-      return;
-    }
-    setImages((prev) =>
-      normalizeImageOrder([
-        ...prev,
-        {
-          id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          url: trimmed,
-          sortOrder: prev.length,
-          isCover: prev.length === 0,
-        },
-      ]),
-    );
-    setImageUrlInput("");
-  }
 
   function moveImage(index: number, delta: -1 | 1): void {
     const target = index + delta;
@@ -447,6 +480,7 @@ export function CatalogEditModal({
       }
       return next;
     });
+    setPushCategories(true);
   }
 
   async function handleRefreshCategories(): Promise<void> {
@@ -465,24 +499,37 @@ export function CatalogEditModal({
     }
   }
 
-  function toggleExpandCategory(catId: string): void {
-    setExpandedCatIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(catId)) next.delete(catId);
-      else next.add(catId);
-      return next;
-    });
+  function toggleExpandCategory(catId: string, currentlyExpanded: boolean): void {
+    setExpandOverrides((prev) => ({
+      ...prev,
+      [catId]: !currentlyExpanded,
+    }));
   }
 
   async function handleSuggestCategories(): Promise<void> {
     setSuggestingCats(true);
     try {
+      const selectedFilterLabels: string[] = [];
+      for (const fg of tsoftFilterGroups) {
+        const pickedIds = assignedFiltersMap[fg.id] ?? [];
+        if (pickedIds.length === 0) continue;
+        const optMap = new Map(fg.options.map((o) => [o.id, o.name]));
+        for (const oid of pickedIds) {
+          const label = optMap.get(oid);
+          if (label) selectedFilterLabels.push(label);
+        }
+      }
+      for (const f of filters) {
+        if (f.value) selectedFilterLabels.push(f.value);
+      }
       const res = await apiConnectSuggestCategories(
         gatewayUrl,
         sessionToken,
         model.connectionId,
         customTitle || model.productName,
         model.colorName || model.colorCode,
+        descriptionHtml,
+        selectedFilterLabels,
       );
       if (res.ok && res.data) {
         setSuggestions(res.data);
@@ -499,6 +546,57 @@ export function CatalogEditModal({
     setSelectedCategoryIds((prev) => Array.from(new Set([...prev, ...ids])));
     if (!primaryCategoryId && ids[0]) {
       setPrimaryCategoryId(ids[0]);
+    }
+    setPushCategories(true);
+  }
+
+  async function handleSuggestDescription(): Promise<void> {
+    setSuggestingDesc(true);
+    setErrorMsg(null);
+    try {
+      const catMap = new Map(categories.map((c) => [c.categoryId, c.fullPath || c.name]));
+      const selectedCategoryNames = selectedCategoryIds
+        .map((id) => catMap.get(id))
+        .filter((v): v is string => Boolean(v));
+
+      const filterPairs: Array<{ groupName: string; value: string }> = [];
+      for (const fg of tsoftFilterGroups) {
+        const pickedIds = assignedFiltersMap[fg.id] ?? [];
+        if (pickedIds.length === 0) continue;
+        const optMap = new Map(fg.options.map((o) => [o.id, o.name]));
+        const labels = pickedIds.map((oid) => optMap.get(oid)).filter((v): v is string => Boolean(v));
+        if (labels.length > 0) {
+          filterPairs.push({ groupName: fg.name, value: labels.join(", ") });
+        }
+      }
+      for (const f of filters) {
+        if (f.key && f.value) {
+          filterPairs.push({ groupName: f.key, value: f.value });
+        }
+      }
+
+      const res = await apiConnectSuggestDescription(gatewayUrl, sessionToken, {
+        title: customTitle || model.productName,
+        modelCode: model.productCode,
+        color: model.colorName || model.colorCode,
+        ...(Number(desi) > 0 ? { desi: Number(desi) } : {}),
+        categories: selectedCategoryNames,
+        filters: filterPairs,
+        existingDescription: descriptionHtml,
+      });
+
+      if (!res.ok || !res.data?.descriptionHtml) {
+        setErrorMsg(res.errorMessage ?? "AI açıklaması oluşturulamadı.");
+        return;
+      }
+
+      const generated = res.data.descriptionHtml;
+      setDescriptionHtml(generated);
+      if (editorRef.current) {
+        editorRef.current.innerHTML = generated;
+      }
+    } finally {
+      setSuggestingDesc(false);
     }
   }
 
@@ -623,9 +721,11 @@ export function CatalogEditModal({
     return Object.values(assignedFiltersMap).reduce((sum, list) => sum + list.length, 0);
   }, [assignedFiltersMap, filters.length, tsoftFilterGroups.length]);
 
-  async function handleSave(): Promise<void> {
+  async function handleSave(closeAfter: boolean): Promise<void> {
     setSaving(true);
     setErrorMsg(null);
+    setLogCopied(false);
+    const nowTime = new Date().toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
     try {
       const parsedDealer = Number.parseFloat(dealerPriceText.replace(",", "."));
       const dealerPriceMinor = Number.isFinite(parsedDealer) && parsedDealer > 0 ? Math.round(parsedDealer * 100) : 0;
@@ -644,7 +744,11 @@ export function CatalogEditModal({
             })
           : [...filters];
 
-      const relatedIds = relatedItems.map((r) => r.id);
+      const relatedIds = relatedItems
+        .map((r) => r.id)
+        .filter((rid) => rid !== model.externalProductId);
+      const latestDescriptionHtml =
+        !showHtmlSource && editorRef.current ? editorRef.current.innerHTML : descriptionHtml;
 
       const res = await apiConnectSaveCatalogModel(gatewayUrl, sessionToken, {
         connectionId: model.connectionId,
@@ -652,7 +756,7 @@ export function CatalogEditModal({
         productCode: model.productCode,
         colorCode: model.colorCode,
         customTitle: customTitle.trim(),
-        descriptionHtml,
+        descriptionHtml: latestDescriptionHtml,
         desi: Number.isFinite(desi) && desi >= 0 ? desi : 0,
         isPublished,
         dealerActive,
@@ -676,7 +780,21 @@ export function CatalogEditModal({
       });
 
       if (!res.ok) {
-        setErrorMsg(res.errorMessage ?? "Ürün bilgileri kaydedilemedi.");
+        const errText = res.errorMessage ?? "Ürün bilgileri yerel kataloğa kaydedilemedi.";
+        setErrorMsg(errText);
+        setSaveLog({
+          ok: false,
+          status: "error",
+          timestamp: nowTime,
+          summary: errText,
+          errors: [errText],
+          rawJson: {
+            ok: false,
+            error: errText,
+            results: { dbSaved: false },
+          },
+        });
+        setLogExpanded(true);
         return;
       }
 
@@ -684,23 +802,23 @@ export function CatalogEditModal({
         ? `"${customTitle.trim() || model.productCode}" yerel kataloğa kaydedildi ve gönderim kuyruğuna eklendi.`
         : `"${customTitle.trim() || model.productCode}" yerel kataloğa kaydedildi.`;
 
-      const shouldPushToStorefront =
-        Boolean(storefront && model.externalProductId) &&
-        (pushCategories ||
-          pushStockPrices ||
-          pushDealerPrice ||
-          pushRelated ||
-          pushFilters ||
-          isPublished !== model.isPublished);
+      const shouldPushToStorefront = Boolean(storefront && model.externalProductId);
+      let allStepsOk = true;
 
       if (shouldPushToStorefront && storefront && model.externalProductId) {
+        // Only push filter groups that currently have selections OR were previously assigned and cleared
         const filterAssignments: (StorefrontAssignedFilter & { inputType?: "multi" | "single" | "decimal" })[] =
           pushFilters
-            ? tsoftFilterGroups.map((g) => ({
-                groupId: g.id,
-                optionIds: assignedFiltersMap[g.id] ?? [],
-                inputType: g.inputType,
-              }))
+            ? tsoftFilterGroups
+                .filter((g) => {
+                  const sel = assignedFiltersMap[g.id] ?? [];
+                  return sel.length > 0 || initialFilterGroupIdsRef.current.has(g.id);
+                })
+                .map((g) => ({
+                  groupId: g.id,
+                  optionIds: assignedFiltersMap[g.id] ?? [],
+                  inputType: g.inputType,
+                }))
             : [];
 
         const pushRes = await apiConnectPushStorefrontModel(gatewayUrl, sessionToken, storefront.id, {
@@ -717,17 +835,97 @@ export function CatalogEditModal({
           },
           ...(filterAssignments.length > 0 ? { filterAssignments } : {}),
         });
+
         if (pushRes.ok && pushRes.data) {
-          finalMsg = `${finalMsg} ${pushRes.data.message}`;
+          const data = pushRes.data;
+          const stepErrors = data.errors ?? [];
+          allStepsOk = data.allSucceeded !== false && stepErrors.length === 0;
+          finalMsg = `${finalMsg} ${data.message}`;
+          if (pushFilters && allStepsOk) {
+            const nextInit = new Set<string>();
+            for (const g of tsoftFilterGroups) {
+              if ((assignedFiltersMap[g.id] ?? []).length > 0) nextInit.add(g.id);
+            }
+            initialFilterGroupIdsRef.current = nextInit;
+          }
+          setSaveLog({
+            ok: allStepsOk,
+            status: allStepsOk ? "success" : data.pushed ? "partial" : "error",
+            timestamp: nowTime,
+            summary: data.message,
+            errors: stepErrors,
+            ...(data.results ? { results: data.results } : {}),
+            rawJson: {
+              ok: allStepsOk,
+              externalProductId: data.externalProductId,
+              actionsApplied: data.actionsApplied,
+              ...(stepErrors.length > 0 ? { errors: stepErrors } : {}),
+              results: data.results ?? { dbSaved: true },
+            },
+          });
+          if (!allStepsOk) {
+            setLogExpanded(true);
+            setErrorMsg(`Bazı adımlarda hata oluştu: ${stepErrors.join(" | ")}`);
+          }
         } else if (!pushRes.ok) {
-          setErrorMsg(`Yerel kayıt başarılı ancak mağazaya gönderim başarısız: ${pushRes.errorMessage ?? ""}`);
-          return;
+          allStepsOk = false;
+          const errText = pushRes.errorMessage ?? "Mağaza API isteği başarısız oldu.";
+          setErrorMsg(`Yerel kayıt başarılı ancak mağazaya gönderim başarısız: ${errText}`);
+          setSaveLog({
+            ok: false,
+            status: "error",
+            timestamp: nowTime,
+            summary: `Mağaza gönderimi başarısız: ${errText}`,
+            errors: [errText],
+            rawJson: {
+              ok: false,
+              error: errText,
+              results: { dbSaved: true },
+            },
+          });
+          setLogExpanded(true);
         }
+      } else {
+        setSaveLog({
+          ok: true,
+          status: "success",
+          timestamp: nowTime,
+          summary: finalMsg,
+          errors: [],
+          results: {
+            dbSaved: true,
+            tsoftProduct: null,
+            tsoftDescription: null,
+            tsoftCategories: null,
+            tsoftRelated: null,
+            tsoftFilters: null,
+            tsoftDealerPrice: null,
+          },
+          rawJson: {
+            ok: true,
+            results: { dbSaved: true },
+          },
+        });
       }
 
-      onSaved(finalMsg);
+      if (closeAfter && allStepsOk) {
+        onSaved(finalMsg);
+      } else {
+        onUpdated?.(finalMsg);
+      }
     } finally {
       setSaving(false);
+    }
+  }
+
+  function handleCopyLogJson(): void {
+    if (!saveLog) return;
+    try {
+      void navigator.clipboard.writeText(JSON.stringify(saveLog.rawJson, null, 2));
+      setLogCopied(true);
+      setTimeout(() => setLogCopied(false), 2000);
+    } catch {
+      // ignore clipboard errors
     }
   }
 
@@ -808,8 +1006,9 @@ export function CatalogEditModal({
         const kids = childrenMap.get(node.categoryId) ?? [];
         const visibleKids = filtering ? kids.filter((k) => visibleSet.has(k.categoryId)) : kids;
         const hasChildren = visibleKids.length > 0;
-        const isExpanded =
-          filtering ? autoExpandSet.has(node.categoryId) : expandedCatIds.has(node.categoryId) || autoExpandSet.has(node.categoryId);
+        const isExpanded = filtering
+          ? autoExpandSet.has(node.categoryId)
+          : (expandOverrides[node.categoryId] ?? autoExpandSet.has(node.categoryId));
         rows.push({ node, depth, hasChildren, isExpanded });
         if (hasChildren && isExpanded) {
           walk(visibleKids, depth + 1);
@@ -818,7 +1017,7 @@ export function CatalogEditModal({
     };
     walk(roots, 0);
     return rows;
-  }, [categories, categorySearch, expandedCatIds, onlySelectedCats, selectedCategoryIds]);
+  }, [categories, categorySearch, expandOverrides, onlySelectedCats, selectedCategoryIds]);
 
   const displayedFilterGroups = tsoftFilterGroups.filter((g) => {
     if (!onlySelectedFilterGroups) return true;
@@ -865,9 +1064,20 @@ export function CatalogEditModal({
             </div>
           )}
 
-          {loading ? (
-            <div className="empty-state">
-              <strong>Katalog verisi yükleniyor...</strong>
+          {loading || initialLoading ? (
+            <div className="search-loading-box" role="status" aria-live="polite" style={{ minHeight: "340px" }}>
+              <div className="search-loading-bar" />
+              <span className="spinner" style={{ width: "40px", height: "40px", borderWidth: "4px" }} />
+              <strong style={{ fontSize: "16px", color: "var(--accent)" }}>
+                {storefront && model.externalProductId
+                  ? "Canlı mağaza verisi yükleniyor..."
+                  : "Katalog verisi yükleniyor..."}
+              </strong>
+              <span style={{ fontSize: "13px", opacity: 0.72 }}>
+                {storefront && model.externalProductId
+                  ? "Görseller, kategoriler, filtreler ve bayi fiyatları geldiğinde düzenleme ekranı otomatik açılacaktır."
+                  : "Ürün bilgileri hazır olduğunda düzenleme ekranı otomatik açılacaktır."}
+              </span>
             </div>
           ) : (
             <>
@@ -896,18 +1106,6 @@ export function CatalogEditModal({
                   </div>
                 </div>
 
-                <div style={{ display: "flex", gap: "8px" }}>
-                  <input
-                    className="input"
-                    type="url"
-                    placeholder="Veya görsel bağlantısı (URL) yapıştırın..."
-                    value={imageUrlInput}
-                    onChange={(e) => setImageUrlInput(e.target.value)}
-                  />
-                  <button type="button" className="btn btn-secondary" onClick={handleAddImageUrl}>
-                    URL Ekle
-                  </button>
-                </div>
 
                 {images.length > 0 && (
                   <div className="image-grid">
@@ -1002,13 +1200,39 @@ export function CatalogEditModal({
 
               {/* CATEGORIES BAR */}
               <div className="card" style={{ padding: "12px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "10px" }}>
-                <div>
-                  <div className="field-label" style={{ marginBottom: "2px" }}>KATEGORİLER</div>
-                  <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-                    {selectedCategoryIds.length > 0
-                      ? `${selectedCategoryIds.length} kategori seçili`
-                      : "Henüz kategori seçilmedi (Kategori Seç çekmecesinden ekleyin)."}
-                  </span>
+                <div style={{ display: "flex", flexDirection: "column", gap: "4px", minWidth: 0, flex: "1 1 260px" }}>
+                  <div className="field-label" style={{ marginBottom: 0 }}>KATEGORİLER</div>
+                  <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
+                    <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                      {selectedCategoryIds.length > 0
+                        ? `${selectedCategoryIds.length} kategori seçili`
+                        : "Henüz kategori seçilmedi (Kategori Seç çekmecesinden ekleyin)."}
+                    </span>
+                    {primaryCategoryId ? (
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "5px",
+                          fontSize: "12px",
+                          fontWeight: 600,
+                          color: "var(--accent)",
+                          background: "rgba(79, 70, 229, 0.08)",
+                          border: "1px solid rgba(79, 70, 229, 0.22)",
+                          borderRadius: "999px",
+                          padding: "2px 10px",
+                          maxWidth: "100%",
+                        }}
+                        title={primaryCategoryNode?.fullPath || primaryCategoryNode?.name || `#${primaryCategoryId}`}
+                      >
+                        <span>🔗</span>
+                        <span>Ana Kategori:</span>
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {primaryCategoryNode?.fullPath || primaryCategoryNode?.name || `#${primaryCategoryId}`}
+                        </span>
+                      </span>
+                    ) : null}
+                  </div>
                 </div>
                 <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
                   <button type="button" className="btn btn-secondary" onClick={() => setCategoryDrawerOpen(true)}>
@@ -1038,6 +1262,22 @@ export function CatalogEditModal({
                   <button type="button" className="btn btn-secondary" style={{ padding: "4px 9px" }} onClick={() => execFormat("insertUnorderedList")}>• Liste</button>
                   <button type="button" className="btn btn-secondary" style={{ padding: "4px 9px" }} onClick={() => execFormat("insertOrderedList")}>1. Liste</button>
                   <button type="button" className="btn btn-secondary" style={{ padding: "4px 9px" }} onClick={() => execFormat("removeFormat")}>Biçim Sil</button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={suggestingDesc}
+                    style={{
+                      padding: "4px 10px",
+                      marginLeft: "6px",
+                      color: "var(--accent)",
+                      background: "rgba(79, 70, 229, 0.08)",
+                      borderColor: "rgba(79, 70, 229, 0.25)",
+                      fontWeight: 600,
+                    }}
+                    onClick={() => void handleSuggestDescription()}
+                  >
+                    {suggestingDesc ? "✨ Hazırlanıyor..." : "✨ AI ile Açıklama Öner"}
+                  </button>
                   <button
                     type="button"
                     className={`btn ${showHtmlSource ? "btn-primary" : "btn-secondary"}`}
@@ -1423,16 +1663,38 @@ export function CatalogEditModal({
                       className="input"
                       placeholder="ör. 1890.00"
                       value={dealerPriceText}
-                      onChange={(e) => setDealerPriceText(e.target.value)}
+                      onChange={(e) => {
+                        setDealerPriceText(e.target.value);
+                        setPushDealerPrice(true);
+                      }}
                     />
                   </div>
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "10px", alignItems: "center", fontSize: "13px" }}>
-                  <label className="card" style={{ padding: "7px 12px", display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
-                    <input type="checkbox" checked={dealerActive} onChange={(e) => setDealerActive(e.target.checked)} />
+                  <label
+                    className="card"
+                    style={{
+                      padding: "7px 12px",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "8px",
+                      cursor: (Number(dealerPriceText.replace(",", ".")) || 0) > 0 ? "pointer" : "not-allowed",
+                      opacity: (Number(dealerPriceText.replace(",", ".")) || 0) > 0 ? 1 : 0.65,
+                    }}
+                    title={(Number(dealerPriceText.replace(",", ".")) || 0) <= 0 ? "Bağlantılı satış fiyatı 0 iken bayi görünümü pasiftir." : undefined}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={(Number(dealerPriceText.replace(",", ".")) || 0) <= 0}
+                      checked={dealerActive && (Number(dealerPriceText.replace(",", ".")) || 0) > 0}
+                      onChange={(e) => {
+                        setDealerActive(e.target.checked);
+                        setPushDealerPrice(true);
+                      }}
+                    />
                     Bayi Görünümü:{" "}
-                    <span className={`badge ${dealerActive ? "badge-success" : "badge-neutral"}`}>
-                      {dealerActive ? "Aktif" : "Pasif"}
+                    <span className={`badge ${dealerActive && (Number(dealerPriceText.replace(",", ".")) || 0) > 0 ? "badge-success" : "badge-neutral"}`}>
+                      {dealerActive && (Number(dealerPriceText.replace(",", ".")) || 0) > 0 ? "Aktif" : "Pasif"}
                     </span>
                   </label>
                   <label className="card" style={{ padding: "7px 12px", display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
@@ -1443,10 +1705,132 @@ export function CatalogEditModal({
                     ERP Bağlantılı Fiyatı Çek
                   </button>
                 </div>
+                {model.dealerMinor <= 0 && (Number(dealerPriceText.replace(",", ".")) || 0) <= 0 ? (
+                  <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                    ERP bağlantılı satış fiyatı 0 olduğu için bayi görünümü otomatik pasif tutulur.
+                  </div>
+                ) : null}
               </div>
             </>
           )}
         </div>
+
+        {/* SAVE / PUSH ACTIVITY LOG PANEL */}
+        {saveLog && (
+          <div
+            style={{
+              borderTop: "1px solid var(--border)",
+              background: saveLog.status === "success" ? "rgba(22, 163, 74, 0.07)" : saveLog.status === "partial" ? "rgba(217, 119, 6, 0.08)" : "rgba(220, 38, 38, 0.08)",
+              padding: "10px 20px",
+              display: "flex",
+              flexDirection: "column",
+              gap: "8px",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0, flex: 1 }}>
+                <span
+                  className={`badge ${saveLog.status === "success" ? "badge-success" : saveLog.status === "partial" ? "badge-warning" : "badge-danger"}`}
+                  style={{ whiteSpace: "nowrap" }}
+                >
+                  {saveLog.status === "success" ? "✓ Başarılı" : saveLog.status === "partial" ? "! Kısmi Hata" : "✕ Hata"}
+                </span>
+                <span style={{ fontSize: "11.5px", color: "var(--text-muted)", whiteSpace: "nowrap" }}>
+                  {saveLog.timestamp}
+                </span>
+                <span
+                  style={{
+                    fontSize: "12.5px",
+                    fontWeight: 500,
+                    color: saveLog.status === "success" ? "#166534" : saveLog.status === "partial" ? "#92400e" : "#991b1b",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                  title={saveLog.summary}
+                >
+                  {saveLog.summary}
+                </span>
+              </div>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: "3px 10px", fontSize: "11.5px" }}
+                  onClick={handleCopyLogJson}
+                >
+                  {logCopied ? "Kopyalandı ✓" : "JSON Kopyala"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: "3px 10px", fontSize: "11.5px" }}
+                  onClick={() => setLogExpanded((v) => !v)}
+                >
+                  {logExpanded ? "Detayı Gizle ▲" : "Detayı Gör ▼"}
+                </button>
+              </div>
+            </div>
+
+            {logExpanded && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "8px", maxHeight: "220px", overflowY: "auto", paddingTop: "4px" }}>
+                {saveLog.results && (
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))", gap: "6px" }}>
+                    {([
+                      { label: "Yerel Veritabanı", step: { ok: saveLog.results.dbSaved, message: saveLog.results.dbSaved ? "Kaydedildi" : "Kaydedilemedi" } as StorefrontPushStepResult },
+                      { label: "Ürün & SEO (v3)", step: saveLog.results.tsoftProduct },
+                      { label: "Açıklama & Manuel SEO (v1)", step: saveLog.results.tsoftDescription },
+                      { label: "Kategoriler", step: saveLog.results.tsoftCategories },
+                      { label: "İlişkili Ürünler", step: saveLog.results.tsoftRelated },
+                      { label: "Filtreler", step: saveLog.results.tsoftFilters },
+                      { label: "Bayi Fiyat & Görünürlük", step: saveLog.results.tsoftDealerPrice },
+                    ] as const)
+                      .filter((item) => item.step !== null && item.step !== undefined)
+                      .map((item) => {
+                        const st = item.step!;
+                        return (
+                          <div
+                            key={item.label}
+                            style={{
+                              background: "var(--surface)",
+                              border: `1px solid ${st.ok ? "rgba(22, 163, 74, 0.35)" : "rgba(220, 38, 38, 0.45)"}`,
+                              borderRadius: "6px",
+                              padding: "6px 8px",
+                              fontSize: "11.5px",
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px", fontWeight: 600 }}>
+                              <span>{item.label}</span>
+                              <span style={{ color: st.ok ? "#16a34a" : "#dc2626" }}>{st.ok ? "✓" : "✕"}</span>
+                            </div>
+                            <div style={{ color: st.ok ? "var(--text-muted)" : "#b91c1c", marginTop: "2px", wordBreak: "break-word" }}>
+                              {st.ok ? (st.message || "Güncellendi") : (st.error || "Bilinmeyen hata")}
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+
+                <pre
+                  style={{
+                    margin: 0,
+                    padding: "10px 12px",
+                    borderRadius: "8px",
+                    background: "#0f172a",
+                    color: "#e2e8f0",
+                    fontSize: "11px",
+                    lineHeight: 1.45,
+                    overflowX: "auto",
+                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+                  }}
+                >
+                  {JSON.stringify(saveLog.rawJson, null, 2)}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="modal-footer">
           <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>
@@ -1454,16 +1838,26 @@ export function CatalogEditModal({
               ? `Değişiklikler yerel kataloğa yazılır ve seçili alanlar "${storefront.label}" mağazasına gönderilir.`
               : "Değişiklikler önce yerel kataloğa kaydedilir, seçili gönderim kutucukları kuyruğa eklenir."}
           </span>
-          <div style={{ display: "flex", gap: "8px" }}>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
             <button type="button" className="btn btn-secondary" onClick={onClose}>
               Vazgeç
             </button>
-            <button type="button" className="btn btn-primary" disabled={saving || loading} onClick={() => void handleSave()}>
-              {saving
-                ? "Kaydediliyor..."
-                : storefront && model.externalProductId
-                  ? "Kaydet & Mağazaya Güncelle"
-                  : "Kaydet & Kuyruğa Ekle"}
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ borderColor: "var(--primary)", color: "var(--primary)", fontWeight: 600 }}
+              disabled={saving || loading || initialLoading}
+              onClick={() => void handleSave(false)}
+            >
+              {saving ? "Kaydediliyor..." : "Kaydet"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={saving || loading || initialLoading}
+              onClick={() => void handleSave(true)}
+            >
+              {saving ? "Kaydediliyor..." : "Kaydet & Kapat"}
             </button>
           </div>
         </div>
@@ -1561,7 +1955,7 @@ export function CatalogEditModal({
                             <button
                               type="button"
                               className="cat-tree-toggle"
-                              onClick={() => toggleExpandCategory(node.categoryId)}
+                              onClick={() => toggleExpandCategory(node.categoryId, isExpanded)}
                             >
                               {isExpanded ? "▾" : "▸"}
                             </button>
@@ -1578,7 +1972,7 @@ export function CatalogEditModal({
                               whiteSpace: "nowrap",
                             }}
                             onClick={() => {
-                              if (hasChildren) toggleExpandCategory(node.categoryId);
+                              if (hasChildren) toggleExpandCategory(node.categoryId, isExpanded);
                               else toggleCategory(node.categoryId);
                             }}
                             title={node.fullPath}
@@ -1594,6 +1988,7 @@ export function CatalogEditModal({
                             onClick={() => {
                               if (!checked) toggleCategory(node.categoryId);
                               setPrimaryCategoryId(node.categoryId);
+                              setPushCategories(true);
                             }}
                           >
                             🔗

@@ -169,3 +169,48 @@ export function IconConnect(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function AppLogoIcon({ size = 36 }: { readonly size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 64 64"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      style={{ flexShrink: 0, display: "block" }}
+      aria-hidden="true"
+    >
+      <defs>
+        <linearGradient id="cpv2Bg" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#6D28D9" />
+          <stop offset="52%" stopColor="#4F46E5" />
+          <stop offset="100%" stopColor="#2563EB" />
+        </linearGradient>
+        <linearGradient id="cpv2Shine" x1="32" y1="4" x2="32" y2="36" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.22" />
+          <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#cpv2Bg)" />
+      <rect x="3" y="3" width="58" height="32" rx="14" fill="url(#cpv2Shine)" />
+      <path
+        d="M44.5 43.2A16.5 16.5 0 1 1 44.5 20.8"
+        stroke="#FFFFFF"
+        strokeWidth="5.6"
+        strokeLinecap="round"
+      />
+      <line
+        x1="30"
+        y1="32"
+        x2="41.2"
+        y2="32"
+        stroke="#C7D2FE"
+        strokeWidth="3.1"
+        strokeLinecap="round"
+      />
+      <circle cx="41.2" cy="32" r="4.6" fill="#A5F3FC" />
+      <circle cx="30" cy="32" r="3.1" fill="#FFFFFF" />
+    </svg>
+  );
+}

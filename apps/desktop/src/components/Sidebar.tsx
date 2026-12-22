@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import type { DepartmentCode } from "@omni-commerce/shared-contracts";
 import type { NavSection } from "../types/ui";
 import {
+  AppLogoIcon,
   IconAccounting,
   IconChannels,
   IconConnect,
@@ -51,9 +52,9 @@ export function Sidebar({
   return (
     <aside className="sidebar">
       <div className="brand-block">
-        <div className="brand-mark">CH</div>
+        <AppLogoIcon size={36} />
         <div>
-          <h1 className="brand-title">Commerce Hub</h1>
+          <h1 className="brand-title">CONNECT Portal V2</h1>
           <p className="brand-sub">Çoklu Firma Otomasyon</p>
         </div>
       </div>

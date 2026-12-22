@@ -27,6 +27,7 @@ export interface RawErpProductRow {
   readonly sizeName: string;
   readonly stockQuantity: number;
   readonly vatRatePercent: number | null;
+  readonly lastMovementAt: string | null;
   readonly fields: Readonly<Record<string, string>>;
 }
 
@@ -175,17 +176,10 @@ function parseXmlRows(xmlText: string): ReadonlyArray<Record<string, string>> {
   const diffgramMatch = /<diffgr:diffgram[^>]*>([\s\S]*?)<\/diffgr:diffgram>/i.exec(xmlText);
   const scope = diffgramMatch?.[1] ?? xmlText;
 
-  // Match repeating row elements: <Table ...>, <Table1 ...>, <NewDataSet><ROW>..., etc.
-  const rowRegex = /<(Table\d*|Row|Record|Stok|Urun)(?:\s+[^>]*)?>([\s\S]*?)<\/\1>/gi;
-  const rows: Array<Record<string, string>> = [];
-  let rowMatch: RegExpExecArray | null;
-
-  while ((rowMatch = rowRegex.exec(scope)) !== null) {
-    const rowBody = rowMatch[2] ?? "";
+  const extractFields = (rowBody: string): Record<string, string> => {
     const record: Record<string, string> = {};
     const fieldRegex = /<([A-Za-z0-9_]+)(?:\s+[^>]*)?>([^<]*)<\/\1>/g;
     let fieldMatch: RegExpExecArray | null;
-
     while ((fieldMatch = fieldRegex.exec(rowBody)) !== null) {
       const key = fieldMatch[1];
       const rawVal = fieldMatch[2] ?? "";
@@ -193,7 +187,30 @@ function parseXmlRows(xmlText: string): ReadonlyArray<Record<string, string>> {
         record[key] = unescapeXml(rawVal).trim();
       }
     }
+    return record;
+  };
 
+  const rows: Array<Record<string, string>> = [];
+
+  // 1) In .NET DataSet DiffGram responses, every row element carries diffgr:id="..."
+  if (diffgramMatch) {
+    const diffRowRegex = /<([A-Za-z0-9_]+)\s+[^>]*\bdiffgr:id="[^"]+"[^>]*>([\s\S]*?)<\/\1>/gi;
+    let diffMatch: RegExpExecArray | null;
+    while ((diffMatch = diffRowRegex.exec(scope)) !== null) {
+      const record = extractFields(diffMatch[2] ?? "");
+      if (Object.keys(record).length > 0) {
+        rows.push(record);
+      }
+    }
+    if (rows.length > 0) return rows;
+  }
+
+  // 2) Fallback: match common repeating row elements
+  const rowRegex = /<(Table\d*|Row|Record|Stok|Urun)(?:\s+[^>]*)?>([\s\S]*?)<\/\1>/gi;
+  let rowMatch: RegExpExecArray | null;
+
+  while ((rowMatch = rowRegex.exec(scope)) !== null) {
+    const record = extractFields(rowMatch[2] ?? "");
     if (Object.keys(record).length > 0) {
       rows.push(record);
     }
@@ -218,6 +235,123 @@ function pickField(record: Readonly<Record<string, string>>, candidates: readonl
   return "";
 }
 
+export function normalizeMovementDate(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "0" || trimmed === "-") return null;
+
+  // /Date(1700000000000)/
+  const msDateMatch = /\/Date\((-?\d+)/i.exec(trimmed);
+  if (msDateMatch?.[1]) {
+    const ms = Number(msDateMatch[1]);
+    if (Number.isFinite(ms)) {
+      const d = new Date(ms);
+      const yr = d.getUTCFullYear();
+      if (yr >= 2000 && yr <= 2100) {
+        return d.toISOString().slice(0, 10);
+      }
+    }
+    return null;
+  }
+
+  // Pure unix timestamp (seconds or ms)
+  if (/^\d{9,13}$/.test(trimmed)) {
+    const n = Number(trimmed);
+    const ms = trimmed.length > 10 ? n : n * 1000;
+    const d = new Date(ms);
+    const yr = d.getUTCFullYear();
+    if (yr >= 2000 && yr <= 2100) {
+      return d.toISOString().slice(0, 10);
+    }
+    return null;
+  }
+
+  // DD.MM.YYYY or DD/MM/YYYY (optional time)
+  const trMatch = /^(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?:\s|T|$)/.exec(trimmed);
+  if (trMatch) {
+    const day = Number(trMatch[1]);
+    const month = Number(trMatch[2]);
+    const year = Number(trMatch[3]);
+    if (year >= 2000 && year <= 2100 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
+    return null;
+  }
+
+  // YYYY-MM-DD (optional time)
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]);
+    const day = Number(isoMatch[3]);
+    if (year >= 2000 && year <= 2100 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+    }
+    return null;
+  }
+
+  // YYYYMMDD
+  const compactMatch = /^(\d{4})(\d{2})(\d{2})$/.exec(trimmed);
+  if (compactMatch) {
+    const year = Number(compactMatch[1]);
+    const month = Number(compactMatch[2]);
+    const day = Number(compactMatch[3]);
+    if (year >= 2000 && year <= 2100 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${compactMatch[1]}-${compactMatch[2]}-${compactMatch[3]}`;
+    }
+    return null;
+  }
+
+  const parsed = Date.parse(trimmed.replace(" ", "T"));
+  if (Number.isFinite(parsed)) {
+    const d = new Date(parsed);
+    const yr = d.getUTCFullYear();
+    if (yr >= 2000 && yr <= 2100) {
+      return d.toISOString().slice(0, 10);
+    }
+  }
+  return null;
+}
+
+function extractMovementDateFromRecord(record: Readonly<Record<string, string>>): string | null {
+  const direct = pickField(record, [
+    "SonHareketTarihi",
+    "SonHarTarihi",
+    "SonHarTar",
+    "SonHareket",
+    "HareketTarihi",
+    "StokHareketTarihi",
+    "SonStokHareketTarihi",
+    "SonIslemTarihi",
+    "SonSatisTarihi",
+    "LastMovementDate",
+    "LastMovementAt",
+    "GuncellemeTarihi",
+    "DegisiklikTarihi",
+    "IslemTarihi",
+    "FisTarihi",
+    "Tarih",
+    "UpdateDate",
+  ]);
+  const directParsed = normalizeMovementDate(direct);
+  if (directParsed) return directParsed;
+
+  for (const [k, v] of Object.entries(record)) {
+    if (!v) continue;
+    if (/(son.*har|hareket.*tar|har.*tar|movement.*date|last.*mov|son.*islem)/i.test(k)) {
+      const parsed = normalizeMovementDate(v);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+function pickLaterDate(a: string | null, b: string | null): string | null {
+  if (!a) return b;
+  if (!b) return a;
+  return b > a ? b : a;
+}
+
 function normalizeRecord(record: Readonly<Record<string, string>>): RawErpProductRow | null {
   const barcode = pickField(record, ["Barkod", "BARKOD", "Barcode", "EAN", "StokBarkod"]);
   if (!barcode) return null;
@@ -234,6 +368,7 @@ function normalizeRecord(record: Readonly<Record<string, string>>): RawErpProduc
   const stockFloat = parseTurkishNumber(rawStock);
   const stockQuantity = Math.max(0, Math.floor(stockFloat));
   const vatRatePercent = rawVat ? parseTurkishNumber(rawVat) : null;
+  const lastMovementAt = extractMovementDateFromRecord(record);
 
   return {
     barcode,
@@ -245,6 +380,7 @@ function normalizeRecord(record: Readonly<Record<string, string>>): RawErpProduc
     sizeName,
     stockQuantity,
     vatRatePercent,
+    lastMovementAt,
     fields: record,
   };
 }
@@ -302,6 +438,316 @@ export async function invokeKorgunOperation(
   return normalized;
 }
 
+interface WsdlTypedParam {
+  readonly name: string;
+  readonly type: string;
+}
+
+export interface ProductMovementVariantInput {
+  readonly barcode: string;
+  readonly sizeCode: string;
+  readonly sizeName: string;
+}
+
+export interface ProductMovementQuery {
+  readonly productCode: string;
+  readonly colorCode: string;
+  readonly variants: readonly ProductMovementVariantInput[];
+  readonly scanYears?: number | undefined;
+}
+
+async function fetchWsdlRaw(secrets: KorgunConnectionSecrets, timeoutMs = 12000): Promise<string> {
+  const baseUrl = secrets.endpointUrl.trim().replace(/\?wsdl$/i, "");
+  const wsdlUrl = `${baseUrl}?WSDL`;
+  const response = await fetch(wsdlUrl, {
+    method: "GET",
+    headers: {
+      Accept: "text/xml, application/xml;q=0.9, */*;q=0.8",
+      ...buildAuthHeaders(secrets),
+    },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) {
+    throw new Error(`WSDL yanıtı başarısız (HTTP ${response.status}).`);
+  }
+  return response.text();
+}
+
+function parseOpTypedSchemaFromWsdl(wsdl: string, opName: string): readonly WsdlTypedParam[] | null {
+  const escOp = opName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const blockRe = new RegExp(
+    `<(?:[a-z0-9]+:)?element\\b[^>]*\\bname="${escOp}"[^>]*>([\\s\\S]*?)<\\/(?:[a-z0-9]+:)?sequence>`,
+    "i",
+  );
+  const blockMatch = blockRe.exec(wsdl);
+  if (!blockMatch?.[1]) return null;
+
+  const params: WsdlTypedParam[] = [];
+  const elRe = /<(?:[a-z0-9]+:)?element\b([^>]*)\/?>/gi;
+  let elMatch: RegExpExecArray | null;
+  while ((elMatch = elRe.exec(blockMatch[1])) !== null) {
+    const attrs = elMatch[1] ?? "";
+    const nameMatch = /\bname="([^"]+)"/i.exec(attrs);
+    const typeMatch = /\btype="([^"]+)"/i.exec(attrs);
+    if (nameMatch?.[1]) {
+      params.push({
+        name: nameMatch[1],
+        type: (typeMatch?.[1] ?? "s:string").toLowerCase(),
+      });
+    }
+  }
+  return params.length > 0 ? params : null;
+}
+
+function buildTypedSoapOpParams(
+  wsdl: string,
+  opName: string,
+  values: Readonly<Record<string, string>>,
+): string {
+  const schema = parseOpTypedSchemaFromWsdl(wsdl, opName);
+  const lowerValues = new Map<string, string>();
+  for (const [k, v] of Object.entries(values)) {
+    lowerValues.set(k.toLowerCase(), v);
+  }
+
+  if (schema && schema.length > 0) {
+    return schema
+      .map((p) => {
+        const override = lowerValues.get(p.name.toLowerCase());
+        let val: string;
+        if (override !== undefined) {
+          val = override;
+        } else if (p.type.endsWith("boolean")) {
+          val = "false";
+        } else if (/(?:int|long|short|decimal|double|float)$/.test(p.type)) {
+          val = "0";
+        } else {
+          val = "";
+        }
+        return `<${p.name}>${escapeXml(val)}</${p.name}>`;
+      })
+      .join("");
+  }
+
+  // Fallback if operation schema wasn't found in WSDL
+  return Object.entries(values)
+    .map(([k, v]) => `<${k}>${escapeXml(v)}</${k}>`)
+    .join("");
+}
+
+async function invokeRawSoapOperation(
+  secrets: KorgunConnectionSecrets,
+  namespace: string,
+  operation: string,
+  paramsXml: string,
+  timeoutMs = 15000,
+): Promise<ReadonlyArray<Record<string, string>>> {
+  const endpoint = secrets.endpointUrl.trim().replace(/\?wsdl$/i, "");
+  const cleanNs = namespace.replace(/\/+$/, "");
+
+  const envelope =
+    `<?xml version="1.0" encoding="utf-8"?>` +
+    `<soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" ` +
+    `xmlns:xsd="http://www.w3.org/2001/XMLSchema" ` +
+    `xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">` +
+    `<soap:Body>` +
+    `<${operation} xmlns="${escapeXml(cleanNs)}">${paramsXml}</${operation}>` +
+    `</soap:Body>` +
+    `</soap:Envelope>`;
+
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/xml; charset=utf-8",
+      SOAPAction: `"${buildSoapAction(cleanNs, operation)}"`,
+      ...buildAuthHeaders(secrets),
+    },
+    body: envelope,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (!res.ok) return [];
+  const xmlText = await res.text();
+  if (/<soap:Fault|<Fault/i.test(xmlText)) return [];
+  return parseXmlRows(xmlText);
+}
+
+function normSizeKey(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/½/g, ".5")
+    .replace(/,/g, ".")
+    .replace(/\s+/g, "")
+    .toUpperCase();
+  if (!cleaned) return "";
+  if (/^\d+(\.\d+)?$/.test(cleaned)) {
+    return String(Number(cleaned));
+  }
+  return cleaned;
+}
+
+function toErpDateDot(isoDay: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoDay);
+  if (!m) return isoDay;
+  return `${m[3]}.${m[2]}.${m[1]}`;
+}
+
+function todayIstanbulIso(): string {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Europe/Istanbul",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+/**
+ * Queries ERP SOAP retail (`GetPerakende`), internal transfer (`GetDahili` inbound + outbound),
+ * and color/size lookup (`GetStokRnkBdn`) in parallel using WSDL-typed parameters and DD.MM.YYYY
+ * date windows to compute the latest movement date (YYYY-MM-DD) for each variant barcode.
+ */
+export async function fetchKorgunLastMovementsByProduct(
+  secrets: KorgunConnectionSecrets,
+  config: KorgunAdapterConfig,
+  input: ProductMovementQuery,
+): Promise<ReadonlyMap<string, string>> {
+  const result = new Map<string, string>();
+  const rawProductCode = input.productCode.trim();
+  if (!rawProductCode || input.variants.length === 0) return result;
+
+  const dashIdx = rawProductCode.indexOf("-");
+  const baseSkod = dashIdx > 0 ? rawProductCode.slice(0, dashIdx).trim() : rawProductCode;
+  const suffixColor = dashIdx > 0 ? rawProductCode.slice(dashIdx + 1).trim() : "";
+  const targetColor = (input.colorCode.trim() || suffixColor).toUpperCase();
+  const primaryLoc = config.locations[0]?.trim() ?? "";
+
+  const scanYears = Math.max(1, Math.min(5, input.scanYears ?? 2));
+  const toIso = todayIstanbulIso();
+  const fromIso = new Date(Date.now() - scanYears * 365 * 86_400_000).toISOString().slice(0, 10);
+  const fromErpDate = toErpDateDot(fromIso);
+  const toErpDate = toErpDateDot(toIso);
+
+  let wsdl = "";
+  try {
+    wsdl = await fetchWsdlRaw(secrets, 10000);
+  } catch {
+    return result;
+  }
+
+  const perakendeParams = buildTypedSoapOpParams(wsdl, "GetPerakende", {
+    Location: primaryLoc,
+    skod1: baseSkod,
+    skod2: baseSkod,
+    SatTarih1: fromErpDate,
+    SatTarih2: toErpDate,
+  });
+  const dahiliInParams = buildTypedSoapOpParams(wsdl, "GetDahili", {
+    LocationTo: primaryLoc,
+    skod1: baseSkod,
+    skod2: baseSkod,
+    FatTarih1: fromErpDate,
+    FatTarih2: toErpDate,
+  });
+  const dahiliOutParams = buildTypedSoapOpParams(wsdl, "GetDahili", {
+    LocationFrom: primaryLoc,
+    skod1: baseSkod,
+    skod2: baseSkod,
+    FatTarih1: fromErpDate,
+    FatTarih2: toErpDate,
+  });
+  const rnkBdnParams = buildTypedSoapOpParams(wsdl, "GetStokRnkBdn", {
+    stokkodu: baseSkod,
+  });
+
+  const [perakendeRes, dahiliInRes, dahiliOutRes, rnkBdnRes] = await Promise.allSettled([
+    invokeRawSoapOperation(secrets, config.soapNamespace, "GetPerakende", perakendeParams, 15000),
+    invokeRawSoapOperation(secrets, config.soapNamespace, "GetDahili", dahiliInParams, 15000),
+    invokeRawSoapOperation(secrets, config.soapNamespace, "GetDahili", dahiliOutParams, 15000),
+    invokeRawSoapOperation(secrets, config.soapNamespace, "GetStokRnkBdn", rnkBdnParams, 10000),
+  ]);
+
+  const sizeNameByCode = new Map<string, string>();
+  if (rnkBdnRes.status === "fulfilled") {
+    for (const row of rnkBdnRes.value) {
+      const bk = pickField(row, ["BedKod", "bedkod", "YKod", "ykod"]);
+      const bName = pickField(row, ["Beden", "beden", "YTanim", "ytanim"]);
+      if (bk && bName) {
+        sizeNameByCode.set(bk.toUpperCase(), bName);
+      }
+    }
+  }
+
+  const bySizeKey = new Map<string, string>();
+  const byBarcode = new Map<string, string>();
+
+  const recordSizeDate = (sizeCode: string, isoDate: string, rowBarcode?: string): void => {
+    const codeUpper = sizeCode.toUpperCase();
+    const mappedName = sizeNameByCode.get(codeUpper) ?? sizeCode;
+    const keys = [normSizeKey(mappedName), normSizeKey(sizeCode)].filter(Boolean);
+    for (const k of keys) {
+      const prev = bySizeKey.get(k) ?? null;
+      const later = pickLaterDate(prev, isoDate);
+      if (later) bySizeKey.set(k, later);
+    }
+    if (rowBarcode) {
+      const prevBc = byBarcode.get(rowBarcode) ?? null;
+      const laterBc = pickLaterDate(prevBc, isoDate);
+      if (laterBc) byBarcode.set(rowBarcode, laterBc);
+    }
+  };
+
+  if (perakendeRes.status === "fulfilled") {
+    for (const row of perakendeRes.value) {
+      const rowColor = pickField(row, ["RKOD", "rkod", "XKod", "xkod"]).toUpperCase();
+      if (targetColor && rowColor && rowColor !== targetColor) continue;
+      const bk = pickField(row, ["BedKod", "bedkod", "YKod", "ykod"]);
+      const rowBarcode = pickField(row, ["Barkod", "BARKOD", "Barcode"]);
+      if (!bk && !rowBarcode) continue;
+      const rawDate = pickField(row, ["SatTar", "kay_SevkTar", "insDT"]);
+      const isoDate = normalizeMovementDate(rawDate);
+      if (isoDate) {
+        recordSizeDate(bk, isoDate, rowBarcode || undefined);
+      }
+    }
+  }
+
+  const dahiliRows = [
+    ...(dahiliInRes.status === "fulfilled" ? dahiliInRes.value : []),
+    ...(dahiliOutRes.status === "fulfilled" ? dahiliOutRes.value : []),
+  ];
+  for (const row of dahiliRows) {
+    const rowColor = pickField(row, ["RKOD", "rkod", "XKod", "xkod"]).toUpperCase();
+    if (targetColor && rowColor && rowColor !== targetColor) continue;
+    const bk = pickField(row, ["BedKod", "bedkod", "YKod", "ykod"]);
+    const rowBarcode = pickField(row, ["Barkod", "BARKOD", "Barcode"]);
+    if (!bk && !rowBarcode) continue;
+    const rawDate = pickField(row, ["irsaliyetar", "fattar", "insDT"]);
+    const isoDate = normalizeMovementDate(rawDate);
+    if (isoDate) {
+      recordSizeDate(bk, isoDate, rowBarcode || undefined);
+    }
+  }
+
+  for (const variant of input.variants) {
+    const bc = variant.barcode.trim();
+    if (!bc) continue;
+    let best: string | null = byBarcode.get(bc) ?? null;
+    const kName = normSizeKey(variant.sizeName);
+    const kCode = normSizeKey(variant.sizeCode);
+    if (kName) best = pickLaterDate(best, bySizeKey.get(kName) ?? null);
+    if (kCode) best = pickLaterDate(best, bySizeKey.get(kCode) ?? null);
+    if (best) {
+      result.set(bc, best);
+    }
+  }
+
+  return result;
+}
+
 /**
  * Fetches and aggregates stock/price rows across all configured locations for a Korgun connection.
  */
@@ -325,7 +771,7 @@ export async function fetchKorgunInventory(
   const opParams = paramMap[config.stockOperation] ?? [];
   const locations = config.locations.length > 0 ? config.locations : [""];
 
-  // Aggregate by barcode across locations (sum stock, keep latest non-zero prices)
+  // Aggregate by barcode across locations (sum stock, keep latest non-zero prices & latest movement date)
   const aggregated = new Map<string, RawErpProductRow>();
 
   for (const loc of locations) {
@@ -352,6 +798,7 @@ export async function fetchKorgunInventory(
           sizeName: existing.sizeName || row.sizeName,
           stockQuantity: existing.stockQuantity + row.stockQuantity,
           vatRatePercent: existing.vatRatePercent ?? row.vatRatePercent,
+          lastMovementAt: pickLaterDate(existing.lastMovementAt, row.lastMovementAt),
           fields: { ...existing.fields, ...row.fields },
         });
       }

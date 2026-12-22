@@ -48,7 +48,7 @@ async function main() {
   const currentVersion = desktopPkg.version;
   const remoteUrl = `https://github.com/${publishCfg.owner}/${publishCfg.repo}.git`;
 
-  console.log("=== Commerce Hub — GitHub Releases Otomatik Guncelleme Yayini ===");
+  console.log("=== CONNECT Portal V2 — GitHub Releases Otomatik Guncelleme Yayini ===");
   console.log(`Hedef Repo : ${publishCfg.owner}/${publishCfg.repo}`);
   console.log(`Mevcut Surum: v${currentVersion}\n`);
 

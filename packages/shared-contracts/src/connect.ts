@@ -93,6 +93,8 @@ export interface ErpSkuStateRow {
   readonly payloadHash: string;
   readonly isActive: boolean;
   readonly lastSyncedAt: string;
+  readonly lastMovementAt?: string | null;
+  readonly lastMovementSource?: string | null;
 }
 
 export interface ErpSyncLogRow {
@@ -142,7 +144,22 @@ export interface ErpModelVariantRow {
   readonly marketplaceSaleMinor: number;
   readonly dealerMinor: number;
   readonly lastSyncedAt: string;
+  readonly lastMovementAt?: string | null;
+  readonly lastMovementSource?: string | null;
 }
+
+export interface VariantLastMovementInfo {
+  readonly barcode: string;
+  readonly lastMovementAt: string | null;
+  readonly source: "erp" | "storefront" | "none";
+}
+
+export const FetchLastMovementsInputSchema = z.object({
+  connectionId: z.string().min(1).max(64),
+  barcodes: z.array(z.string().min(1).max(64)).min(1).max(60),
+  storefrontConnectionId: z.string().max(64).optional(),
+});
+export type FetchLastMovementsInput = z.infer<typeof FetchLastMovementsInputSchema>;
 
 export interface ErpGroupedModelRow {
   readonly groupKey: string;
@@ -173,6 +190,7 @@ export interface ErpGroupedModelRow {
   readonly categoryCount: number;
   readonly externalProductId?: string;
   readonly externalProductCode?: string;
+  readonly seoSlug?: string;
 }
 
 export const CatalogImageItemSchema = z.object({
@@ -283,8 +301,16 @@ export const SaveStorefrontConnectionInputSchema = z.object({
   apiVersion: z.string().min(4).max(32).default("2026-01"),
   clientId: z.string().min(2).max(256),
   clientSecret: z.string().min(2).max(512),
+  restV1Username: z.string().max(128).optional(),
+  restV1Password: z.string().max(256).optional(),
 });
 export type SaveStorefrontConnectionInput = z.infer<typeof SaveStorefrontConnectionInputSchema>;
+
+export const UpdateStorefrontRestV1InputSchema = z.object({
+  restV1Username: z.string().max(128).default(""),
+  restV1Password: z.string().max(256).default(""),
+});
+export type UpdateStorefrontRestV1Input = z.infer<typeof UpdateStorefrontRestV1InputSchema>;
 
 export interface StorefrontConnectionSummary {
   readonly id: string;
@@ -295,6 +321,8 @@ export interface StorefrontConnectionSummary {
   readonly storeDomain: string;
   readonly apiVersion: string;
   readonly clientIdMasked: string;
+  readonly hasRestV1: boolean;
+  readonly restV1UsernameMasked?: string;
   readonly customerGroups: readonly StorefrontCustomerGroup[];
   readonly defaultDealerGroupId?: string;
   readonly isEnabled: boolean;
@@ -350,6 +378,7 @@ export interface StorefrontLiveProductDetail {
   readonly assignedFilters: readonly StorefrontAssignedFilter[];
   readonly dealerPrice?: number;
   readonly dealerActive?: boolean;
+  readonly dealerDebug?: string;
 }
 
 export interface StorefrontPullCategoriesResult {
@@ -372,9 +401,30 @@ export interface StorefrontPullProductsResult {
   readonly message: string;
 }
 
+export interface StorefrontPushStepResult {
+  readonly ok: boolean;
+  readonly message?: string;
+  readonly endpoint?: string;
+  readonly error?: string;
+  readonly response?: unknown;
+}
+
+export interface StorefrontPushResultsMap {
+  readonly dbSaved?: boolean;
+  readonly tsoftProduct: StorefrontPushStepResult | null;
+  readonly tsoftDescription: StorefrontPushStepResult | null;
+  readonly tsoftCategories: StorefrontPushStepResult | null;
+  readonly tsoftRelated: StorefrontPushStepResult | null;
+  readonly tsoftFilters: StorefrontPushStepResult | null;
+  readonly tsoftDealerPrice: StorefrontPushStepResult | null;
+}
+
 export interface StorefrontPushModelResult {
   readonly pushed: boolean;
+  readonly allSucceeded?: boolean;
   readonly externalProductId?: string;
   readonly actionsApplied: readonly string[];
+  readonly errors?: readonly string[];
   readonly message: string;
+  readonly results?: StorefrontPushResultsMap;
 }

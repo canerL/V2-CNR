@@ -1,5 +1,6 @@
 import { Hono, type Context, type Next } from "hono";
 import {
+  FetchLastMovementsInputSchema,
   SaveCatalogCategoryInputSchema,
   SaveCatalogModelInputSchema,
   SaveErpConnectionInputSchema,
@@ -14,20 +15,30 @@ import {
   type ErpSkuStateRow,
   type ErpSyncErrorRow,
   type ErpSyncLogRow,
+  type VariantLastMovementInfo,
 } from "@omni-commerce/shared-contracts";
 import { createMaskedLogger, decryptAesGcm, encryptAesGcm } from "@omni-commerce/core-security";
-import { discoverWsdlSchema, type KorgunConnectionSecrets } from "./adapters/korgun-soap.js";
 import {
+  discoverWsdlSchema,
+  fetchKorgunLastMovementsByProduct,
+  type KorgunConnectionSecrets,
+} from "./adapters/korgun-soap.js";
+import {
+  ensureLastMovementColumns,
   runErpConnectionSync,
   type ErpConnectionDbRow,
   type StoredConnectionConfig,
 } from "./delta-engine.js";
 import { storefrontRoutes } from "./storefront-routes.js";
+import { tsoftV1FetchSubProductMovements } from "./tsoft-v1.js";
 
 export interface ErpConnectBindings {
   readonly ENVIRONMENT?: string;
   readonly ENCRYPTION_KEY?: string;
   readonly DB?: D1Database;
+  readonly AI?: {
+    run: (model: string, input: Record<string, unknown>) => Promise<unknown>;
+  };
 }
 
 interface InternalContextVars {
@@ -634,12 +645,14 @@ app.get("/internal/models", async (c) => {
     binds.push(pattern, pattern, pattern, pattern, pattern);
   }
 
+  await ensureLastMovementColumns(c.env.DB);
+
   const whereClause = conditions.join(" AND ");
   const rows = await c.env.DB.prepare(
     `SELECT connection_id, barcode, product_code, product_name, color_code, color_name,
             size_code, size_name, stock_quantity, site_list_minor, site_sale_minor,
             marketplace_list_minor, marketplace_sale_minor, dealer_minor,
-            vat_rate_bps, currency, last_synced_at
+            vat_rate_bps, currency, last_synced_at, last_movement_at, last_movement_source
      FROM erp_sku_state
      WHERE ${whereClause}
      ORDER BY product_code ASC, color_code ASC, size_code ASC`,
@@ -663,6 +676,8 @@ app.get("/internal/models", async (c) => {
       vat_rate_bps: number;
       currency: "TRY" | "USD" | "EUR" | "GBP";
       last_synced_at: string;
+      last_movement_at: string | null;
+      last_movement_source: string | null;
     }>();
 
   const groups = new Map<
@@ -700,6 +715,8 @@ app.get("/internal/models", async (c) => {
       marketplaceSaleMinor: r.marketplace_sale_minor,
       dealerMinor: r.dealer_minor,
       lastSyncedAt: r.last_synced_at,
+      lastMovementAt: r.last_movement_at ?? null,
+      lastMovementSource: r.last_movement_source ?? null,
     };
 
     const existing = groups.get(key);
@@ -763,6 +780,7 @@ app.get("/internal/models", async (c) => {
       primaryCategoryId: string;
       externalProductId: string;
       externalProductCode: string;
+      seoSlug: string;
     }
   >();
   const categoryNameMap = new Map<string, string>();
@@ -788,6 +806,7 @@ app.get("/internal/models", async (c) => {
           primary_category_id: string;
           external_product_id?: string;
           external_product_code?: string;
+          seo_slug?: string;
         }>(),
     ]);
 
@@ -816,6 +835,7 @@ app.get("/internal/models", async (c) => {
         primaryCategoryId: ov.primary_category_id,
         externalProductId: ov.external_product_id ?? "",
         externalProductCode: ov.external_product_code ?? "",
+        seoSlug: ov.seo_slug ?? "",
       });
     }
   } catch {
@@ -854,11 +874,12 @@ app.get("/internal/models", async (c) => {
       imageCount: images.length,
       ...(coverImg?.url ? { coverImageUrl: coverImg.url } : {}),
       isPublished: ov ? ov.isPublished : g.totalStock > 0,
-      dealerActive: ov ? ov.dealerActive : false,
+      dealerActive: g.dealerMinor > 0 ? (ov ? ov.dealerActive : false) : false,
       ...(primaryCatName ? { primaryCategoryName: primaryCatName } : {}),
       categoryCount: ov?.categoryIds.length ?? 0,
       ...(ov?.externalProductId ? { externalProductId: ov.externalProductId } : {}),
       ...(ov?.externalProductCode ? { externalProductCode: ov.externalProductCode } : {}),
+      ...(ov?.seoSlug ? { seoSlug: ov.seoSlug } : {}),
     };
   });
 
@@ -886,6 +907,231 @@ app.get("/internal/models", async (c) => {
       totalSkus: rows.results.length,
     },
   });
+});
+
+/**
+ * Resolve last movement dates for a model's variant barcodes:
+ * 1) Cached erp_sku_state.last_movement_at
+ * 2) ERP SOAP movement operation (auto-discovered from WSDL)
+ * 3) Storefront REST v1 sub-product StockUpdateDate fallback
+ */
+app.post("/internal/models/last-movements", async (c) => {
+  if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
+    return c.json(
+      { ok: false, error: { code: "SERVER_MISCONFIGURED", message: "DB veya ENCRYPTION_KEY eksik.", retryable: true } },
+      503,
+    );
+  }
+
+  const tenantId = c.get("tenantId");
+  const rawBody = await c.req.json().catch(() => null);
+  const parsed = FetchLastMovementsInputSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json(
+      { ok: false, error: { code: "INVALID_INPUT", message: "Geçersiz barkod hareket sorgusu.", retryable: false } },
+      400,
+    );
+  }
+
+  const { connectionId, storefrontConnectionId } = parsed.data;
+  const uniqueBarcodes = Array.from(new Set(parsed.data.barcodes.map((b) => b.trim()).filter(Boolean)));
+  if (uniqueBarcodes.length === 0) {
+    return c.json({ ok: true, data: { movements: [] } });
+  }
+
+  await ensureLastMovementColumns(c.env.DB);
+
+  const placeholders = uniqueBarcodes.map(() => "?").join(", ");
+  const cachedRes = await c.env.DB.prepare(
+    `SELECT barcode, product_code, color_code, size_code, size_name, last_movement_at, last_movement_source
+     FROM erp_sku_state
+     WHERE tenant_id = ? AND connection_id = ? AND barcode IN (${placeholders})`,
+  )
+    .bind(tenantId, connectionId, ...uniqueBarcodes)
+    .all<{
+      barcode: string;
+      product_code: string | null;
+      color_code: string | null;
+      size_code: string | null;
+      size_name: string | null;
+      last_movement_at: string | null;
+      last_movement_source: string | null;
+    }>();
+
+  const skuRowByBarcode = new Map<
+    string,
+    {
+      productCode: string;
+      colorCode: string;
+      sizeCode: string;
+      sizeName: string;
+    }
+  >();
+  const cachedStorefrontFallback = new Map<string, string>();
+  const resolvedMap = new Map<string, { lastMovementAt: string | null; source: "erp" | "storefront" | "none" }>();
+
+  for (const row of cachedRes.results) {
+    skuRowByBarcode.set(row.barcode, {
+      productCode: (row.product_code ?? "").trim(),
+      colorCode: (row.color_code ?? "").trim(),
+      sizeCode: (row.size_code ?? "").trim(),
+      sizeName: (row.size_name ?? "").trim(),
+    });
+    if (row.last_movement_at) {
+      if (row.last_movement_source === "erp") {
+        resolvedMap.set(row.barcode, { lastMovementAt: row.last_movement_at, source: "erp" });
+      } else if (row.last_movement_source === "storefront") {
+        cachedStorefrontFallback.set(row.barcode, row.last_movement_at);
+      }
+    }
+  }
+
+  let missing = uniqueBarcodes.filter((b) => !resolvedMap.has(b));
+  const newlyDiscovered: Array<{ barcode: string; date: string; source: "erp" | "storefront" }> = [];
+
+  // Step 2: Query ERP SOAP movement operations (GetPerakende + GetDahili + GetStokRnkBdn) per (productCode, colorCode)
+  if (missing.length > 0) {
+    try {
+      const conn = await c.env.DB.prepare(
+        `SELECT * FROM erp_connections WHERE id = ? AND tenant_id = ? LIMIT 1`,
+      )
+        .bind(connectionId, tenantId)
+        .first<ErpConnectionDbRow>();
+
+      if (conn && conn.provider_code === "korgun_soap") {
+        const decryptedJson = await decryptAesGcm(conn.encrypted_secrets, conn.encryption_iv, c.env.ENCRYPTION_KEY);
+        const secrets = JSON.parse(decryptedJson) as KorgunConnectionSecrets;
+        const config = JSON.parse(conn.config_json) as StoredConnectionConfig;
+
+        const groups = new Map<
+          string,
+          {
+            productCode: string;
+            colorCode: string;
+            variants: Array<{ barcode: string; sizeCode: string; sizeName: string }>;
+          }
+        >();
+
+        for (const bc of missing) {
+          const meta = skuRowByBarcode.get(bc);
+          if (!meta || !meta.productCode) continue;
+          const groupKey = `${meta.productCode}::${meta.colorCode}`;
+          let grp = groups.get(groupKey);
+          if (!grp) {
+            grp = { productCode: meta.productCode, colorCode: meta.colorCode, variants: [] };
+            groups.set(groupKey, grp);
+          }
+          grp.variants.push({ barcode: bc, sizeCode: meta.sizeCode, sizeName: meta.sizeName });
+        }
+
+        const adapterCfg = {
+          soapNamespace: config.soapNamespace,
+          locations: config.locations,
+          stockOperation: config.stockOperation,
+          catalogOperation: config.catalogOperation,
+        };
+
+        for (const grp of Array.from(groups.values()).slice(0, 6)) {
+          const erpMoves = await fetchKorgunLastMovementsByProduct(secrets, adapterCfg, {
+            productCode: grp.productCode,
+            colorCode: grp.colorCode,
+            variants: grp.variants,
+            scanYears: 2,
+          });
+          for (const [barcode, date] of erpMoves.entries()) {
+            resolvedMap.set(barcode, { lastMovementAt: date, source: "erp" });
+            newlyDiscovered.push({ barcode, date, source: "erp" });
+          }
+        }
+      }
+    } catch {
+      // Best-effort ERP movement probe
+    }
+    // Restore any cached storefront fallback for barcodes still unresolved by ERP
+    for (const [bc, sfDate] of cachedStorefrontFallback.entries()) {
+      if (!resolvedMap.has(bc)) {
+        resolvedMap.set(bc, { lastMovementAt: sfDate, source: "storefront" });
+      }
+    }
+    missing = uniqueBarcodes.filter((b) => !resolvedMap.has(b));
+  }
+
+  // Step 3: Fallback to Storefront REST v1 sub-product StockUpdateDate
+  if (missing.length > 0) {
+    try {
+      const sfRow = storefrontConnectionId
+        ? await c.env.DB.prepare(
+            `SELECT store_domain, encrypted_credentials_json FROM storefront_connections WHERE id = ? AND tenant_id = ? LIMIT 1`,
+          )
+            .bind(storefrontConnectionId, tenantId)
+            .first<{ store_domain: string; encrypted_credentials_json: string }>()
+        : await c.env.DB.prepare(
+            `SELECT store_domain, encrypted_credentials_json FROM storefront_connections WHERE tenant_id = ? AND erp_connection_id = ? AND is_enabled = 1 LIMIT 1`,
+          )
+            .bind(tenantId, connectionId)
+            .first<{ store_domain: string; encrypted_credentials_json: string }>();
+
+      if (sfRow?.encrypted_credentials_json) {
+        const parsedBlob = JSON.parse(sfRow.encrypted_credentials_json) as {
+          ciphertextBase64Url?: string;
+          ivBase64Url?: string;
+          ciphertext?: string;
+          iv?: string;
+        };
+        const plainCreds = await decryptAesGcm(
+          parsedBlob.ciphertextBase64Url ?? parsedBlob.ciphertext ?? "",
+          parsedBlob.ivBase64Url ?? parsedBlob.iv ?? "",
+          c.env.ENCRYPTION_KEY,
+        );
+        const creds = JSON.parse(plainCreds) as {
+          restV1Username?: string;
+          restV1Password?: string;
+        };
+        if (creds.restV1Username && creds.restV1Password) {
+          const sfMoves = await tsoftV1FetchSubProductMovements(
+            sfRow.store_domain,
+            creds.restV1Username,
+            creds.restV1Password,
+            missing,
+          );
+          for (const [barcode, date] of sfMoves.entries()) {
+            resolvedMap.set(barcode, { lastMovementAt: date, source: "storefront" });
+            newlyDiscovered.push({ barcode, date, source: "storefront" });
+          }
+        }
+      }
+    } catch {
+      // Best-effort storefront movement fallback
+    }
+  }
+
+  // Persist newly discovered dates to D1 cache
+  if (newlyDiscovered.length > 0) {
+    const nowIso = new Date().toISOString();
+    const stmts = newlyDiscovered.map((item) =>
+      c.env.DB!.prepare(
+        `UPDATE erp_sku_state
+         SET last_movement_at = ?, last_movement_source = ?, updated_at = ?
+         WHERE tenant_id = ? AND connection_id = ? AND barcode = ?`,
+      ).bind(item.date, item.source, nowIso, tenantId, connectionId, item.barcode),
+    );
+    try {
+      await c.env.DB.batch(stmts);
+    } catch {
+      // Non-fatal cache write
+    }
+  }
+
+  const movements: VariantLastMovementInfo[] = uniqueBarcodes.map((barcode) => {
+    const found = resolvedMap.get(barcode);
+    return {
+      barcode,
+      lastMovementAt: found?.lastMovementAt ?? null,
+      source: found?.source ?? "none",
+    };
+  });
+
+  return c.json({ ok: true, data: { movements } });
 });
 
 app.get("/internal/catalog/model", async (c) => {
@@ -1225,6 +1471,8 @@ app.post("/internal/catalog/suggest-categories", async (c) => {
     connectionId?: string;
     title?: string;
     color?: string;
+    description?: string;
+    filterValues?: readonly string[];
   } | null;
 
   if (!body?.connectionId || !body.title) {
@@ -1245,35 +1493,483 @@ app.post("/internal/catalog/suggest-categories", async (c) => {
       is_active: number;
     }>();
 
-  const haystack = `${body.title} ${body.color ?? ""}`
-    .toLocaleLowerCase("tr")
-    .replace(/[^a-zçğıöşü0-9\s]/gi, " ");
-  const tokens = haystack.split(/\s+/).filter((t) => t.length >= 3);
+  const normalizeTr = (raw: string): string =>
+    raw
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .toLocaleLowerCase("tr")
+      .replace(/[^a-zçğıöşü0-9\s]/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  const tokenizeTr = (raw: string): string[] =>
+    normalizeTr(raw)
+      .split(" ")
+      .filter((t) => t.length >= 2);
+
+  const titleNorm = normalizeTr(`${body.title} ${body.color ?? ""}`);
+  const descNorm = normalizeTr(body.description ?? "");
+  const filterNorm = normalizeTr((body.filterValues ?? []).join(" "));
+  const allNorm = `${titleNorm} ${filterNorm} ${descNorm}`.trim();
+
+  const titleTokens = new Set(tokenizeTr(titleNorm));
+  const filterTokens = new Set(tokenizeTr(filterNorm));
+  const descTokens = new Set(tokenizeTr(descNorm));
+  const allTokens = new Set([...titleTokens, ...filterTokens, ...descTokens]);
+
+  const hasWordOrPhrase = (text: string, tokenSet: Set<string>, term: string): boolean => {
+    const t = normalizeTr(term);
+    if (!t) return false;
+    if (t.includes(" ")) return text.includes(t);
+    return tokenSet.has(t);
+  };
+
+  // Detect explicit product attributes for contradiction guards
+  const prodIsErkek = hasWordOrPhrase(allNorm, allTokens, "erkek");
+  const prodIsKadin = hasWordOrPhrase(allNorm, allTokens, "kadın");
+  const prodIsCocuk = hasWordOrPhrase(allNorm, allTokens, "çocuk") || hasWordOrPhrase(allNorm, allTokens, "bebek");
+  const prodIsUnisex = hasWordOrPhrase(allNorm, allTokens, "unisex");
+  const prodIsBagciksiz =
+    hasWordOrPhrase(allNorm, allTokens, "bağcıksız") ||
+    hasWordOrPhrase(allNorm, allTokens, "slip on") ||
+    hasWordOrPhrase(allNorm, allTokens, "slipon");
+  const prodIsBagcikli = hasWordOrPhrase(allNorm, allTokens, "bağcıklı") && !prodIsBagciksiz;
+  const prodIsYazlik = hasWordOrPhrase(allNorm, allTokens, "yazlık") && !hasWordOrPhrase(allNorm, allTokens, "kışlık");
+  const prodIsKislik = hasWordOrPhrase(allNorm, allTokens, "kışlık") && !hasWordOrPhrase(allNorm, allTokens, "yazlık");
+
+  // Promotional / campaign categories should not be auto-suggested unless explicitly in title/filters
+  const PROMO_CATEGORY_TERMS = [
+    "kampanya",
+    "kampanyası",
+    "kampanyalar",
+    "tek fiyat",
+    "fırsat",
+    "fırsatlar",
+    "indirim",
+    "indirimli",
+    "outlet",
+    "seri sonu",
+    "stok eritme",
+    "özel fiyat",
+    "flash",
+    "sepette",
+    "hediye",
+    "hediyelik",
+    "hediye çeki",
+  ];
+
+  // Mutually exclusive product-type families (prevents "Deri" shoe matching Bot / Terlik / Sandalet / Cüzdan / Giyim)
+  const PRODUCT_TYPE_GROUPS: ReadonlyArray<{
+    readonly key: string;
+    readonly terms: readonly string[];
+  }> = [
+    { key: "giyim", terms: ["giyim", "mont", "ceket", "tişört", "pantolon", "gömlek", "kazak", "sweatshirt", "eşofman"] },
+    { key: "terlik", terms: ["terlik", "terlikler", "ev terliği", "plaj terliği"] },
+    { key: "sandalet", terms: ["sandalet", "sandaletler"] },
+    { key: "bot", terms: ["bot", "botlar", "kar botu", "outdoor bot"] },
+    { key: "cizme", terms: ["çizme", "çizmeler"] },
+    { key: "canta", terms: ["çanta", "çantalar", "sırt çantası", "el çantası", "omuz çantası", "bel çantası", "evrak çantası"] },
+    { key: "cuzdan", terms: ["cüzdan", "cüzdanlar", "kartlık"] },
+    { key: "kemer", terms: ["kemer", "kemerler"] },
+    { key: "bakim", terms: ["bakım", "boya", "fırça", "sprey", "cila", "çorap", "tabanlık", "bağcık"] },
+    {
+      key: "ayakkabi",
+      terms: [
+        "ayakkabı",
+        "ayakkabılar",
+        "ayakkbi",
+        "sneaker",
+        "loafer",
+        "makosen",
+        "mokasen",
+        "babet",
+        "stiletto",
+        "topuklu",
+        "espadril",
+        "oxford",
+      ],
+    },
+  ];
+
+  const detectProductTypes = (text: string, tokenSet: Set<string>): Set<string> => {
+    const found = new Set<string>();
+    for (const grp of PRODUCT_TYPE_GROUPS) {
+      if (grp.terms.some((term) => hasWordOrPhrase(text, tokenSet, term))) {
+        found.add(grp.key);
+      }
+    }
+    return found;
+  };
+
+  // Detect product type primarily from title + filters (so incidental words in description don't pollute type)
+  const titleFilterNorm = `${titleNorm} ${filterNorm}`.trim();
+  const titleFilterTokens = new Set([...titleTokens, ...filterTokens]);
+  let prodTypes = detectProductTypes(titleFilterNorm, titleFilterTokens);
+  if (prodTypes.size === 0) {
+    prodTypes = detectProductTypes(descNorm, descTokens);
+  }
+
+  const SYNONYM_RULES: ReadonlyArray<{
+    readonly catTriggers: readonly string[];
+    readonly prodTriggers: readonly string[];
+    readonly label: string;
+    readonly titleOrFilterOnly?: boolean;
+  }> = [
+    {
+      catTriggers: ["kemik çıkıntısı", "kemik çıkıntısına", "hallux", "halluks"],
+      prodTriggers: ["hallux", "halluks", "kemik çıkıntısı", "kemik çıkıntı", "bunyon"],
+      label: "hallux / kemik çıkıntısı",
+    },
+    {
+      catTriggers: ["bağcıksız"],
+      prodTriggers: ["bağcıksız", "slip on", "slipon", "lastikli"],
+      label: "bağcıksız",
+    },
+    {
+      catTriggers: ["bağcıklı"],
+      prodTriggers: ["bağcıklı"],
+      label: "bağcıklı",
+    },
+    {
+      catTriggers: ["comfort", "konfor"],
+      prodTriggers: ["comfort", "konfor", "konforlu", "rahat", "memory", "anatomik", "ortopedik"],
+      label: "konfor / comfort",
+    },
+    {
+      catTriggers: ["diyabet", "medikal"],
+      prodTriggers: ["diyabet", "diyabetik", "medikal", "ortopedik"],
+      label: "diyabet / medikal",
+    },
+    {
+      catTriggers: ["deri"],
+      prodTriggers: ["deri", "hakiki deri", "doğal deri", "süet", "nubuk"],
+      label: "deri",
+    },
+    {
+      catTriggers: ["günlük"],
+      prodTriggers: ["günlük", "gün boyu"],
+      label: "günlük",
+    },
+    {
+      catTriggers: ["mevsimlik"],
+      prodTriggers: ["mevsimlik", "dört mevsim", "4 mevsim"],
+      label: "mevsimlik",
+    },
+    {
+      catTriggers: ["su geçirmez", "waterproof"],
+      prodTriggers: ["su geçirmez", "waterproof", "gore tex", "goretex"],
+      label: "su geçirmez",
+    },
+    {
+      catTriggers: ["büyük numara", "büyük numaralar"],
+      prodTriggers: ["büyük numara", "46", "47", "48"],
+      label: "büyük numara",
+    },
+    {
+      catTriggers: ["sneaker", "spor"],
+      prodTriggers: ["sneaker", "spor", "koşu", "running", "training", "sportif"],
+      label: "spor / sneaker",
+    },
+    {
+      catTriggers: ["yürüyüş"],
+      prodTriggers: ["yürüyüş", "yürüyüşe", "yürüyüşte", "yürüyüşler", "yürüyüşlerde", "yürüyüşlerinizde", "walking"],
+      label: "yürüyüş",
+    },
+    {
+      catTriggers: ["bez", "keten", "tekstil"],
+      prodTriggers: ["bez", "keten", "tekstil", "kanvas", "canvas", "triko", "file"],
+      label: "bez / keten / tekstil",
+    },
+    {
+      catTriggers: ["loafer", "makosen"],
+      prodTriggers: ["loafer", "makosen", "mokasen"],
+      label: "loafer",
+    },
+    {
+      catTriggers: ["klasik"],
+      prodTriggers: ["klasik"],
+      label: "klasik",
+    },
+    {
+      catTriggers: ["casual"],
+      prodTriggers: ["casual"],
+      label: "casual",
+    },
+  ];
+
+  // If title/filters explicitly state "deri" (without tekstil/keten/bez), ignore lining-level tekstil mentions in description
+  const titleIsExplicitLeather =
+    titleFilterTokens.has("deri") &&
+    !titleFilterTokens.has("tekstil") &&
+    !titleFilterTokens.has("bez") &&
+    !titleFilterTokens.has("keten") &&
+    !titleFilterTokens.has("file");
+  const LEATHER_CONFLICT_TOKENS = new Set(["tekstil", "bez", "keten"]);
+
+  const parentIdSet = new Set<string>();
+  for (const r of rows.results) {
+    if (r.parent_id) parentIdSet.add(r.parent_id);
+  }
+
+  const STOP_WORDS = new Set(["ve", "ile", "için", "özel", "ürün", "ürünler", "model", "modeller", "yeni", "tüm"]);
 
   const scored = rows.results
     .map((cat) => {
-      const target = `${cat.full_path} ${cat.name}`.toLocaleLowerCase("tr");
-      let score = 0;
-      const matched: string[] = [];
-      for (const token of tokens) {
-        if (target.includes(token)) {
-          score += token.length >= 5 ? 3 : 2;
-          matched.push(token);
+      const leafNorm = normalizeTr(cat.name);
+      const pathNorm = normalizeTr(cat.full_path || cat.name);
+      const leafTokens = tokenizeTr(leafNorm).filter((t) => !STOP_WORDS.has(t));
+      const pathTokens = new Set(tokenizeTr(pathNorm));
+      const isParentFolder = parentIdSet.has(cat.category_id);
+      if (isParentFolder) return null;
+
+      // 0. Exclude promotional/campaign categories unless explicitly present in product title/filters
+      const isPromoCat = PROMO_CATEGORY_TERMS.some((term) => hasWordOrPhrase(pathNorm, pathTokens, term));
+      if (isPromoCat && !PROMO_CATEGORY_TERMS.some((term) => hasWordOrPhrase(titleFilterNorm, titleFilterTokens, term))) {
+        return null;
+      }
+
+      // 0b. Product-type family guard: if category path belongs to specific product type(s)
+      // (e.g. Bot, Terlik, Sandalet, Çanta, Cüzdan), the product must match at least one of them.
+      if (prodTypes.size > 0) {
+        const catTypes = detectProductTypes(pathNorm, pathTokens);
+        if (catTypes.size > 0) {
+          let sharesType = false;
+          for (const ct of catTypes) {
+            if (prodTypes.has(ct)) {
+              sharesType = true;
+              break;
+            }
+          }
+          if (!sharesType) return null;
         }
       }
+
+      // Contradiction guards
+      if (!prodIsUnisex) {
+        if (prodIsErkek && !prodIsKadin && pathTokens.has("kadın")) return null;
+        if (prodIsKadin && !prodIsErkek && pathTokens.has("erkek")) return null;
+        if ((prodIsErkek || prodIsKadin) && !prodIsCocuk && (pathTokens.has("çocuk") || pathTokens.has("bebek"))) {
+          return null;
+        }
+        if (prodIsCocuk && !prodIsErkek && pathTokens.has("erkek")) return null;
+        if (prodIsCocuk && !prodIsKadin && pathTokens.has("kadın")) return null;
+      }
+      if (prodIsBagciksiz && (leafTokens.includes("bağcıklı") || pathTokens.has("bağcıklı"))) return null;
+      if (prodIsBagcikli && (leafTokens.includes("bağcıksız") || pathTokens.has("bağcıksız"))) return null;
+      if (prodIsYazlik && pathTokens.has("kışlık")) return null;
+      if (prodIsKislik && pathTokens.has("yazlık")) return null;
+      if (titleIsExplicitLeather && leafTokens.some((lt) => LEATHER_CONFLICT_TOKENS.has(lt))) return null;
+
+      let leafScore = 0;
+      const matchedReasons: string[] = [];
+
+      // 0c. Always include matching gender's Comfort category for footwear products
+      if (prodTypes.has("ayakkabi") && (leafTokens.includes("comfort") || leafTokens.includes("konfor"))) {
+        leafScore += 10;
+        matchedReasons.push("comfort (sabit)");
+      }
+
+      // 1. Direct exact word matches on the category's OWN name
+      for (const lt of leafTokens) {
+        if (lt.length < 3) continue;
+        if (titleTokens.has(lt)) {
+          leafScore += 10;
+          matchedReasons.push(lt);
+        } else if (filterTokens.has(lt)) {
+          leafScore += 9;
+          matchedReasons.push(lt);
+        } else if (descTokens.has(lt)) {
+          leafScore += 6;
+          matchedReasons.push(lt);
+        }
+      }
+
+      // 2. Synonym / domain phrase matches on the category's OWN name
+      for (const rule of SYNONYM_RULES) {
+        const catMatches = rule.catTriggers.some((ct) => hasWordOrPhrase(leafNorm, new Set(leafTokens), ct));
+        if (!catMatches) continue;
+        const prodMatchesTitle = rule.prodTriggers.some((pt) => hasWordOrPhrase(titleNorm, titleTokens, pt));
+        const prodMatchesFilter = rule.prodTriggers.some((pt) => hasWordOrPhrase(filterNorm, filterTokens, pt));
+        const prodMatchesDesc =
+          !rule.titleOrFilterOnly && rule.prodTriggers.some((pt) => hasWordOrPhrase(descNorm, descTokens, pt));
+        if (prodMatchesTitle) {
+          leafScore += 10;
+          matchedReasons.push(rule.label);
+        } else if (prodMatchesFilter) {
+          leafScore += 9;
+          matchedReasons.push(rule.label);
+        } else if (prodMatchesDesc) {
+          leafScore += 7;
+          matchedReasons.push(rule.label);
+        }
+      }
+
+      // Crucial: never suggest a child/leaf category solely because its parent folder matched!
+      if (leafScore === 0) return null;
+
+      // 3. Parent path alignment bonus (rewards ERKEK > Ayakkabı > Deri over standalone Deri)
+      let pathBonus = 0;
+      const parentPart = pathNorm.slice(0, Math.max(0, pathNorm.length - leafNorm.length)).trim();
+      for (const pt of tokenizeTr(parentPart)) {
+        if (pt.length < 3 || STOP_WORDS.has(pt)) continue;
+        if (allTokens.has(pt)) {
+          pathBonus += 3;
+        }
+      }
+
+      // Slightly prefer concrete leaf categories over broad parent folders
+      const totalScore = leafScore + pathBonus + (isParentFolder ? -2 : 2);
+      if (totalScore <= 0) return null;
+
       return {
         categoryId: cat.category_id,
         name: cat.name,
         fullPath: cat.full_path || cat.name,
-        score,
-        reason: matched.length > 0 ? `Eşleşen: ${Array.from(new Set(matched)).join(", ")}` : "",
+        score: totalScore,
+        reason: `Eşleşen: ${Array.from(new Set(matchedReasons)).join(", ")}`,
       };
     })
-    .filter((s) => s.score > 0)
+    .filter((s): s is NonNullable<typeof s> => s !== null)
     .sort((a, b) => b.score - a.score)
-    .slice(0, 8);
+    .slice(0, 10);
 
   return c.json({ ok: true, data: { suggestions: scored } });
+});
+
+/**
+ * AI-assisted Turkish e-commerce product description generator.
+ * Uses Cloudflare Workers AI binding with clean HTML formatting and deterministic fallback.
+ */
+app.post("/internal/catalog/suggest-description", async (c) => {
+  const body = (await c.req.json().catch(() => null)) as {
+    title?: string;
+    modelCode?: string;
+    color?: string;
+    desi?: number;
+    categories?: readonly string[];
+    filters?: ReadonlyArray<{ groupName?: string; value?: string }>;
+    existingDescription?: string;
+  } | null;
+
+  const title = (body?.title ?? "").trim();
+  if (!title) {
+    return c.json(
+      { ok: false, error: { code: "TITLE_REQUIRED", message: "Açıklama önerisi için ürün adı gerekli.", retryable: false } },
+      400,
+    );
+  }
+
+  const color = (body?.color ?? "").trim();
+  const categories = (body?.categories ?? []).map((x) => x.trim()).filter(Boolean).slice(0, 12);
+  const filters = (body?.filters ?? [])
+    .map((f) => ({ groupName: (f.groupName ?? "").trim(), value: (f.value ?? "").trim() }))
+    .filter((f) => f.groupName && f.value)
+    .slice(0, 20);
+  const existingPlain = (body?.existingDescription ?? "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 800);
+
+  const sanitizeGeneratedHtml = (raw: string): string => {
+    let html = raw
+      .replace(/^```(?:html)?\s*/i, "")
+      .replace(/```\s*$/i, "")
+      .replace(/<script[\s\S]*?<\/script>/gi, "")
+      .replace(/<style[\s\S]*?<\/style>/gi, "")
+      .replace(/<\/?(?:html|head|body|meta|title)[^>]*>/gi, "")
+      .trim();
+    if (!html) return "";
+    if (!/<(?:p|h3|ul|li)\b/i.test(html)) {
+      const paragraphs = html
+        .split(/\n{2,}/)
+        .map((p) => p.trim())
+        .filter(Boolean)
+        .map((p) => `<p>${p.replace(/\n/g, " ")}</p>`);
+      html = paragraphs.join("\n");
+    }
+    return html;
+  };
+
+  const buildFallbackHtml = (): string => {
+    const esc = (s: string) =>
+      s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const bullets: string[] = [];
+    for (const f of filters.slice(0, 5)) {
+      bullets.push(`<li><strong>${esc(f.groupName)}:</strong> ${esc(f.value)} özelliği ile gün boyu rahat kullanım sunar.</li>`);
+    }
+    if (bullets.length === 0) {
+      if (color) {
+        bullets.push(`<li><strong>Renk &amp; Tasarım:</strong> ${esc(color)} tonuyla farklı kombinlere kolayca uyum sağlar.</li>`);
+      }
+      bullets.push("<li><strong>Günlük Konfor:</strong> Ergonomik yapısı sayesinde uzun süreli kullanımlarda ayağınızı destekler.</li>");
+      bullets.push("<li><strong>Dayanıklı Yapı:</strong> Özenle seçilmiş malzemeleriyle uzun ömürlü kullanım hedefler.</li>");
+    }
+    return [
+      `<p>${esc(title)}, gün boyu konfor ve şıklığı bir arada sunmak üzere tasarlanmıştır. Ergonomik yapısı sayesinde günlük kullanımınızda rahatlıkla tercih edebilirsiniz.</p>`,
+      "<h3>Öne Çıkan Özellikler</h3>",
+      `<ul>\n${bullets.join("\n")}\n</ul>`,
+      "<p>Hafif ve dengeli yapısıyla günün her anında konforlu bir deneyim sunar.</p>",
+    ].join("\n");
+  };
+
+  const factsLines: string[] = [`Ürün Adı: ${title}`];
+  if (color) factsLines.push(`Renk: ${color}`);
+  if (categories.length > 0) factsLines.push(`Kategoriler: ${categories.join(", ")}`);
+  if (filters.length > 0) {
+    factsLines.push(
+      `Ürün Özellikleri / Filtreler:\n${filters.map((f) => `- ${f.groupName}: ${f.value}`).join("\n")}`,
+    );
+  }
+  if (existingPlain) {
+    factsLines.push(`Mevcut Açıklama Referansı: ${existingPlain}`);
+  }
+
+  const systemPrompt = [
+    "Sen deneyimli bir Türkçe e-ticaret ürün metni yazarısın.",
+    "Verilen ürün bilgilerini kullanarak akıcı, güven veren, satış odaklı ve sade bir HTML ürün açıklaması yaz.",
+    "Kurallar:",
+    "1. Yalnızca temiz HTML döndür; markdown kod bloğu (```), <html> veya <body> etiketi kullanma.",
+    "2. Yapı tam olarak şöyle olsun:",
+    "   - 1 giriş paragrafı (<p>...</p>, 2-3 cümle)",
+    "   - <h3>Öne Çıkan Özellikler</h3>",
+    "   - <ul> içinde 4-5 madde (<li><strong>Başlık:</strong> Kısa açıklama</li>)",
+    "   - 1 kısa kapanış paragrafı (<p>...</p>, 1 cümle)",
+    "3. Verilmeyen teknik ölçüleri, malzeme yüzdelerini veya marka adlarını uydurma; sadece verilen bilgilerden yola çık.",
+    "4. Doğal, profesyonel Türkçe kullan; abartılı pazarlama klişelerinden kaçın.",
+  ].join("\n");
+
+  const userPrompt = `Aşağıdaki ürün için Türkçe e-ticaret ürün açıklaması oluştur:\n\n${factsLines.join("\n")}`;
+
+  if (c.env.AI) {
+    const modelsToTry = ["@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct"];
+    for (const modelName of modelsToTry) {
+      try {
+        const aiRes = (await c.env.AI.run(modelName, {
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+          max_tokens: 750,
+          temperature: 0.45,
+        })) as { response?: string; choices?: Array<{ message?: { content?: string } }> } | null;
+
+        const rawText =
+          typeof aiRes?.response === "string"
+            ? aiRes.response
+            : aiRes?.choices?.[0]?.message?.content ?? "";
+        const cleanHtml = sanitizeGeneratedHtml(rawText);
+        if (cleanHtml.length >= 60) {
+          return c.json({ ok: true, data: { descriptionHtml: cleanHtml, provider: "workers-ai" } });
+        }
+      } catch {
+        // Try next model or fallback
+      }
+    }
+  }
+
+  return c.json({ ok: true, data: { descriptionHtml: buildFallbackHtml(), provider: "template" } });
 });
 
 /**
@@ -1310,6 +2006,8 @@ app.get("/internal/products", async (c) => {
     binds.push(pattern, pattern, pattern, pattern);
   }
 
+  await ensureLastMovementColumns(c.env.DB);
+
   const whereClause = conditions.join(" AND ");
   const countRow = await c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM erp_sku_state WHERE ${whereClause}`)
     .bind(...binds)
@@ -1319,7 +2017,8 @@ app.get("/internal/products", async (c) => {
     `SELECT connection_id, barcode, product_code, product_name, color_code, color_name,
             size_code, size_name, stock_quantity, site_list_minor, site_sale_minor,
             marketplace_list_minor, marketplace_sale_minor, dealer_minor,
-            vat_rate_bps, currency, payload_hash, is_active, last_synced_at
+            vat_rate_bps, currency, payload_hash, is_active, last_synced_at,
+            last_movement_at, last_movement_source
      FROM erp_sku_state
      WHERE ${whereClause}
      ORDER BY product_code ASC, color_code ASC, size_code ASC
@@ -1346,6 +2045,8 @@ app.get("/internal/products", async (c) => {
       payload_hash: string;
       is_active: number;
       last_synced_at: string;
+      last_movement_at: string | null;
+      last_movement_source: string | null;
     }>();
 
   const items: ErpSkuStateRow[] = rows.results.map((r) => ({
@@ -1368,6 +2069,8 @@ app.get("/internal/products", async (c) => {
     payloadHash: r.payload_hash,
     isActive: r.is_active === 1,
     lastSyncedAt: r.last_synced_at,
+    lastMovementAt: r.last_movement_at ?? null,
+    lastMovementSource: r.last_movement_source ?? null,
   }));
 
   return c.json({ ok: true, data: { items, total: countRow?.cnt ?? items.length } });
