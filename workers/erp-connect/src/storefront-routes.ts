@@ -1788,3 +1788,87 @@ storefrontRoutes.post("/:id/toggle-dealer", async (c) => {
     return c.json({ ok: false, error: { code: "TSOFT_DEALER_TOGGLE_FAILED", message: msg, retryable: true } }, 502);
   }
 });
+
+storefrontRoutes.post("/:id/toggle-active", async (c) => {
+  if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
+    return c.json({ ok: false, error: { code: "CONFIG_ERROR", message: "DB veya anahtar eksik.", retryable: false } }, 503);
+  }
+  const tenantId = c.get("tenantId");
+  const id = c.req.param("id");
+  const body = (await c.req.json().catch(() => null)) as {
+    connectionId?: string;
+    groupKey?: string;
+    isPublished?: boolean;
+  } | null;
+
+  if (!body?.connectionId || !body.groupKey || typeof body.isPublished !== "boolean") {
+    return c.json(
+      { ok: false, error: { code: "INVALID_PAYLOAD", message: "connectionId, groupKey ve isPublished gerekli.", retryable: false } },
+      400,
+    );
+  }
+
+  const [sfRow, catRow] = await Promise.all([
+    c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
+      .bind(tenantId, id)
+      .first<StorefrontDbRow>(),
+    c.env.DB.prepare(`SELECT is_published, external_product_id FROM catalog_models WHERE tenant_id = ? AND connection_id = ? AND group_key = ? LIMIT 1`)
+      .bind(tenantId, body.connectionId, body.groupKey)
+      .first<{
+        is_published: number;
+        external_product_id?: string;
+      }>(),
+  ]);
+
+  if (!sfRow) {
+    return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Mağaza bağlantısı bulunamadı.", retryable: false } }, 404);
+  }
+  if (!catRow?.external_product_id) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "NO_EXTERNAL_ID",
+          message: "Bu ürün henüz T-Soft ile eşleşmemiş. Önce Mağaza sekmesinden 'Ürün & Görselleri Çek' çalıştırın.",
+          retryable: false,
+        },
+      },
+      422,
+    );
+  }
+
+  const nextPublished = body.isPublished;
+  const externalId = catRow.external_product_id;
+
+  try {
+    const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, sfRow);
+    await tsoftPatchProduct(sfRow.store_domain, sfRow.api_version, token, externalId, {
+      visibility: nextPublished ? 1 : 0,
+    });
+
+    const nowIso = new Date().toISOString();
+    await c.env.DB.prepare(
+      `UPDATE catalog_models
+       SET is_published = ?,
+           external_synced_at = ?,
+           updated_at = ?
+       WHERE tenant_id = ? AND connection_id = ? AND group_key = ?`,
+    )
+      .bind(nextPublished ? 1 : 0, nowIso, nowIso, tenantId, body.connectionId, body.groupKey)
+      .run();
+
+    return c.json({
+      ok: true,
+      data: {
+        isPublished: nextPublished,
+        externalProductId: externalId,
+        message: nextPublished
+          ? `T-Soft (#${externalId}) ürünü AKTİF yapıldı.`
+          : `T-Soft (#${externalId}) ürünü PASİF yapıldı.`,
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "T-Soft ürün durumu güncellenemedi.";
+    return c.json({ ok: false, error: { code: "TSOFT_ACTIVE_TOGGLE_FAILED", message: msg, retryable: true } }, 502);
+  }
+});

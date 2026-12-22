@@ -28,6 +28,7 @@ import {
   apiConnectSaveConnection,
   apiConnectSetAutoSync,
   apiConnectTestConnection,
+  apiConnectToggleStorefrontActive,
   apiConnectToggleStorefrontDealer,
 } from "../utils/api";
 import { formatMinorMoney } from "../utils/format";
@@ -192,6 +193,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
   const [togglingCron, setTogglingCron] = useState<boolean>(false);
   const [drainingOutbox, setDrainingOutbox] = useState<boolean>(false);
   const [clearingOutbox, setClearingOutbox] = useState<boolean>(false);
+  const [togglingActiveKey, setTogglingActiveKey] = useState<string | null>(null);
   const [togglingDealerKey, setTogglingDealerKey] = useState<string | null>(null);
   const [openingSiteKey, setOpeningSiteKey] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -474,6 +476,36 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
       .finally(() => {
         setLoadingMovementsByGroup((prev) => ({ ...prev, [model.groupKey]: false }));
       });
+  }
+
+  async function handleQuickToggleActive(model: ErpGroupedModelRow): Promise<void> {
+    if (!sessionToken) return;
+    if (!activeStorefront) {
+      setErrorMsg("Önce Mağaza / T-Soft sekmesinden bir mağaza bağlantısı tanımlayın.");
+      return;
+    }
+    const nextPublished = !model.isPublished;
+    setTogglingActiveKey(model.groupKey);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await apiConnectToggleStorefrontActive(gatewayUrl, sessionToken, activeStorefront.id, {
+        connectionId: model.connectionId,
+        groupKey: model.groupKey,
+        isPublished: nextPublished,
+      });
+      if (!res.ok || !res.data) {
+        setErrorMsg(res.errorMessage ?? "Ürün aktif/pasif durumu güncellenemedi.");
+        return;
+      }
+      const updatedPublished = res.data.isPublished;
+      setModels((prev) =>
+        prev.map((m) => (m.groupKey === model.groupKey ? { ...m, isPublished: updatedPublished } : m)),
+      );
+      setNotice(res.data.message);
+    } finally {
+      setTogglingActiveKey(null);
+    }
   }
 
   async function handleQuickToggleDealer(model: ErpGroupedModelRow): Promise<void> {
@@ -1569,9 +1601,39 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                             </td>
                             <td>{formatMinorMoney(model.dealerMinor, model.currency)}</td>
                             <td>
-                              <span className={`badge ${model.isPublished ? "badge-success" : "badge-neutral"}`}>
-                                {model.isPublished ? "Aktif" : "Pasif"}
-                              </span>
+                              <button
+                                type="button"
+                                className={`badge ${model.isPublished ? "badge-success" : "badge-neutral"}`}
+                                disabled={togglingActiveKey === model.groupKey}
+                                title={
+                                  model.isPublished
+                                    ? "Tıklayarak ürünü T-Soft'ta pasif yap"
+                                    : "Tıklayarak ürünü T-Soft'ta aktif yap"
+                                }
+                                style={{
+                                  cursor: togglingActiveKey === model.groupKey ? "wait" : "pointer",
+                                  border: model.isPublished
+                                    ? "1px solid rgba(22, 163, 74, 0.35)"
+                                    : "1px solid rgba(100, 116, 139, 0.28)",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: "5px",
+                                  whiteSpace: "nowrap",
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleQuickToggleActive(model);
+                                }}
+                              >
+                                {togglingActiveKey === model.groupKey && (
+                                  <span className="spinner" style={{ width: "11px", height: "11px", borderWidth: "2px" }} />
+                                )}
+                                {togglingActiveKey === model.groupKey
+                                  ? "Güncelleniyor..."
+                                  : model.isPublished
+                                    ? "Aktif"
+                                    : "Pasif"}
+                              </button>
                             </td>
                             <td>
                               <button

@@ -789,3 +789,31 @@ export async function apiConnectToggleStorefrontDealer(
     25000,
   );
 }
+
+export async function apiConnectToggleStorefrontActive(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+  payload: {
+    readonly connectionId: string;
+    readonly groupKey: string;
+    readonly isPublished: boolean;
+  },
+): Promise<
+  ApiCallResult<{
+    readonly isPublished: boolean;
+    readonly externalProductId: string;
+    readonly message: string;
+  }>
+> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/storefronts/${encodeURIComponent(id)}/toggle-active`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    25000,
+  );
+}
