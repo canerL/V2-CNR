@@ -824,7 +824,8 @@ app.get("/internal/models", async (c) => {
 
   let allModels: ErpGroupedModelRow[] = Array.from(groups.entries()).map(([groupKey, g]) => {
     g.variants.sort(sortSize);
-    const ov = catalogMap.get(groupKey);
+    const legacyKey = `${g.productCode}__${g.colorCode || "STD"}`;
+    const ov = catalogMap.get(groupKey) ?? catalogMap.get(legacyKey);
     const images = ov?.images ?? [];
     const coverImg = images.find((img) => img.isCover) ?? images[0];
     const primaryCatName = ov?.primaryCategoryId ? categoryNameMap.get(ov.primaryCategoryId) : undefined;

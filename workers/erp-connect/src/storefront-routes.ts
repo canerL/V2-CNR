@@ -61,8 +61,15 @@ async function sealSecret(plaintext: string, encryptionKey: string): Promise<str
 }
 
 async function unsealSecret(blob: string, encryptionKey: string): Promise<string> {
-  const parsed = JSON.parse(blob) as { ciphertext: string; iv: string };
-  return decryptAesGcm(parsed.ciphertext, parsed.iv, encryptionKey);
+  const parsed = JSON.parse(blob) as {
+    ciphertextBase64Url?: string;
+    ivBase64Url?: string;
+    ciphertext?: string;
+    iv?: string;
+  };
+  const ct = parsed.ciphertextBase64Url ?? parsed.ciphertext ?? "";
+  const iv = parsed.ivBase64Url ?? parsed.iv ?? "";
+  return decryptAesGcm(ct, iv, encryptionKey);
 }
 
 function maskClientId(raw: string): string {
@@ -406,7 +413,7 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
     const seenGroups = new Set<string>();
 
     for (const r of erpRows.results) {
-      const groupKey = `${r.product_code || r.barcode}__${r.color_code || "STD"}`;
+      const groupKey = `${r.product_code || r.barcode}::${r.color_code || r.color_name || "STD"}`;
       const ref: ErpModelRef = {
         groupKey,
         productCode: r.product_code,
@@ -637,7 +644,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
     if (body.flags?.pushStockPrices) {
       const erpAgg = await c.env.DB.prepare(
         `SELECT SUM(stock_quantity) AS total_stock, MAX(site_list_minor) AS list_m, MAX(site_sale_minor) AS sale_m
-         FROM erp_sku_state WHERE tenant_id = ? AND connection_id = ? AND (product_code || '__' || COALESCE(NULLIF(color_code, ''), 'STD')) = ?`,
+         FROM erp_sku_state WHERE tenant_id = ? AND connection_id = ? AND (product_code || '::' || COALESCE(NULLIF(color_code, ''), NULLIF(color_name, ''), 'STD')) = ?`,
       )
         .bind(tenantId, body.connectionId, body.groupKey)
         .first<{ total_stock: number | null; list_m: number | null; sale_m: number | null }>();

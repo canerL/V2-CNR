@@ -1098,32 +1098,14 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                               {isOpen ? "▾" : "▸"}
                             </td>
                             <td>
-                              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                                {model.coverImageUrl && (
-                                  <img
-                                    src={model.coverImageUrl}
-                                    alt={displayTitle}
-                                    style={{
-                                      width: "34px",
-                                      height: "34px",
-                                      objectFit: "cover",
-                                      borderRadius: "6px",
-                                      border: "1px solid var(--border)",
-                                      flexShrink: 0,
-                                    }}
-                                  />
-                                )}
-                                <div>
-                                  <strong>{model.productCode || "-"}</strong>
-                                  <div style={{ fontSize: "12px", opacity: 0.8 }}>{displayTitle}</div>
-                                  {model.primaryCategoryName && (
-                                    <div style={{ fontSize: "11px", color: "var(--accent)" }}>
-                                      {model.primaryCategoryName}
-                                      {model.categoryCount > 1 ? ` (+${model.categoryCount - 1})` : ""}
-                                    </div>
-                                  )}
+                              <strong>{model.productCode || "-"}</strong>
+                              <div style={{ fontSize: "12px", opacity: 0.8 }}>{displayTitle}</div>
+                              {model.primaryCategoryName && (
+                                <div style={{ fontSize: "11px", color: "var(--accent)" }}>
+                                  {model.primaryCategoryName}
+                                  {model.categoryCount > 1 ? ` (+${model.categoryCount - 1})` : ""}
                                 </div>
-                              </div>
+                              )}
                             </td>
                             <td>
                               <span className={`badge ${model.hasImages ? "badge-success" : "badge-neutral"}`}>
