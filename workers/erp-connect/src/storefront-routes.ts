@@ -17,6 +17,7 @@ import {
   tsoftFetchAllCategories,
   tsoftFetchFilterGroupsAndOptions,
   tsoftFetchProductCategoryIds,
+  tsoftFetchProductDealerSpecialPrice,
   tsoftFetchProductDesiFromVariants,
   tsoftFetchProductFilters,
   tsoftFetchProductImages,
@@ -25,6 +26,7 @@ import {
   tsoftFetchSingleProduct,
   tsoftPatchProduct,
   tsoftRequestAccessToken,
+  tsoftResolveReachableImageUrls,
   tsoftSearchProducts,
   tsoftTestConnection,
 } from "./tsoft-v3.js";
@@ -385,6 +387,69 @@ storefrontRoutes.post("/:id/test", async (c) => {
   }
 });
 
+storefrontRoutes.get("/:id/image-proxy", async (c) => {
+  if (!c.env.DB) {
+    return c.text("DB unavailable", 503);
+  }
+  const tenantId = c.get("tenantId");
+  const id = c.req.param("id");
+  const rawUrl = c.req.query("url")?.trim() ?? "";
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+    return c.text("Invalid image URL", 400);
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    return c.text("Malformed URL", 400);
+  }
+  const host = parsedUrl.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host.endsWith(".local") ||
+    /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
+    host.includes(":")
+  ) {
+    return c.text("Forbidden host", 403);
+  }
+
+  const row = await c.env.DB.prepare(`SELECT store_domain FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
+    .bind(tenantId, id)
+    .first<{ store_domain: string }>();
+  if (!row) {
+    return c.text("Storefront not found", 404);
+  }
+
+  try {
+    const upstream = await fetch(parsedUrl.toString(), {
+      method: "GET",
+      redirect: "follow",
+      headers: {
+        Referer: `https://${row.store_domain}/`,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+      },
+    });
+    if (!upstream.ok) {
+      return c.text(`Upstream ${upstream.status}`, 502);
+    }
+    const contentType = upstream.headers.get("content-type") ?? "image/jpeg";
+    if (!contentType.toLowerCase().startsWith("image/")) {
+      return c.text("Upstream did not return an image", 502);
+    }
+    const bytes = await upstream.arrayBuffer();
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        "Content-Type": contentType,
+        "Cache-Control": "private, max-age=3600",
+      },
+    });
+  } catch {
+    return c.text("Image proxy fetch failed", 502);
+  }
+});
+
 storefrontRoutes.get("/:id/live-product/:externalProductId", async (c) => {
   if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
     return c.json({ ok: false, error: { code: "CONFIG_ERROR", message: "DB veya anahtar eksik.", retryable: false } }, 503);
@@ -401,25 +466,51 @@ storefrontRoutes.get("/:id/live-product/:externalProductId", async (c) => {
 
   try {
     const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, row);
-    const [singleProduct, productImages, relatedProducts, filterGroups, variantDesi, extraCategoryIds] = await Promise.all([
+    const groupsMeta = parseCustomerGroupsBlob(row.customer_groups_json);
+    const resolvedDealerGroupId =
+      groupsMeta.defaultDealerGroupId ||
+      [...groupsMeta.groups]
+        .filter((g) => g.name.toLocaleLowerCase("tr").includes("bayi"))
+        .sort((a, b) => Number(b.id) - Number(a.id))[0]?.id ||
+      "";
+
+    const [
+      singleProduct,
+      productImages,
+      relatedProducts,
+      filterGroups,
+      variantDesi,
+      extraCategoryIds,
+      dealerSpecial,
+    ] = await Promise.all([
       tsoftFetchSingleProduct(row.store_domain, row.api_version, token, externalProductId).catch(() => null),
       tsoftFetchProductImages(row.store_domain, row.api_version, token, externalProductId),
       tsoftFetchProductRelateds(row.store_domain, row.api_version, token, externalProductId),
       tsoftFetchFilterGroupsAndOptions(row.store_domain, row.api_version, token),
       tsoftFetchProductDesiFromVariants(row.store_domain, row.api_version, token, externalProductId),
       tsoftFetchProductCategoryIds(row.store_domain, row.api_version, token, externalProductId),
+      tsoftFetchProductDealerSpecialPrice(
+        row.store_domain,
+        row.api_version,
+        token,
+        externalProductId,
+        resolvedDealerGroupId,
+      ),
     ]);
 
-    const assignedFilters = await tsoftFetchProductFilters(
-      row.store_domain,
-      row.api_version,
-      token,
-      externalProductId,
-      filterGroups,
-    );
-
-    const mergedImages =
+    const rawMergedImages =
       productImages.length > 0 ? productImages : (singleProduct?.images ?? []);
+
+    const [assignedFilters, verifiedImages] = await Promise.all([
+      tsoftFetchProductFilters(
+        row.store_domain,
+        row.api_version,
+        token,
+        externalProductId,
+        filterGroups,
+      ),
+      tsoftResolveReachableImageUrls(row.store_domain, rawMergedImages, singleProduct?.slug),
+    ]);
 
     const mergedCategorySet = new Set<string>();
     if (singleProduct?.categoryId) mergedCategorySet.add(singleProduct.categoryId);
@@ -440,10 +531,12 @@ storefrontRoutes.get("/:id/live-product/:externalProductId", async (c) => {
       seoTitle: singleProduct?.seoTitle ?? "",
       seoDescription: singleProduct?.seoDescription ?? "",
       slug: singleProduct?.slug ?? "",
-      images: mergedImages,
+      images: verifiedImages,
       relatedProducts,
       filterGroups,
       assignedFilters,
+      ...(dealerSpecial.price !== undefined ? { dealerPrice: dealerSpecial.price } : {}),
+      ...(dealerSpecial.active !== undefined ? { dealerActive: dealerSpecial.active } : {}),
     };
 
     return c.json({ ok: true, data: detail });

@@ -437,9 +437,16 @@ export async function tsoftFetchAllCategories(
       const parentId =
         parentVal === null || parentVal === undefined || String(parentVal) === "0" ? "" : String(parentVal).trim();
       const name = String(attrs.name ?? attrs.title ?? `Kategori ${id}`).trim();
-      const sortOrder = Number(attrs.sortOrder ?? attrs.order ?? attrs.sequence ?? 0) || 0;
-      const isActive =
-        attrs.isActive !== undefined
+      const sortOrder = Number(attrs.listNo ?? attrs.sortOrder ?? attrs.order ?? attrs.sequence ?? 0) || 0;
+      const hasPassiveFlag = attrs.isPassive !== undefined && attrs.isPassive !== null;
+      const isPassiveVal =
+        hasPassiveFlag &&
+        attrs.isPassive !== false &&
+        String(attrs.isPassive) !== "0" &&
+        String(attrs.isPassive).toLowerCase() !== "false";
+      const isActive = hasPassiveFlag
+        ? !isPassiveVal
+        : attrs.isActive !== undefined
           ? Boolean(attrs.isActive)
           : attrs.visibility !== undefined
             ? Number(attrs.visibility) !== 0
@@ -667,30 +674,204 @@ export async function tsoftFetchProductCategoryIds(
   accessToken: string,
   productId: string,
 ): Promise<readonly string[]> {
+  try {
+    const json = await tsoftGetJson(
+      storeDomain,
+      apiVersion,
+      accessToken,
+      `/catalog/product-categories?filter[productId]=${encodeURIComponent(productId)}&page[size]=50`,
+    );
+    const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+    if (items.length === 0) return [];
+    const ids = new Set<string>();
+    for (const item of items) {
+      const attrs = (item.attributes ?? {}) as Record<string, unknown>;
+      const rels = (item.relationships ?? {}) as Record<string, { data?: { id?: string } | null }>;
+      const itemProdId = String(attrs.productId ?? attrs.product_id ?? rels.product?.data?.id ?? "").trim();
+      const itemType = String(item.type ?? "").toLowerCase();
+      if (itemProdId && itemProdId !== productId) continue;
+      if (!itemProdId && !itemType.includes("product-categor") && items.length > 20) {
+        return [];
+      }
+      const cid = String(
+        attrs.categoryId ?? attrs.category_id ?? rels.category?.data?.id ?? "",
+      ).trim();
+      if (cid && /^\d+$/.test(cid) && cid !== "0") ids.add(cid);
+    }
+    return Array.from(ids);
+  } catch {
+    return [];
+  }
+}
+
+async function probeImageReachable(url: string, referer: string): Promise<boolean> {
+  try {
+    const res = await fetch(url, {
+      method: "HEAD",
+      redirect: "follow",
+      headers: {
+        Referer: referer,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+      },
+    });
+    if (!res.ok) return false;
+    const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+    return ct.startsWith("image/");
+  } catch {
+    return false;
+  }
+}
+
+async function scrapeProductPageImages(storeDomain: string, slug: string): Promise<readonly CatalogImageItem[]> {
+  const cleanSlug = slug.trim().replace(/^\/+/, "");
+  if (!cleanSlug) return [];
+  const domain = normalizeStoreDomain(storeDomain);
+  const pageUrl = `https://${domain}/${cleanSlug}`;
+  try {
+    const res = await fetch(pageUrl, {
+      method: "GET",
+      redirect: "follow",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        Accept: "text/html,application/xhtml+xml",
+      },
+    });
+    if (!res.ok) return [];
+    const html = await res.text();
+    const found = new Set<string>();
+    const addUrl = (raw: string): void => {
+      const u = resolveImageUrl(domain, raw.replace(/&amp;/g, "&"));
+      if (!u || !/^https:\/\//i.test(u)) return;
+      if (/\.(jpe?g|png|webp|avif)(\?.*)?$/i.test(u) || u.includes("/Data/")) {
+        found.add(u);
+      }
+    };
+
+    const ogMatches = html.matchAll(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/gi);
+    for (const m of ogMatches) {
+      if (m[1]) addUrl(m[1]);
+    }
+    const dataImgMatches = html.matchAll(/https?:\/\/[^"'\s<>]+\/Data\/(?:UrunResimleri|EcommerceCatalog)[^"'\s<>]+\.(?:jpe?g|png|webp)/gi);
+    for (const m of dataImgMatches) {
+      if (m[0] && !/\/kucuk\/|\/thumb\/|\/minik\//i.test(m[0])) addUrl(m[0]);
+    }
+    const relImgMatches = html.matchAll(/["'](\/Data\/(?:UrunResimleri|EcommerceCatalog)[^"'\s<>]+\.(?:jpe?g|png|webp))["']/gi);
+    for (const m of relImgMatches) {
+      if (m[1] && !/\/kucuk\/|\/thumb\/|\/minik\//i.test(m[1])) addUrl(m[1]);
+    }
+
+    return Array.from(found)
+      .slice(0, 12)
+      .map((url, idx) => ({
+        id: `page_${idx}`,
+        url,
+        sortOrder: idx,
+        isCover: idx === 0,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export async function tsoftResolveReachableImageUrls(
+  storeDomain: string,
+  images: readonly CatalogImageItem[],
+  slug?: string,
+): Promise<readonly CatalogImageItem[]> {
+  const domain = normalizeStoreDomain(storeDomain);
+  const referer = `https://${domain}/`;
+
+  if (images.length > 0) {
+    const first = images[0]!;
+    if (first.url.startsWith("data:")) return images;
+    const directOk = await probeImageReachable(first.url, referer);
+    if (directOk) return images;
+
+    // Try standard T-Soft image path prefixes if API returned bare filenames or partial paths
+    let tail = "";
+    try {
+      const parsed = new URL(first.url);
+      tail = parsed.pathname.replace(/^\/+/, "");
+    } catch {
+      tail = first.url.replace(/^\/+/, "");
+    }
+
+    if (tail && !tail.startsWith("Data/")) {
+      const prefixes = [
+        `https://${domain}/Data/UrunResimleri/buyuk/`,
+        `https://${domain}/Data/UrunResimleri/orjinal/`,
+        `https://${domain}/Data/UrunResimleri/`,
+        `https://${domain}/Data/EcommerceCatalog/`,
+        `https://${domain}/Data/`,
+        `https://${domain}/uploads/`,
+      ];
+      for (const prefix of prefixes) {
+        if (await probeImageReachable(`${prefix}${tail}`, referer)) {
+          return images.map((img) => {
+            if (img.url.startsWith("data:")) return img;
+            let imgTail = "";
+            try {
+              imgTail = new URL(img.url).pathname.replace(/^\/+/, "");
+            } catch {
+              imgTail = img.url.replace(/^\/+/, "");
+            }
+            return { ...img, url: `${prefix}${imgTail}` };
+          });
+        }
+      }
+    }
+  }
+
+  if (slug) {
+    const scraped = await scrapeProductPageImages(domain, slug);
+    if (scraped.length > 0) return scraped;
+  }
+
+  return images;
+}
+
+export async function tsoftFetchProductDealerSpecialPrice(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  productId: string,
+  dealerGroupId: string,
+): Promise<{ price?: number; active?: boolean }> {
+  if (!dealerGroupId) return {};
   const endpoints = [
-    `/catalog/category-trees?filter[productId]=${encodeURIComponent(productId)}&page[size]=100`,
-    `/catalog/product-categories?filter[productId]=${encodeURIComponent(productId)}&page[size]=100`,
+    `/catalog/product-special-prices?filter[productId]=${encodeURIComponent(productId)}&page[size]=50`,
+    `/catalog/special-prices?filter[productId]=${encodeURIComponent(productId)}&page[size]=50`,
   ];
   for (const ep of endpoints) {
     try {
       const json = await tsoftGetJson(storeDomain, apiVersion, accessToken, ep);
       const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
-      if (items.length === 0) continue;
-      const ids = new Set<string>();
       for (const item of items) {
         const attrs = (item.attributes ?? {}) as Record<string, unknown>;
         const rels = (item.relationships ?? {}) as Record<string, { data?: { id?: string } | null }>;
-        const cid = String(
-          attrs.categoryId ?? attrs.category_id ?? rels.category?.data?.id ?? item.id ?? "",
+        const gId = String(
+          attrs.customerGroupId ?? attrs.groupId ?? rels.customerGroup?.data?.id ?? "",
         ).trim();
-        if (cid && /^\d+$/.test(cid) && cid !== "0") ids.add(cid);
+        if (gId !== dealerGroupId) continue;
+        const rawPrice =
+          attrs.finalPrice ?? attrs.specialPriceValue ?? attrs.specialPrice ?? attrs.price ?? attrs.value;
+        const numPrice = Number(rawPrice);
+        const rawStatus = attrs.status ?? attrs.visibility ?? attrs.isActive;
+        const active =
+          rawStatus !== undefined
+            ? Boolean(rawStatus) && String(rawStatus) !== "0" && String(rawStatus).toLowerCase() !== "false"
+            : undefined;
+        return {
+          ...(Number.isFinite(numPrice) && numPrice > 0 ? { price: numPrice } : {}),
+          ...(active !== undefined ? { active } : {}),
+        };
       }
-      if (ids.size > 0) return Array.from(ids);
     } catch {
-      // try next candidate endpoint
+      // try next endpoint
     }
   }
-  return [];
+  return {};
 }
 
 export async function tsoftFetchProductImages(
@@ -938,7 +1119,7 @@ export async function tsoftFetchProductFilters(
         storeDomain,
         apiVersion,
         accessToken,
-        `/catalog/product-filters?filter[productId]=${encodeURIComponent(productId)}&include=filterGroup,filterOption&page[size]=100`,
+        `/catalog/product-filters?filter[productId]=${encodeURIComponent(productId)}&include=group&page[size]=100`,
       );
     } catch {
       json = await tsoftGetJson(

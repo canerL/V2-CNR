@@ -65,6 +65,87 @@ function isUsableLocalDescription(raw: string): boolean {
   return true;
 }
 
+interface StorefrontImageProps {
+  readonly url: string;
+  readonly alt: string;
+  readonly gatewayUrl: string;
+  readonly sessionToken: string;
+  readonly storefrontId?: string | undefined;
+}
+
+function StorefrontImage({ url, alt, gatewayUrl, sessionToken, storefrontId }: StorefrontImageProps) {
+  const [src, setSrc] = useState<string>(url);
+  const [triedProxy, setTriedProxy] = useState<boolean>(false);
+  const [failed, setFailed] = useState<boolean>(false);
+  const blobUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setSrc(url);
+    setTriedProxy(false);
+    setFailed(false);
+    return () => {
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+    };
+  }, [url]);
+
+  async function handleError(): Promise<void> {
+    if (triedProxy || !storefrontId || !/^https?:\/\//i.test(url)) {
+      setFailed(true);
+      return;
+    }
+    setTriedProxy(true);
+    try {
+      const base = gatewayUrl.replace(/\/+$/, "");
+      const proxyUrl = `${base}/api/v1/connect/storefronts/${encodeURIComponent(storefrontId)}/image-proxy?url=${encodeURIComponent(url)}`;
+      const res = await fetch(proxyUrl, {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      if (!res.ok) {
+        setFailed(true);
+        return;
+      }
+      const blob = await res.blob();
+      if (!blob.type.startsWith("image/") || blob.size === 0) {
+        setFailed(true);
+        return;
+      }
+      if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
+      const objUrl = URL.createObjectURL(blob);
+      blobUrlRef.current = objUrl;
+      setSrc(objUrl);
+    } catch {
+      setFailed(true);
+    }
+  }
+
+  if (failed) {
+    return (
+      <div
+        style={{
+          width: "100%",
+          height: "112px",
+          borderRadius: "6px",
+          background: "var(--bg-muted, #f3f4f6)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          fontSize: "11px",
+          color: "var(--text-muted)",
+          textAlign: "center",
+          padding: "6px",
+        }}
+      >
+        Görsel yüklenemedi
+      </div>
+    );
+  }
+
+  return <img src={src} alt={alt} onError={() => void handleError()} />;
+}
+
 export function CatalogEditModal({
   gatewayUrl,
   sessionToken,
@@ -164,14 +245,20 @@ export function CatalogEditModal({
         setImages(live.images);
       }
       if (live.categoryIds.length > 0) {
-        setSelectedCategoryIds((prev) => Array.from(new Set([...prev, ...live.categoryIds])));
+        setSelectedCategoryIds(live.categoryIds);
       }
       if (live.primaryCategoryId) {
-        setPrimaryCategoryId((prev) => prev || live.primaryCategoryId);
+        setPrimaryCategoryId(live.primaryCategoryId);
       }
       if (live.seoTitle) setSeoTitle((prev) => prev || live.seoTitle);
       if (live.seoDescription) setSeoDescription((prev) => prev || live.seoDescription);
       if (live.slug) setSeoSlug((prev) => prev || live.slug);
+      if (live.dealerPrice !== undefined && live.dealerPrice > 0) {
+        setDealerPriceText(live.dealerPrice.toFixed(2));
+      }
+      if (live.dealerActive !== undefined) {
+        setDealerActive(live.dealerActive);
+      }
 
       if (live.relatedProducts.length > 0) {
         setRelatedItems(live.relatedProducts);
@@ -234,7 +321,8 @@ export function CatalogEditModal({
               : defaultDealerId || ov.dealerGroupCode || "";
         setDealerGroupCode(resolvedDealer);
         setDealerActive(ov.dealerActive);
-        setDealerPriceText(ov.dealerPriceMinor > 0 ? (ov.dealerPriceMinor / 100).toFixed(2) : "");
+        const initialDealerMinor = ov.dealerPriceMinor > 0 ? ov.dealerPriceMinor : model.dealerMinor;
+        setDealerPriceText(initialDealerMinor > 0 ? (initialDealerMinor / 100).toFixed(2) : "");
       } else if (!ovRes.ok) {
         setErrorMsg(ovRes.errorMessage ?? "Yerel katalog kaydı okunamadı.");
       }
@@ -245,6 +333,7 @@ export function CatalogEditModal({
     defaultDealerId,
     gatewayUrl,
     model.connectionId,
+    model.dealerMinor,
     model.externalProductId,
     model.groupKey,
     model.productCode,
@@ -418,9 +507,7 @@ export function CatalogEditModal({
       setErrorMsg("Bu model için ERP'den gelen bayi fiyatı 0 görünüyor.");
       return;
     }
-    const vatFactor = 1 + model.vatRateBps / 10000;
-    const exVat = model.dealerMinor / 100 / (vatFactor > 0 ? vatFactor : 1);
-    setDealerPriceText(exVat.toFixed(2));
+    setDealerPriceText((model.dealerMinor / 100).toFixed(2));
   }
 
   async function handleAutoMatchSameModel(): Promise<void> {
@@ -645,13 +732,15 @@ export function CatalogEditModal({
   }
 
   const categoryTreeData = useMemo(() => {
+    const selectedSet = new Set(selectedCategoryIds);
+    const activeCategories = categories.filter((c) => c.isActive !== false || selectedSet.has(c.categoryId));
     const byId = new Map<string, CatalogCategoryNode>();
     const childrenMap = new Map<string, CatalogCategoryNode[]>();
-    for (const c of categories) {
+    for (const c of activeCategories) {
       byId.set(c.categoryId, c);
     }
     const roots: CatalogCategoryNode[] = [];
-    for (const c of categories) {
+    for (const c of activeCategories) {
       if (c.parentId && byId.has(c.parentId) && c.parentId !== c.categoryId) {
         const arr = childrenMap.get(c.parentId) ?? [];
         arr.push(c);
@@ -661,11 +750,14 @@ export function CatalogEditModal({
       }
     }
     const sortNodes = (list: CatalogCategoryNode[]): CatalogCategoryNode[] =>
-      list.sort((a, b) => a.name.localeCompare(b.name, "tr"));
+      list.sort((a, b) => {
+        const aHasKids = (childrenMap.get(a.categoryId)?.length ?? 0) > 0;
+        const bHasKids = (childrenMap.get(b.categoryId)?.length ?? 0) > 0;
+        if (aHasKids !== bHasKids) return aHasKids ? -1 : 1;
+        return a.name.localeCompare(b.name, "tr");
+      });
     sortNodes(roots);
     for (const list of childrenMap.values()) sortNodes(list);
-
-    const selectedSet = new Set(selectedCategoryIds);
     const q = categorySearch.trim().toLocaleLowerCase("tr");
     const visibleSet = new Set<string>();
     const autoExpandSet = new Set<string>();
@@ -681,14 +773,14 @@ export function CatalogEditModal({
       }
     };
 
-    for (const c of categories) {
+    for (const c of activeCategories) {
       if (selectedSet.has(c.categoryId)) {
         markAncestors(c.categoryId);
       }
     }
 
     if (q || onlySelectedCats) {
-      for (const c of categories) {
+      for (const c of activeCategories) {
         const matchSelected = !onlySelectedCats || selectedSet.has(c.categoryId);
         const matchSearch =
           !q ||
@@ -822,7 +914,13 @@ export function CatalogEditModal({
                     {images.map((img, idx) => (
                       <div key={img.id} className="image-card" title={img.url}>
                         <span className="cover-pill">{idx === 0 ? "#1 Kapak" : `#${idx + 1}`}</span>
-                        <img src={img.url} alt={`Görsel ${idx + 1}`} referrerPolicy="no-referrer" />
+                        <StorefrontImage
+                          url={img.url}
+                          alt={`Görsel ${idx + 1}`}
+                          gatewayUrl={gatewayUrl}
+                          sessionToken={sessionToken}
+                          storefrontId={storefront?.id}
+                        />
                         <div style={{ display: "flex", justifyContent: "space-between", gap: "4px" }}>
                           <button
                             type="button"

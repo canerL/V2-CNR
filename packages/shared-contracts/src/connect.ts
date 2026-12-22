@@ -348,6 +348,8 @@ export interface StorefrontLiveProductDetail {
   readonly relatedProducts: readonly StorefrontRelatedProduct[];
   readonly filterGroups: readonly StorefrontFilterGroup[];
   readonly assignedFilters: readonly StorefrontAssignedFilter[];
+  readonly dealerPrice?: number;
+  readonly dealerActive?: boolean;
 }
 
 export interface StorefrontPullCategoriesResult {
