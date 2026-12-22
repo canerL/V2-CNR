@@ -337,7 +337,10 @@ export interface StorefrontLiveProductDetail {
   readonly name: string;
   readonly productCode: string;
   readonly descriptionHtml: string;
+  readonly desi: number;
   readonly visibility: boolean;
+  readonly primaryCategoryId: string;
+  readonly categoryIds: readonly string[];
   readonly seoTitle: string;
   readonly seoDescription: string;
   readonly slug: string;

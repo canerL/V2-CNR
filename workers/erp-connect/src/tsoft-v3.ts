@@ -24,7 +24,9 @@ export interface TsoftProductRecord {
   readonly seoTitle: string;
   readonly seoDescription: string;
   readonly descriptionHtml: string;
+  readonly desi: number;
   readonly categoryId: string;
+  readonly categoryIds: readonly string[];
   readonly categoryName: string;
   readonly categoryPath: string;
   readonly visibility: boolean;
@@ -69,40 +71,91 @@ function resolveImageUrl(storeDomain: string, rawUrl: string): string {
   if (/^http:\/\//i.test(u)) return u.replace(/^http:\/\//i, "https://");
   const domain = normalizeStoreDomain(storeDomain);
   if (u.startsWith("//")) return `https:${u}`;
-  return `https://${domain}${u.startsWith("/") ? "" : "/"}${u}`;
+  const cleanPath = u.startsWith("/") ? u : `/${u}`;
+  return `https://${domain}${cleanPath}`;
+}
+
+function findAbsoluteUrlRecursive(obj: unknown, depth = 0): string {
+  if (depth > 3 || !obj) return "";
+  if (typeof obj === "string") {
+    const s = obj.trim();
+    if (/^(https?:)?\/\//i.test(s) && s.length > 10) return s;
+    return "";
+  }
+  if (Array.isArray(obj)) {
+    for (const item of obj) {
+      const found = findAbsoluteUrlRecursive(item, depth + 1);
+      if (found) return found;
+    }
+    return "";
+  }
+  if (typeof obj === "object") {
+    const rec = obj as Record<string, unknown>;
+    // Prefer high-res / standard keys first
+    const priorityKeys = [
+      "url",
+      "originalUrl",
+      "largeUrl",
+      "bigImageUrl",
+      "bigUrl",
+      "mediumUrl",
+      "mediumImageUrl",
+      "imageUrl",
+      "image",
+      "cdnUrl",
+      "fullUrl",
+      "smallUrl",
+      "thumbUrl",
+      "original",
+      "large",
+      "big",
+      "medium",
+      "small",
+      "urls",
+      "sizes",
+      "src",
+      "path",
+      "imagePath",
+    ];
+    for (const k of priorityKeys) {
+      if (k in rec) {
+        const found = findAbsoluteUrlRecursive(rec[k], depth + 1);
+        if (found) return found;
+      }
+    }
+    for (const val of Object.values(rec)) {
+      const found = findAbsoluteUrlRecursive(val, depth + 1);
+      if (found) return found;
+    }
+  }
+  return "";
 }
 
 function extractImageUrlFromObject(attrs: Record<string, unknown>): string {
-  const keys = [
+  // Pass 1: always prefer an explicit absolute URL anywhere in attributes
+  const abs = findAbsoluteUrlRecursive(attrs);
+  if (abs) return abs;
+
+  // Pass 2: fallback to relative image paths
+  const relKeys = [
     "url",
+    "imageUrl",
+    "image",
     "originalUrl",
     "largeUrl",
     "bigImageUrl",
-    "bigUrl",
     "mediumUrl",
-    "mediumImageUrl",
-    "imageUrl",
     "smallUrl",
-    "thumbUrl",
     "imagePath",
     "path",
     "src",
     "file",
+    "fileName",
   ];
-  for (const key of keys) {
+  for (const key of relKeys) {
     const val = attrs[key];
-    if (typeof val === "string" && val.trim().length > 3) {
+    if (typeof val === "string" && val.trim().length > 3 && /[/.]/.test(val.trim())) {
       return val.trim();
-    }
-  }
-  // Check nested urls object if present (e.g. attrs.urls.large / attrs.urls.original)
-  if (attrs.urls && typeof attrs.urls === "object") {
-    const nested = attrs.urls as Record<string, unknown>;
-    for (const k of ["original", "large", "big", "medium", "small", "default", "url"]) {
-      const val = nested[k];
-      if (typeof val === "string" && val.trim().length > 3) {
-        return val.trim();
-      }
     }
   }
   return "";
@@ -112,7 +165,6 @@ function isUsableDescription(val: unknown): val is string {
   if (typeof val !== "string") return false;
   const trimmed = val.trim();
   if (!trimmed) return false;
-  // T-Soft list endpoint may return numeric detail template IDs like "3"
   if (/^\d{1,6}$/.test(trimmed)) return false;
   return true;
 }
@@ -128,7 +180,6 @@ function extractDescriptionHtml(attrs: Record<string, unknown>): string {
     "shortDescription",
   ];
 
-  // Check translations first (T-Soft Admin API v3 stores rich descriptions in translations or attributes)
   const translations = attrs.translations;
   if (translations && typeof translations === "object") {
     if (Array.isArray(translations)) {
@@ -160,6 +211,67 @@ function extractDescriptionHtml(attrs: Record<string, unknown>): string {
     if (isUsableDescription(attrs[k])) return attrs[k].trim();
   }
   return "";
+}
+
+function extractCategoryIds(
+  attrs: Record<string, unknown>,
+  rels: Record<string, { data?: unknown }>,
+): { primaryCategoryId: string; categoryIds: readonly string[] } {
+  const primary =
+    attrs.categoryId !== undefined && attrs.categoryId !== null && String(attrs.categoryId).trim() !== "0"
+      ? String(attrs.categoryId).trim()
+      : "";
+  const set = new Set<string>();
+  if (primary) set.add(primary);
+
+  const pushAny = (val: unknown): void => {
+    if (Array.isArray(val)) {
+      for (const el of val) {
+        if (typeof el === "string" || typeof el === "number") {
+          const s = String(el).trim();
+          if (s && s !== "0") set.add(s);
+        } else if (el && typeof el === "object") {
+          const rec = el as Record<string, unknown>;
+          const id = String(rec.id ?? rec.categoryId ?? "").trim();
+          if (id && id !== "0") set.add(id);
+        }
+      }
+    } else if (typeof val === "string" && val.includes(",")) {
+      for (const part of val.split(",")) {
+        const s = part.trim();
+        if (s && s !== "0") set.add(s);
+      }
+    }
+  };
+
+  pushAny(attrs.categoryIds);
+  pushAny(attrs.categories);
+  pushAny(attrs.additionalCategoryIds);
+  pushAny(attrs.secondaryCategoryIds);
+  pushAny(attrs.allCategoryIds);
+
+  for (const relKey of ["categories", "additionalCategories", "category"]) {
+    const relData = rels[relKey]?.data;
+    if (Array.isArray(relData)) {
+      pushAny(relData);
+    } else if (relData && typeof relData === "object") {
+      const id = String((relData as Record<string, unknown>).id ?? "").trim();
+      if (id && id !== "0") set.add(id);
+    }
+  }
+
+  return {
+    primaryCategoryId: primary || Array.from(set)[0] || "",
+    categoryIds: Array.from(set),
+  };
+}
+
+function extractDesi(attrs: Record<string, unknown>): number {
+  for (const k of ["cbm", "desi", "volumetricWeight", "dezi", "weight"]) {
+    const num = Number(attrs[k]);
+    if (Number.isFinite(num) && num > 0) return num;
+  }
+  return 0;
 }
 
 function extractJsonApiError(status: number, bodyText: string): string {
@@ -319,7 +431,9 @@ export async function tsoftFetchAllCategories(
       const id = String(item.id ?? "").trim();
       if (!id) continue;
       const attrs = (item.attributes ?? {}) as Record<string, unknown>;
-      const parentVal = attrs.parentId ?? attrs.parentCategoryId ?? attrs.parent ?? "";
+      const rels = (item.relationships ?? {}) as Record<string, { data?: { id?: string } | null }>;
+      const parentVal =
+        attrs.parentId ?? attrs.parentCategoryId ?? attrs.parent ?? rels.parent?.data?.id ?? "";
       const parentId =
         parentVal === null || parentVal === undefined || String(parentVal) === "0" ? "" : String(parentVal).trim();
       const name = String(attrs.name ?? attrs.title ?? `Kategori ${id}`).trim();
@@ -432,6 +546,8 @@ function parseProductItem(
     ? (attrs.relatedProductIds as unknown[]).map((v) => String(v))
     : [];
 
+  const { primaryCategoryId, categoryIds } = extractCategoryIds(attrs, rels);
+
   return {
     id,
     name: String(attrs.name ?? "").trim(),
@@ -442,7 +558,9 @@ function parseProductItem(
     seoTitle: String(attrs.seoTitle ?? "").trim(),
     seoDescription: String(attrs.seoDescription ?? "").trim(),
     descriptionHtml: extractDescriptionHtml(attrs),
-    categoryId: attrs.categoryId ? String(attrs.categoryId) : "",
+    desi: extractDesi(attrs),
+    categoryId: primaryCategoryId,
+    categoryIds,
     categoryName: String(attrs.categoryName ?? "").trim(),
     categoryPath: String(attrs.categoryPath ?? "").trim(),
     visibility: attrs.visibility === undefined ? true : Number(attrs.visibility) !== 0,
@@ -495,17 +613,84 @@ export async function tsoftFetchSingleProduct(
   accessToken: string,
   productId: string,
 ): Promise<TsoftProductRecord | null> {
-  const json = await tsoftGetJson(
-    storeDomain,
-    apiVersion,
-    accessToken,
-    `/catalog/products/${encodeURIComponent(productId)}?include=images`,
-  );
+  let json: Record<string, unknown>;
+  try {
+    json = await tsoftGetJson(
+      storeDomain,
+      apiVersion,
+      accessToken,
+      `/catalog/products/${encodeURIComponent(productId)}?include=images,categories`,
+    );
+  } catch {
+    json = await tsoftGetJson(
+      storeDomain,
+      apiVersion,
+      accessToken,
+      `/catalog/products/${encodeURIComponent(productId)}?include=images`,
+    );
+  }
   const item = (json.data ?? null) as Record<string, unknown> | null;
   if (!item) return null;
   const included = Array.isArray(json.included) ? (json.included as Array<Record<string, unknown>>) : [];
   const includedImages = parseIncludedImages(storeDomain, included);
   return parseProductItem(storeDomain, item, includedImages);
+}
+
+export async function tsoftFetchProductDesiFromVariants(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  productId: string,
+): Promise<number> {
+  try {
+    const json = await tsoftGetJson(
+      storeDomain,
+      apiVersion,
+      accessToken,
+      `/catalog/variants?filter[productId]=${encodeURIComponent(productId)}&page[size]=5`,
+    );
+    const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+    for (const item of items) {
+      const attrs = (item.attributes ?? {}) as Record<string, unknown>;
+      const val = extractDesi(attrs);
+      if (val > 0) return val;
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function tsoftFetchProductCategoryIds(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  productId: string,
+): Promise<readonly string[]> {
+  const endpoints = [
+    `/catalog/category-trees?filter[productId]=${encodeURIComponent(productId)}&page[size]=100`,
+    `/catalog/product-categories?filter[productId]=${encodeURIComponent(productId)}&page[size]=100`,
+  ];
+  for (const ep of endpoints) {
+    try {
+      const json = await tsoftGetJson(storeDomain, apiVersion, accessToken, ep);
+      const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+      if (items.length === 0) continue;
+      const ids = new Set<string>();
+      for (const item of items) {
+        const attrs = (item.attributes ?? {}) as Record<string, unknown>;
+        const rels = (item.relationships ?? {}) as Record<string, { data?: { id?: string } | null }>;
+        const cid = String(
+          attrs.categoryId ?? attrs.category_id ?? rels.category?.data?.id ?? item.id ?? "",
+        ).trim();
+        if (cid && /^\d+$/.test(cid) && cid !== "0") ids.add(cid);
+      }
+      if (ids.size > 0) return Array.from(ids);
+    } catch {
+      // try next candidate endpoint
+    }
+  }
+  return [];
 }
 
 export async function tsoftFetchProductImages(
@@ -566,7 +751,6 @@ export async function tsoftFetchProductRelateds(
     const relList = Array.isArray(meta.related) ? meta.related : [];
     if (relList.length === 0) return [];
 
-    // Enrich productCode & visibility in a single batch GET
     const idList = relList
       .map((r) => String(r.id ?? "").trim())
       .filter((x) => /^\d+$/.test(x))
@@ -703,7 +887,10 @@ export async function tsoftFetchFilterGroupsAndOptions(
         for (const item of optItems) {
           const id = String(item.id ?? "").trim();
           const attrs = (item.attributes ?? {}) as Record<string, unknown>;
-          const groupId = String(attrs.groupId ?? attrs.filterGroupId ?? "").trim();
+          const rels = (item.relationships ?? {}) as Record<string, { data?: { id?: string } | null }>;
+          const groupId = String(
+            attrs.groupId ?? attrs.filterGroupId ?? rels.filterGroup?.data?.id ?? rels.group?.data?.id ?? "",
+          ).trim();
           const name = String(attrs.name ?? attrs.value ?? attrs.title ?? `Seçenek #${id}`).trim();
           if (!id || !groupId) continue;
           const list = optionsByGroup.get(groupId) ?? [];
@@ -742,35 +929,117 @@ export async function tsoftFetchProductFilters(
   apiVersion: string,
   accessToken: string,
   productId: string,
+  filterGroups: readonly StorefrontFilterGroup[] = [],
 ): Promise<readonly StorefrontAssignedFilter[]> {
   try {
-    const json = await tsoftGetJson(
-      storeDomain,
-      apiVersion,
-      accessToken,
-      `/catalog/product-filters?filter[productId]=${encodeURIComponent(productId)}&page[size]=100`,
-    );
+    let json: Record<string, unknown>;
+    try {
+      json = await tsoftGetJson(
+        storeDomain,
+        apiVersion,
+        accessToken,
+        `/catalog/product-filters?filter[productId]=${encodeURIComponent(productId)}&include=filterGroup,filterOption&page[size]=100`,
+      );
+    } catch {
+      json = await tsoftGetJson(
+        storeDomain,
+        apiVersion,
+        accessToken,
+        `/catalog/product-filters?filter[productId]=${encodeURIComponent(productId)}&page[size]=100`,
+      );
+    }
+
     const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+    const optionToGroup = new Map<string, string>();
+    for (const g of filterGroups) {
+      for (const o of g.options) {
+        optionToGroup.set(o.id, g.id);
+      }
+    }
+
     const byGroup = new Map<string, { optionIds: Set<string>; decimalValue?: string }>();
+
+    const addOpt = (gId: string, oId: string): void => {
+      const cleanO = oId.trim();
+      if (!cleanO || cleanO === "0") return;
+      const resolvedG = gId.trim() || optionToGroup.get(cleanO) || "";
+      if (!resolvedG) return;
+      const entry = byGroup.get(resolvedG) ?? { optionIds: new Set<string>() };
+      entry.optionIds.add(cleanO);
+      byGroup.set(resolvedG, entry);
+    };
+
     for (const item of items) {
       const attrs = (item.attributes ?? {}) as Record<string, unknown>;
-      const groupId = String(attrs.groupId ?? attrs.filterGroupId ?? "").trim();
-      if (!groupId) continue;
-      const entry = byGroup.get(groupId) ?? { optionIds: new Set<string>() };
-      const optId = attrs.optionId ?? attrs.filterOptionId ?? attrs.valueId;
-      if (optId !== undefined && optId !== null && String(optId).trim() !== "" && String(optId) !== "0") {
-        entry.optionIds.add(String(optId).trim());
-      }
-      if (Array.isArray(attrs.optionIds)) {
-        for (const o of attrs.optionIds) {
-          if (o !== null && o !== undefined) entry.optionIds.add(String(o).trim());
+      const rels = (item.relationships ?? {}) as Record<string, { data?: unknown }>;
+
+      let groupId = String(
+        attrs.groupId ??
+          attrs.filterGroupId ??
+          attrs.group_id ??
+          attrs.filter_group_id ??
+          (rels.filterGroup?.data as { id?: string } | undefined)?.id ??
+          (rels.group?.data as { id?: string } | undefined)?.id ??
+          "",
+      ).trim();
+
+      // Scalar option ID fields
+      for (const key of [
+        "optionId",
+        "filterOptionId",
+        "option_id",
+        "filter_option_id",
+        "valueId",
+        "filterValueId",
+        "single",
+      ]) {
+        const v = attrs[key];
+        if (v !== undefined && v !== null && String(v).trim() !== "" && String(v) !== "0") {
+          addOpt(groupId, String(v));
         }
       }
-      if (attrs.decimalValue !== undefined && attrs.decimalValue !== null && String(attrs.decimalValue).trim() !== "") {
-        entry.decimalValue = String(attrs.decimalValue).trim();
+
+      // Array option ID fields
+      for (const key of ["optionIds", "filterOptionIds", "multi", "values", "options"]) {
+        const arr = attrs[key];
+        if (Array.isArray(arr)) {
+          for (const el of arr) {
+            if (typeof el === "string" || typeof el === "number") {
+              addOpt(groupId, String(el));
+            } else if (el && typeof el === "object") {
+              const rec = el as Record<string, unknown>;
+              const oid = String(rec.id ?? rec.optionId ?? rec.filterOptionId ?? "").trim();
+              if (oid) addOpt(groupId, oid);
+            }
+          }
+        }
       }
-      byGroup.set(groupId, entry);
+
+      // Relationship option IDs
+      for (const relKey of ["filterOption", "option", "filterOptions", "options", "filterValue"]) {
+        const relData = rels[relKey]?.data;
+        if (Array.isArray(relData)) {
+          for (const el of relData) {
+            const oid = String((el as { id?: string })?.id ?? "").trim();
+            if (oid) addOpt(groupId, oid);
+          }
+        } else if (relData && typeof relData === "object") {
+          const oid = String((relData as { id?: string }).id ?? "").trim();
+          if (oid) addOpt(groupId, oid);
+        }
+      }
+
+      // Decimal value
+      if (attrs.decimalValue !== undefined && attrs.decimalValue !== null && String(attrs.decimalValue).trim() !== "") {
+        if (!groupId && attrs.filterGroupId) groupId = String(attrs.filterGroupId).trim();
+        if (groupId) {
+          const entry = byGroup.get(groupId) ?? { optionIds: new Set<string>() };
+          entry.decimalValue = String(attrs.decimalValue).trim();
+          byGroup.set(groupId, entry);
+        }
+      }
     }
+
     return Array.from(byGroup.entries()).map(([groupId, val]) => ({
       groupId,
       optionIds: Array.from(val.optionIds),

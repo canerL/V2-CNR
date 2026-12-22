@@ -14,9 +14,9 @@ import {
   apiConnectGetCatalogModel,
   apiConnectGetLiveStorefrontProduct,
   apiConnectListCategories,
+  apiConnectPullStorefrontCategories,
   apiConnectPushStorefrontModel,
   apiConnectSaveCatalogModel,
-  apiConnectSaveCategory,
   apiConnectSearchStorefrontProducts,
   apiConnectSuggestCategories,
 } from "../utils/api";
@@ -97,10 +97,10 @@ export function CatalogEditModal({
   const [categoryDrawerOpen, setCategoryDrawerOpen] = useState<boolean>(false);
   const [categorySearch, setCategorySearch] = useState<string>("");
   const [onlySelectedCats, setOnlySelectedCats] = useState<boolean>(false);
+  const [expandedCatIds, setExpandedCatIds] = useState<ReadonlySet<string>>(new Set());
+  const [refreshingCats, setRefreshingCats] = useState<boolean>(false);
   const [suggestions, setSuggestions] = useState<readonly SuggestedCategory[]>([]);
   const [suggestingCats, setSuggestingCats] = useState<boolean>(false);
-  const [newCatName, setNewCatName] = useState<string>("");
-  const [newCatParentId, setNewCatParentId] = useState<string>("");
 
   // Accordions: SEO, Related, Filters
   const [seoOpen, setSeoOpen] = useState<boolean>(false);
@@ -157,8 +157,17 @@ export function CatalogEditModal({
       if (live.descriptionHtml && isUsableLocalDescription(live.descriptionHtml)) {
         setDescriptionHtml(live.descriptionHtml);
       }
+      if (live.desi > 0) {
+        setDesi((prev) => (prev > 0 ? prev : live.desi));
+      }
       if (live.images.length > 0) {
         setImages(live.images);
+      }
+      if (live.categoryIds.length > 0) {
+        setSelectedCategoryIds((prev) => Array.from(new Set([...prev, ...live.categoryIds])));
+      }
+      if (live.primaryCategoryId) {
+        setPrimaryCategoryId((prev) => prev || live.primaryCategoryId);
       }
       if (live.seoTitle) setSeoTitle((prev) => prev || live.seoTitle);
       if (live.seoDescription) setSeoDescription((prev) => prev || live.seoDescription);
@@ -351,22 +360,29 @@ export function CatalogEditModal({
     });
   }
 
-  async function handleAddCategory(): Promise<void> {
-    if (!newCatName.trim()) return;
-    const res = await apiConnectSaveCategory(gatewayUrl, sessionToken, {
-      connectionId: model.connectionId,
-      parentId: newCatParentId,
-      name: newCatName.trim(),
-      sortOrder: categories.length,
-    });
-    if (!res.ok || !res.data) {
-      setErrorMsg(res.errorMessage ?? "Kategori eklenemedi.");
-      return;
+  async function handleRefreshCategories(): Promise<void> {
+    setRefreshingCats(true);
+    setErrorMsg(null);
+    try {
+      if (storefront) {
+        await apiConnectPullStorefrontCategories(gatewayUrl, sessionToken, storefront.id);
+      }
+      const catRes = await apiConnectListCategories(gatewayUrl, sessionToken, model.connectionId);
+      if (catRes.ok && catRes.data) {
+        setCategories(catRes.data);
+      }
+    } finally {
+      setRefreshingCats(false);
     }
-    const created = res.data;
-    setCategories((prev) => [...prev, created]);
-    setNewCatName("");
-    toggleCategory(created.categoryId);
+  }
+
+  function toggleExpandCategory(catId: string): void {
+    setExpandedCatIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(catId)) next.delete(catId);
+      else next.add(catId);
+      return next;
+    });
   }
 
   async function handleSuggestCategories(): Promise<void> {
@@ -628,12 +644,89 @@ export function CatalogEditModal({
     }
   }
 
-  const filteredCategories = categories.filter((cat) => {
-    if (onlySelectedCats && !selectedCategoryIds.includes(cat.categoryId)) return false;
-    if (!categorySearch.trim()) return true;
+  const categoryTreeData = useMemo(() => {
+    const byId = new Map<string, CatalogCategoryNode>();
+    const childrenMap = new Map<string, CatalogCategoryNode[]>();
+    for (const c of categories) {
+      byId.set(c.categoryId, c);
+    }
+    const roots: CatalogCategoryNode[] = [];
+    for (const c of categories) {
+      if (c.parentId && byId.has(c.parentId) && c.parentId !== c.categoryId) {
+        const arr = childrenMap.get(c.parentId) ?? [];
+        arr.push(c);
+        childrenMap.set(c.parentId, arr);
+      } else {
+        roots.push(c);
+      }
+    }
+    const sortNodes = (list: CatalogCategoryNode[]): CatalogCategoryNode[] =>
+      list.sort((a, b) => a.name.localeCompare(b.name, "tr"));
+    sortNodes(roots);
+    for (const list of childrenMap.values()) sortNodes(list);
+
+    const selectedSet = new Set(selectedCategoryIds);
     const q = categorySearch.trim().toLocaleLowerCase("tr");
-    return cat.name.toLocaleLowerCase("tr").includes(q) || cat.fullPath.toLocaleLowerCase("tr").includes(q);
-  });
+    const visibleSet = new Set<string>();
+    const autoExpandSet = new Set<string>();
+
+    const markAncestors = (catId: string): void => {
+      let cur = byId.get(catId)?.parentId;
+      let guard = 0;
+      while (cur && byId.has(cur) && guard < 12) {
+        visibleSet.add(cur);
+        autoExpandSet.add(cur);
+        cur = byId.get(cur)?.parentId;
+        guard += 1;
+      }
+    };
+
+    for (const c of categories) {
+      if (selectedSet.has(c.categoryId)) {
+        markAncestors(c.categoryId);
+      }
+    }
+
+    if (q || onlySelectedCats) {
+      for (const c of categories) {
+        const matchSelected = !onlySelectedCats || selectedSet.has(c.categoryId);
+        const matchSearch =
+          !q ||
+          c.name.toLocaleLowerCase("tr").includes(q) ||
+          c.fullPath.toLocaleLowerCase("tr").includes(q);
+        if (matchSelected && matchSearch) {
+          visibleSet.add(c.categoryId);
+          markAncestors(c.categoryId);
+        }
+      }
+    }
+
+    interface FlatTreeRow {
+      readonly node: CatalogCategoryNode;
+      readonly depth: number;
+      readonly hasChildren: boolean;
+      readonly isExpanded: boolean;
+    }
+    const rows: FlatTreeRow[] = [];
+    const filtering = Boolean(q || onlySelectedCats);
+
+    const walk = (list: readonly CatalogCategoryNode[], depth: number): void => {
+      for (const node of list) {
+        if (filtering && !visibleSet.has(node.categoryId)) continue;
+        const kids = childrenMap.get(node.categoryId) ?? [];
+        const visibleKids = filtering ? kids.filter((k) => visibleSet.has(k.categoryId)) : kids;
+        const hasChildren = visibleKids.length > 0;
+        const isExpanded =
+          filtering ? autoExpandSet.has(node.categoryId) : expandedCatIds.has(node.categoryId) || autoExpandSet.has(node.categoryId);
+        rows.push({ node, depth, hasChildren, isExpanded });
+        if (hasChildren && isExpanded) {
+          walk(visibleKids, depth + 1);
+        }
+      }
+    };
+    walk(roots, 0);
+    return rows;
+  }, [categories, categorySearch, expandedCatIds, onlySelectedCats, selectedCategoryIds]);
 
   const displayedFilterGroups = tsoftFilterGroups.filter((g) => {
     if (!onlySelectedFilterGroups) return true;
@@ -727,7 +820,7 @@ export function CatalogEditModal({
                 {images.length > 0 && (
                   <div className="image-grid">
                     {images.map((img, idx) => (
-                      <div key={img.id} className="image-card">
+                      <div key={img.id} className="image-card" title={img.url}>
                         <span className="cover-pill">{idx === 0 ? "#1 Kapak" : `#${idx + 1}`}</span>
                         <img src={img.url} alt={`Görsel ${idx + 1}`} referrerPolicy="no-referrer" />
                         <div style={{ display: "flex", justifyContent: "space-between", gap: "4px" }}>
@@ -1283,34 +1376,42 @@ export function CatalogEditModal({
         <div className="drawer-backdrop" onClick={() => setCategoryDrawerOpen(false)}>
           <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <div>
-                <h3 style={{ margin: 0, fontSize: "15px" }}>
-                  Kategoriler [{selectedCategoryIds.length} öğe seçili]
-                </h3>
-                <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-                  Ana kategori yapmak için yıldız simgesine tıklayın.
-                </span>
+              <div style={{ display: "flex", alignItems: "flex-start", gap: "10px" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: "4px 9px" }}
+                  onClick={() => setCategoryDrawerOpen(false)}
+                >
+                  ×
+                </button>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: "15px" }}>
+                    Kategoriler [{selectedCategoryIds.length} öğe seçili]
+                  </h3>
+                  <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                    Ana kategori seçmek için kategori üzerine gelip 🔗 ikonuna tıklayınız.
+                  </span>
+                </div>
               </div>
-              <button type="button" className="btn btn-secondary" onClick={() => setCategoryDrawerOpen(false)}>
-                ×
-              </button>
             </div>
 
-            <div className="modal-body" style={{ gap: "12px" }}>
+            <div className="modal-body" style={{ gap: "10px", padding: "14px 16px" }}>
               <div style={{ display: "flex", gap: "8px" }}>
                 <input
                   className="input"
-                  placeholder="Kategori ara..."
+                  placeholder="Ara..."
                   value={categorySearch}
                   onChange={(e) => setCategorySearch(e.target.value)}
                 />
                 <button
                   type="button"
                   className="btn btn-secondary"
+                  style={{ whiteSpace: "nowrap" }}
                   disabled={suggestingCats}
                   onClick={() => void handleSuggestCategories()}
                 >
-                  Öner
+                  {suggestingCats ? "Öneriliyor..." : "✨ Kategori Öner"}
                 </button>
               </div>
 
@@ -1341,69 +1442,70 @@ export function CatalogEditModal({
                 </div>
               )}
 
-              {/* Quick add local category */}
-              <div className="card" style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: "8px" }}>
-                <span style={{ fontSize: "12px", fontWeight: 600 }}>Hızlı Kategori Ekle</span>
-                <select className="input" value={newCatParentId} onChange={(e) => setNewCatParentId(e.target.value)}>
-                  <option value="">Üst Kategori Yok (Ana Kök)</option>
-                  {categories.map((c) => (
-                    <option key={c.categoryId} value={c.categoryId}>
-                      {c.fullPath}
-                    </option>
-                  ))}
-                </select>
-                <div style={{ display: "flex", gap: "6px" }}>
-                  <input
-                    className="input"
-                    placeholder="Yeni kategori adı (ör. Comfort, Günlük)"
-                    value={newCatName}
-                    onChange={(e) => setNewCatName(e.target.value)}
-                  />
-                  <button type="button" className="btn btn-primary" onClick={() => void handleAddCategory()}>
-                    Ekle
-                  </button>
-                </div>
-              </div>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-                {filteredCategories.length === 0 ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+                {categoryTreeData.length === 0 ? (
                   <div className="empty-state" style={{ padding: "20px" }}>
                     <strong>Kategori bulunamadı</strong>
-                    <span>Yukarıdan kategori ekleyebilir veya Mağaza sekmesinden otomatik çekebilirsiniz.</span>
+                    <span>Aşağıdaki Yenile butonuyla mağaza kategorilerini çekebilirsiniz.</span>
                   </div>
                 ) : (
-                  filteredCategories.map((cat) => {
-                    const checked = selectedCategoryIds.includes(cat.categoryId);
-                    const isPrimary = primaryCategoryId === cat.categoryId;
+                  categoryTreeData.map(({ node, depth, hasChildren, isExpanded }) => {
+                    const checked = selectedCategoryIds.includes(node.categoryId);
+                    const isPrimary = primaryCategoryId === node.categoryId;
                     return (
                       <div
-                        key={cat.categoryId}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          padding: "8px 10px",
-                          borderRadius: "8px",
-                          border: "1px solid var(--border-color)",
-                          background: checked ? "var(--accent-soft)" : "var(--bg-surface)",
-                          fontSize: "13px",
-                        }}
+                        key={node.categoryId}
+                        className={`cat-tree-row ${checked ? "selected" : ""}`}
+                        style={{ paddingLeft: `${10 + depth * 20}px` }}
                       >
-                        <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer", flex: 1 }}>
-                          <input type="checkbox" checked={checked} onChange={() => toggleCategory(cat.categoryId)} />
-                          <span>{cat.fullPath}</span>
-                        </label>
-                        {checked && (
+                        <div style={{ display: "flex", alignItems: "center", gap: "6px", minWidth: 0, flex: 1 }}>
+                          {hasChildren ? (
+                            <button
+                              type="button"
+                              className="cat-tree-toggle"
+                              onClick={() => toggleExpandCategory(node.categoryId)}
+                            >
+                              {isExpanded ? "▾" : "▸"}
+                            </button>
+                          ) : (
+                            <span style={{ width: "18px", display: "inline-block" }} />
+                          )}
+                          <span style={{ fontSize: "13px" }}>{hasChildren ? "📁" : "📄"}</span>
+                          <span
+                            style={{
+                              cursor: hasChildren ? "pointer" : "default",
+                              fontWeight: hasChildren ? 600 : 400,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                            onClick={() => {
+                              if (hasChildren) toggleExpandCategory(node.categoryId);
+                              else toggleCategory(node.categoryId);
+                            }}
+                            title={node.fullPath}
+                          >
+                            {node.name}
+                          </span>
+                        </div>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
                           <button
                             type="button"
-                            className={`btn ${isPrimary ? "btn-primary" : "btn-secondary"}`}
-                            style={{ padding: "2px 8px", fontSize: "11px" }}
-                            title="Ana kategori yap"
-                            onClick={() => setPrimaryCategoryId(cat.categoryId)}
+                            className={`cat-primary-btn ${isPrimary ? "active" : ""}`}
+                            title={isPrimary ? "Ana Kategori" : "Ana kategori yap"}
+                            onClick={() => {
+                              if (!checked) toggleCategory(node.categoryId);
+                              setPrimaryCategoryId(node.categoryId);
+                            }}
                           >
-                            {isPrimary ? "★ Ana" : "☆"}
+                            🔗
                           </button>
-                        )}
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleCategory(node.categoryId)}
+                          />
+                        </div>
                       </div>
                     );
                   })
@@ -1414,11 +1516,21 @@ export function CatalogEditModal({
             <div className="modal-footer">
               <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", cursor: "pointer" }}>
                 <input type="checkbox" checked={onlySelectedCats} onChange={(e) => setOnlySelectedCats(e.target.checked)} />
-                Sadece seçilenleri göster
+                Sadece Seçililer
               </label>
-              <button type="button" className="btn btn-primary" onClick={() => setCategoryDrawerOpen(false)}>
-                Tamam
-              </button>
+              <div style={{ display: "flex", gap: "8px" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={refreshingCats}
+                  onClick={() => void handleRefreshCategories()}
+                >
+                  {refreshingCats ? "Yenileniyor..." : "↻ Yenile"}
+                </button>
+                <button type="button" className="btn btn-primary" onClick={() => setCategoryDrawerOpen(false)}>
+                  Tamam
+                </button>
+              </div>
             </div>
           </div>
         </div>

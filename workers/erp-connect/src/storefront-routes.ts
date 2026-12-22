@@ -16,6 +16,8 @@ import {
   tsoftCrossRelateProduct,
   tsoftFetchAllCategories,
   tsoftFetchFilterGroupsAndOptions,
+  tsoftFetchProductCategoryIds,
+  tsoftFetchProductDesiFromVariants,
   tsoftFetchProductFilters,
   tsoftFetchProductImages,
   tsoftFetchProductRelateds,
@@ -399,23 +401,42 @@ storefrontRoutes.get("/:id/live-product/:externalProductId", async (c) => {
 
   try {
     const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, row);
-    const [singleProduct, productImages, relatedProducts, filterGroups, assignedFilters] = await Promise.all([
+    const [singleProduct, productImages, relatedProducts, filterGroups, variantDesi, extraCategoryIds] = await Promise.all([
       tsoftFetchSingleProduct(row.store_domain, row.api_version, token, externalProductId).catch(() => null),
       tsoftFetchProductImages(row.store_domain, row.api_version, token, externalProductId),
       tsoftFetchProductRelateds(row.store_domain, row.api_version, token, externalProductId),
       tsoftFetchFilterGroupsAndOptions(row.store_domain, row.api_version, token),
-      tsoftFetchProductFilters(row.store_domain, row.api_version, token, externalProductId),
+      tsoftFetchProductDesiFromVariants(row.store_domain, row.api_version, token, externalProductId),
+      tsoftFetchProductCategoryIds(row.store_domain, row.api_version, token, externalProductId),
     ]);
+
+    const assignedFilters = await tsoftFetchProductFilters(
+      row.store_domain,
+      row.api_version,
+      token,
+      externalProductId,
+      filterGroups,
+    );
 
     const mergedImages =
       productImages.length > 0 ? productImages : (singleProduct?.images ?? []);
+
+    const mergedCategorySet = new Set<string>();
+    if (singleProduct?.categoryId) mergedCategorySet.add(singleProduct.categoryId);
+    for (const cid of singleProduct?.categoryIds ?? []) mergedCategorySet.add(cid);
+    for (const cid of extraCategoryIds) mergedCategorySet.add(cid);
+    const mergedCategoryIds = Array.from(mergedCategorySet);
+    const primaryCategoryId = singleProduct?.categoryId || mergedCategoryIds[0] || "";
 
     const detail: StorefrontLiveProductDetail = {
       externalProductId,
       name: singleProduct?.name ?? "",
       productCode: singleProduct?.productCode ?? "",
       descriptionHtml: singleProduct?.descriptionHtml ?? "",
+      desi: singleProduct && singleProduct.desi > 0 ? singleProduct.desi : variantDesi,
       visibility: singleProduct?.visibility ?? true,
+      primaryCategoryId,
+      categoryIds: mergedCategoryIds,
       seoTitle: singleProduct?.seoTitle ?? "",
       seoDescription: singleProduct?.seoDescription ?? "",
       slug: singleProduct?.slug ?? "",
@@ -768,6 +789,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         dealer_active: number;
         dealer_group_code: string;
         dealer_price_minor: number;
+        category_ids_json: string;
         primary_category_id: string;
         seo_title: string;
         seo_description: string;
@@ -849,6 +871,27 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
     if (Object.keys(patchAttrs).length > 0) {
       await tsoftPatchProduct(sfRow.store_domain, sfRow.api_version, token, externalId, patchAttrs);
       actionsApplied.push(body.flags?.pushRelated ? "Ürün bilgileri & ilişkili ürünler güncellendi" : "Ürün bilgileri/durum güncellendi");
+    }
+
+    if (body.flags?.pushCategories) {
+      let catIds: string[] = [];
+      try {
+        catIds = JSON.parse(catRow.category_ids_json || "[]") as string[];
+      } catch {
+        catIds = [];
+      }
+      const extraCats = catIds.filter(
+        (cid: string) => /^\d+$/.test(cid) && cid !== catRow.primary_category_id,
+      );
+      for (const cid of extraCats.slice(0, 15)) {
+        try {
+          await tsoftBatchProductAction(sfRow.store_domain, sfRow.api_version, token, externalId, "categoryAssignment", {
+            categoryId: Number(cid),
+          });
+        } catch {
+          // ignore if already assigned or non-leaf
+        }
+      }
     }
 
     if (body.flags?.pushRelated && body.flags?.crossRelate && numericRelatedIds.length > 0) {
