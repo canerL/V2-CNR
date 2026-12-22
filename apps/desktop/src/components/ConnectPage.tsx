@@ -38,6 +38,7 @@ interface ConnectPageProps {
   readonly gatewayUrl: string;
   readonly sessionToken: string | null;
   readonly isLiveMode: boolean;
+  readonly isSuperAdmin: boolean;
 }
 
 type ConnectTab = "overview" | "connections" | "storefronts" | "products" | "barcode" | "logs";
@@ -157,8 +158,8 @@ function formatLastMovement(
   };
 }
 
-export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPageProps) {
-  const [activeTab, setActiveTab] = useState<ConnectTab>("overview");
+export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin }: ConnectPageProps) {
+  const [activeTab, setActiveTab] = useState<ConnectTab>(isSuperAdmin ? "overview" : "products");
   const [connections, setConnections] = useState<readonly ErpConnectionSummary[]>([]);
   const [storefronts, setStorefronts] = useState<readonly StorefrontConnectionSummary[]>([]);
   const [selectedConnId, setSelectedConnId] = useState<string>("");
@@ -764,20 +765,24 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
             >
               Özet & Cron
             </button>
-            <button
-              type="button"
-              className={`btn ${activeTab === "connections" ? "btn-primary" : "btn-secondary"}`}
-              onClick={() => setActiveTab("connections")}
-            >
-              ERP / Cari Bağlantıları ({connections.length})
-            </button>
-            <button
-              type="button"
-              className={`btn ${activeTab === "storefronts" ? "btn-primary" : "btn-secondary"}`}
-              onClick={() => setActiveTab("storefronts")}
-            >
-              Mağaza / T-Soft ({storefronts.length})
-            </button>
+            {isSuperAdmin && (
+              <>
+                <button
+                  type="button"
+                  className={`btn ${activeTab === "connections" ? "btn-primary" : "btn-secondary"}`}
+                  onClick={() => setActiveTab("connections")}
+                >
+                  ERP / Cari Bağlantıları ({connections.length})
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${activeTab === "storefronts" ? "btn-primary" : "btn-secondary"}`}
+                  onClick={() => setActiveTab("storefronts")}
+                >
+                  Mağaza / T-Soft ({storefronts.length})
+                </button>
+              </>
+            )}
             <button
               type="button"
               className={`btn ${activeTab === "products" ? "btn-primary" : "btn-secondary"}`}
@@ -880,7 +885,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
               <span className="kpi-label">Gönderim Kuyruğu (Outbox)</span>
               <strong className="kpi-value">{overview?.pendingOutboxCount ?? 0}</strong>
               <span className="kpi-sub">Hata sayısı: {overview?.recentErrorCount ?? 0}</span>
-              {activeConnection && (
+              {isSuperAdmin && activeConnection && (
                 <div style={{ display: "flex", gap: "6px", marginTop: "8px", flexWrap: "wrap" }}>
                   <button
                     type="button"
@@ -915,18 +920,20 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
                       ? `Otomatik Cron Aktif (${activeConnection.syncIntervalMinutes} dk)`
                       : "Manuel Çekim Modu"}
                   </span>
-                  <button
-                    type="button"
-                    className={`btn ${activeConnection.autoSyncEnabled ? "btn-secondary" : "btn-primary"}`}
-                    disabled={togglingCron}
-                    onClick={() => void handleToggleAutoSync(activeConnection)}
-                  >
-                    {togglingCron
-                      ? "Güncelleniyor..."
-                      : activeConnection.autoSyncEnabled
-                        ? "Otomatik Cron'u Durdur"
-                        : `Otomatik ${activeConnection.syncIntervalMinutes || 5} dk Cron'u Aç`}
-                  </button>
+                  {isSuperAdmin && (
+                    <button
+                      type="button"
+                      className={`btn ${activeConnection.autoSyncEnabled ? "btn-secondary" : "btn-primary"}`}
+                      disabled={togglingCron}
+                      onClick={() => void handleToggleAutoSync(activeConnection)}
+                    >
+                      {togglingCron
+                        ? "Güncelleniyor..."
+                        : activeConnection.autoSyncEnabled
+                          ? "Otomatik Cron'u Durdur"
+                          : `Otomatik ${activeConnection.syncIntervalMinutes || 5} dk Cron'u Aç`}
+                    </button>
+                  )}
                 </div>
               ) : (
                 <span className="badge badge-neutral">Bağlantı Yok</span>
@@ -937,24 +944,31 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
               <div className="empty-state">
                 <strong>Henüz ERP / Cari Bağlantısı Eklenmedi</strong>
                 <span>
-                  "ERP / Cari Bağlantıları" sekmesinden ilk Korgün SOAP bağlantınızı ekleyin. Yarın başka bir cari
-                  veya firma eklendiğinde aynı ekrandan yeni profil açabilirsiniz.
+                  {isSuperAdmin
+                    ? "\"ERP / Cari Bağlantıları\" sekmesinden ilk Korgün SOAP bağlantınızı ekleyin. Yarın başka bir cari veya firma eklendiğinde aynı ekrandan yeni profil açabilirsiniz."
+                    : "Henüz aktif bir ERP bağlantısı tanımlanmamış. Yönetici ile iletişime geçin."}
                 </span>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  style={{ marginTop: "10px" }}
-                  onClick={() => setActiveTab("connections")}
-                >
-                  İlk ERP Bağlantısını Ekle
-                </button>
+                {isSuperAdmin && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ marginTop: "10px" }}
+                    onClick={() => setActiveTab("connections")}
+                  >
+                    İlk ERP Bağlantısını Ekle
+                  </button>
+                )}
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: "10px", fontSize: "13px" }}>
                 <div>
                   <strong>Bağlantı:</strong> {activeConnection.label}{" "}
-                  {activeConnection.accountCode ? `(${activeConnection.accountCode})` : ""} —{" "}
-                  <code>{activeConnection.endpointMasked}</code>
+                  {activeConnection.accountCode ? `(${activeConnection.accountCode})` : ""}
+                  {isSuperAdmin && (
+                    <>
+                      {" "}— <code>{activeConnection.endpointMasked}</code>
+                    </>
+                  )}
                 </div>
                 <div>
                   <strong>Lokasyonlar:</strong> {activeConnection.locations.join(", ")} ·{" "}
@@ -974,7 +988,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
       )}
 
       {/* TAB 2: CONNECTIONS & PRICE RULES */}
-      {activeTab === "connections" && (
+      {isSuperAdmin && activeTab === "connections" && (
         <div style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
           <section className="card">
             <div className="section-header">
@@ -1920,7 +1934,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode }: ConnectPag
       )}
 
       {/* TAB 6: STOREFRONT / T-SOFT V3 */}
-      {activeTab === "storefronts" && sessionToken && (
+      {isSuperAdmin && activeTab === "storefronts" && sessionToken && (
         <StorefrontTab
           gatewayUrl={gatewayUrl}
           sessionToken={sessionToken}

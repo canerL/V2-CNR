@@ -563,6 +563,7 @@ export function App() {
               gatewayUrl={gatewayUrl}
               sessionToken={sessionToken}
               isLiveMode={isLiveMode}
+              isSuperAdmin={currentUser.role === "super_admin"}
             />
           )}
           {effectiveSection === "channels" && (

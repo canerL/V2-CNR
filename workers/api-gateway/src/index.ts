@@ -44,7 +44,43 @@ interface GatewayVariables {
 }
 
 const RATE_LIMIT_MAX_ATTEMPTS = 5;
-const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const RATE_LIMIT_WINDOW_MS = 20 * 1000;
+
+let connectPermSchemaVerified = false;
+
+async function ensureConnectPermissionSchema(db: D1Database): Promise<void> {
+  if (connectPermSchemaVerified) return;
+  const meta = await db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'user_department_permissions' LIMIT 1`)
+    .first<{ sql: string | null }>();
+  const ddl = meta?.sql ?? "";
+  if (ddl.includes("'connect'")) {
+    connectPermSchemaVerified = true;
+    return;
+  }
+  await db.batch([
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS user_department_permissions_new (
+         tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+         department_code TEXT NOT NULL CHECK (
+           department_code IN ('overview', 'connect', 'channels', 'orders', 'products', 'warehouse', 'accounting', 'users', 'settings')
+         ),
+         granted_by_user_id TEXT REFERENCES users(id),
+         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+         PRIMARY KEY (tenant_id, user_id, department_code)
+       )`,
+    ),
+    db.prepare(
+      `INSERT OR IGNORE INTO user_department_permissions_new (tenant_id, user_id, department_code, granted_by_user_id, created_at)
+       SELECT tenant_id, user_id, department_code, granted_by_user_id, created_at
+       FROM user_department_permissions`,
+    ),
+    db.prepare(`DROP TABLE user_department_permissions`),
+    db.prepare(`ALTER TABLE user_department_permissions_new RENAME TO user_department_permissions`),
+  ]);
+  connectPermSchemaVerified = true;
+}
 
 const app = new Hono<{ Bindings: GatewayBindings; Variables: GatewayVariables }>();
 
@@ -95,7 +131,11 @@ async function checkAndIncrementRateLimit(db: D1Database, bucketKey: string): Pr
     .bind(bucketKey)
     .first<{ attempt_count: number; window_started_at: string; blocked_until: string | null }>();
 
-  if (row?.blocked_until && new Date(row.blocked_until).getTime() > now) {
+  const blockedUntilMs = row?.blocked_until ? new Date(row.blocked_until).getTime() : 0;
+  const effectiveWindowEndMs = row?.window_started_at
+    ? new Date(row.window_started_at).getTime() + RATE_LIMIT_WINDOW_MS
+    : 0;
+  if (blockedUntilMs > now && effectiveWindowEndMs > now) {
     return false;
   }
 
@@ -224,7 +264,7 @@ app.post("/api/v1/auth/otp/request", async (c) => {
   if (!ipAllowed) {
     logger.warn("OTP request rate-limited by IP");
     return c.json(
-      { ok: false, error: { code: "RATE_LIMITED", message: "Çok fazla deneme yapıldı. Lütfen 15 dakika sonra tekrar deneyin.", retryable: true } },
+      { ok: false, error: { code: "RATE_LIMITED", message: "Çok fazla deneme yapıldı. Lütfen 20 saniye sonra tekrar deneyin.", retryable: true } },
       429,
     );
   }
@@ -243,7 +283,7 @@ app.post("/api/v1/auth/otp/request", async (c) => {
   if (!userAllowed) {
     logger.warn("OTP request rate-limited by username", { username });
     return c.json(
-      { ok: false, error: { code: "RATE_LIMITED", message: "Bu hesap için çok fazla deneme yapıldı. Lütfen 15 dakika sonra tekrar deneyin.", retryable: true } },
+      { ok: false, error: { code: "RATE_LIMITED", message: "Bu hesap için çok fazla deneme yapıldı. Lütfen 20 saniye sonra tekrar deneyin.", retryable: true } },
       429,
     );
   }
@@ -619,10 +659,13 @@ app.post("/api/v1/admin/users", requireAuth, requireSuperAdmin, async (c) => {
     )
     .run();
 
+  await ensureConnectPermissionSchema(c.env.DB);
+
   for (const dept of effectiveDepts) {
     await c.env.DB.prepare(
-      `INSERT OR IGNORE INTO user_department_permissions (tenant_id, user_id, department_code, granted_by_user_id)
-       VALUES (?, ?, ?, ?)`,
+      `INSERT INTO user_department_permissions (tenant_id, user_id, department_code, granted_by_user_id)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(tenant_id, user_id, department_code) DO NOTHING`,
     )
       .bind(session.tenantId, userId, dept, session.sub)
       .run();
@@ -692,6 +735,8 @@ app.put("/api/v1/admin/users/:id/departments", requireAuth, requireSuperAdmin, a
     );
   }
 
+  await ensureConnectPermissionSchema(c.env.DB);
+
   const uniqueDepts = Array.from(new Set(parsed.data.departments));
   await c.env.DB.prepare(`DELETE FROM user_department_permissions WHERE tenant_id = ? AND user_id = ?`)
     .bind(session.tenantId, targetUserId)
@@ -699,8 +744,9 @@ app.put("/api/v1/admin/users/:id/departments", requireAuth, requireSuperAdmin, a
 
   for (const dept of uniqueDepts) {
     await c.env.DB.prepare(
-      `INSERT OR IGNORE INTO user_department_permissions (tenant_id, user_id, department_code, granted_by_user_id)
-       VALUES (?, ?, ?, ?)`,
+      `INSERT INTO user_department_permissions (tenant_id, user_id, department_code, granted_by_user_id)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(tenant_id, user_id, department_code) DO NOTHING`,
     )
       .bind(session.tenantId, targetUserId, dept, session.sub)
       .run();
@@ -1142,6 +1188,32 @@ app.all("/api/v1/connect/*", requireAuth, requireDepartment("connect"), async (c
   const session = c.get("session");
   const incomingUrl = new URL(c.req.url);
   const subPath = incomingUrl.pathname.replace(/^\/api\/v1\/connect/, "") || "/health";
+  const method = c.req.method.toUpperCase();
+
+  const isAdminOnlyConnectAction =
+    (method === "POST" && /^\/connections\/?$/.test(subPath)) ||
+    (method === "DELETE" && /^\/connections\/[^/]+\/?$/.test(subPath)) ||
+    (method === "POST" && /^\/connections\/[^/]+\/(auto-sync|test)\/?$/.test(subPath)) ||
+    (method === "POST" && /^\/outbox\/clear\/?$/.test(subPath)) ||
+    (method === "POST" && /^\/storefronts\/?$/.test(subPath)) ||
+    (method === "DELETE" && /^\/storefronts\/[^/]+\/?$/.test(subPath)) ||
+    (method === "PUT" && /^\/storefronts\/[^/]+\/(rest-v1|dealer-group)\/?$/.test(subPath)) ||
+    (method === "POST" && /^\/storefronts\/[^/]+\/test\/?$/.test(subPath));
+
+  if (isAdminOnlyConnectAction && session.role !== "super_admin") {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "FORBIDDEN",
+          message: "ERP ve mağaza bağlantı ayarlarını yalnızca tam yetkili yöneticiler değiştirebilir.",
+          retryable: false,
+        },
+      },
+      403,
+    );
+  }
+
   const targetUrl = `https://erp-connect.internal/internal${subPath}${incomingUrl.search}`;
 
   const headers = new Headers();
@@ -1152,7 +1224,6 @@ app.all("/api/v1/connect/*", requireAuth, requireDepartment("connect"), async (c
   headers.set("x-internal-actor", session.username);
   headers.set("x-correlation-id", c.get("correlationId"));
 
-  const method = c.req.method.toUpperCase();
   const init: RequestInit = {
     method,
     headers,

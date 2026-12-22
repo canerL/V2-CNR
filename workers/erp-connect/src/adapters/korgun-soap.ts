@@ -391,7 +391,7 @@ export async function invokeKorgunOperation(
   operation: string,
   paramNames: readonly string[],
   locationCode: string,
-  timeoutMs = 25000,
+  timeoutMs = 45000,
 ): Promise<readonly RawErpProductRow[]> {
   const endpoint = secrets.endpointUrl.trim().replace(/\?wsdl$/i, "");
   const cleanNs = namespace.replace(/\/+$/, "");
