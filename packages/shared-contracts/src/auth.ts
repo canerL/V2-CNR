@@ -94,6 +94,19 @@ export const ResetUserPasswordInputSchema = z.object({
 });
 export type ResetUserPasswordInput = z.infer<typeof ResetUserPasswordInputSchema>;
 
+export const UpdateUserInputSchema = z
+  .object({
+    fullName: z.string().min(2).max(120),
+    email: z.string().email().optional().or(z.literal("")),
+    phoneE164: z.string().regex(/^\+[1-9]\d{7,14}$/).optional().or(z.literal("")),
+    role: UserRoleSchema.optional(),
+    password: z.string().min(1).max(128).optional().or(z.literal("")),
+  })
+  .refine((data) => Boolean((data.email && data.email.trim()) || (data.phoneE164 && data.phoneE164.trim())), {
+    message: "2FA doğrulaması için en az bir e-posta veya telefon numarası zorunludur.",
+  });
+export type UpdateUserInput = z.infer<typeof UpdateUserInputSchema>;
+
 export const CreateChannelConnectionInputSchema = z.object({
   category: z.enum(["ecommerce", "marketplace", "accounting", "shipping"]),
   providerCode: z.string().min(2).max(64).regex(/^[a-z0-9_-]+$/),

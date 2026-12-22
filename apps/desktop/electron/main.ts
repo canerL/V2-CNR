@@ -15,23 +15,23 @@ function setupAutoUpdater(): void {
   autoUpdater.autoInstallOnAppQuit = true;
 
   autoUpdater.on("checking-for-update", () => {
-    sendUpdateStatus("checking", "Checking GitHub Releases for updates...");
+    sendUpdateStatus("checking", "Yeni sürüm denetleniyor...");
   });
 
   autoUpdater.on("update-available", (info) => {
-    sendUpdateStatus("available", `Update v${info.version} found. Downloading...`);
+    sendUpdateStatus("available", `v${info.version} bulundu, indiriliyor...`);
   });
 
   autoUpdater.on("update-not-available", () => {
-    sendUpdateStatus("idle", "Application is up to date.");
+    sendUpdateStatus("idle", `Güncel sürüm (v${app.getVersion()})`);
   });
 
   autoUpdater.on("update-downloaded", (info) => {
-    sendUpdateStatus("downloaded", `Update v${info.version} ready to install.`);
+    sendUpdateStatus("downloaded", `v${info.version} kuruluma hazır`);
   });
 
   autoUpdater.on("error", (err) => {
-    sendUpdateStatus("error", err.message);
+    sendUpdateStatus("error", err.message || "Güncelleme kontrol edilemedi.");
   });
 }
 
@@ -99,6 +99,9 @@ void app.whenReady().then(() => {
 
   if (app.isPackaged) {
     void autoUpdater.checkForUpdatesAndNotify();
+    setInterval(() => {
+      void autoUpdater.checkForUpdatesAndNotify();
+    }, 30 * 60 * 1000);
   }
 
   app.on("activate", () => {

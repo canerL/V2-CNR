@@ -8,6 +8,7 @@ import {
   ResetUserPasswordInputSchema,
   SessionClaimsSchema,
   UpdateUserDepartmentsInputSchema,
+  UpdateUserInputSchema,
   VerifyOtpInputSchema,
   type DepartmentCode,
   type SessionClaims,
@@ -752,6 +753,86 @@ app.put("/api/v1/admin/users/:id/password", requireAuth, requireSuperAdmin, asyn
     .run();
 
   return c.json({ ok: true, data: { userId: targetUserId, updated: true } });
+});
+
+/**
+ * Super Admin Only: Update user profile (fullName, email, phoneE164, role, optional password).
+ */
+app.put("/api/v1/admin/users/:id", requireAuth, requireSuperAdmin, async (c) => {
+  if (!c.env.DB) {
+    return c.json(
+      { ok: false, error: { code: "DB_UNAVAILABLE", message: "Database binding is not configured.", retryable: true } },
+      503,
+    );
+  }
+
+  const session = c.get("session");
+  const targetUserId = c.req.param("id");
+  const body: unknown = await c.req.json().catch(() => null);
+  const parsed = UpdateUserInputSchema.safeParse(body);
+  if (!parsed.success || !targetUserId) {
+    const firstIssue = parsed.success ? "Geçersiz kullanıcı bilgisi." : (parsed.error.issues[0]?.message ?? "Geçersiz kullanıcı bilgisi.");
+    return c.json(
+      { ok: false, error: { code: "INVALID_USER_UPDATE", message: firstIssue, retryable: false } },
+      422,
+    );
+  }
+
+  const targetUser = await c.env.DB.prepare(
+    `SELECT id, username, role, is_active, created_at FROM users WHERE id = ? AND tenant_id = ? LIMIT 1`,
+  )
+    .bind(targetUserId, session.tenantId)
+    .first<{ id: string; username: string; role: "super_admin" | "staff"; is_active: number; created_at: string }>();
+
+  if (!targetUser) {
+    return c.json(
+      { ok: false, error: { code: "USER_NOT_FOUND", message: "Kullanıcı bulunamadı.", retryable: false } },
+      404,
+    );
+  }
+
+  const nextFullName = parsed.data.fullName.trim();
+  const nextEmail = parsed.data.email?.trim() ? parsed.data.email.trim().toLowerCase() : null;
+  const nextPhone = parsed.data.phoneE164?.trim() ? parsed.data.phoneE164.trim() : null;
+  const nextRole = targetUserId === session.sub ? targetUser.role : (parsed.data.role ?? targetUser.role);
+  const nextPassword = parsed.data.password && parsed.data.password.length > 0 ? parsed.data.password : null;
+  const nowIso = new Date().toISOString();
+
+  if (nextPassword) {
+    const { hashHex, saltHex } = await hashPasswordPbkdf2(nextPassword);
+    await c.env.DB.prepare(
+      `UPDATE users
+       SET full_name = ?, email = ?, phone_e164 = ?, role = ?, password_hash = ?, password_salt = ?, updated_at = ?
+       WHERE id = ? AND tenant_id = ?`,
+    )
+      .bind(nextFullName, nextEmail, nextPhone, nextRole, hashHex, saltHex, nowIso, targetUserId, session.tenantId)
+      .run();
+  } else {
+    await c.env.DB.prepare(
+      `UPDATE users
+       SET full_name = ?, email = ?, phone_e164 = ?, role = ?, updated_at = ?
+       WHERE id = ? AND tenant_id = ?`,
+    )
+      .bind(nextFullName, nextEmail, nextPhone, nextRole, nowIso, targetUserId, session.tenantId)
+      .run();
+  }
+
+  return c.json({
+    ok: true,
+    data: {
+      user: {
+        id: targetUser.id,
+        tenantId: session.tenantId,
+        username: targetUser.username,
+        fullName: nextFullName,
+        ...(nextEmail ? { email: nextEmail } : {}),
+        ...(nextPhone ? { phoneE164: nextPhone } : {}),
+        role: nextRole,
+        isActive: targetUser.is_active === 1,
+        createdAtIso: targetUser.created_at,
+      },
+    },
+  });
 });
 
 /**

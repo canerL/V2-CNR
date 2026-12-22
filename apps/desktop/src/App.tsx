@@ -3,6 +3,7 @@ import type {
   CreateChannelConnectionInput,
   CreateUserInput,
   DepartmentCode,
+  UpdateUserInput,
 } from "@omni-commerce/shared-contracts";
 import { hashPasswordPbkdf2 } from "@omni-commerce/core-security";
 import { Sidebar } from "./components/Sidebar";
@@ -23,6 +24,7 @@ import {
   apiListUsers,
   apiResetUserPassword,
   apiSetUserActive,
+  apiUpdateUser,
   apiUpdateUserDepartments,
 } from "./utils/api";
 import type {
@@ -394,6 +396,53 @@ export function App() {
     return null;
   }
 
+  async function handleUpdateUser(userId: string, input: UpdateUserInput): Promise<string | null> {
+    if (isLiveMode && sessionToken) {
+      const res = await apiUpdateUser(gatewayUrl, sessionToken, userId, input);
+      if (!res.ok) {
+        return res.errorMessage ?? "Kullanıcı bilgileri güncellenemedi.";
+      }
+      setUsers((prev) =>
+        prev.map((u) => {
+          if (u.id !== userId) return u;
+          const nextEmail = input.email?.trim() ? input.email.trim().toLowerCase() : undefined;
+          const nextPhone = input.phoneE164?.trim() ? input.phoneE164.trim() : undefined;
+          const nextRole = u.id === currentUser?.id ? u.role : (input.role ?? u.role);
+          return {
+            ...u,
+            fullName: input.fullName.trim(),
+            ...(nextEmail ? { email: nextEmail } : { email: undefined }),
+            ...(nextPhone ? { phoneE164: nextPhone } : { phoneE164: undefined }),
+            role: nextRole,
+          };
+        }),
+      );
+      return null;
+    }
+    let pwUpdate: { passwordHash: string; passwordSalt: string } | null = null;
+    if (input.password && input.password.length > 0) {
+      const { hashHex, saltHex } = await hashPasswordPbkdf2(input.password);
+      pwUpdate = { passwordHash: hashHex, passwordSalt: saltHex };
+    }
+    setUsers((prev) =>
+      prev.map((u) => {
+        if (u.id !== userId) return u;
+        const nextEmail = input.email?.trim() ? input.email.trim().toLowerCase() : undefined;
+        const nextPhone = input.phoneE164?.trim() ? input.phoneE164.trim() : undefined;
+        const nextRole = u.id === currentUser?.id ? u.role : (input.role ?? u.role);
+        return {
+          ...u,
+          fullName: input.fullName.trim(),
+          ...(nextEmail ? { email: nextEmail } : { email: undefined }),
+          ...(nextPhone ? { phoneE164: nextPhone } : { phoneE164: undefined }),
+          role: nextRole,
+          ...(pwUpdate ?? {}),
+        };
+      }),
+    );
+    return null;
+  }
+
   async function handleCreateChannel(input: CreateChannelConnectionInput): Promise<string | null> {
     if (isLiveMode && sessionToken) {
       const res = await apiCreateChannel(gatewayUrl, sessionToken, input);
@@ -439,6 +488,9 @@ export function App() {
         version={version}
         channelCount={tenantChannels.length}
         gatewayOnline={gatewayStatus.state === "online"}
+        updateState={updateState}
+        onCheckUpdates={() => void window.desktopBridge?.checkForUpdates()}
+        onInstallUpdate={() => void window.desktopBridge?.installUpdate()}
       />
 
       <div className="main-area">
@@ -555,11 +607,13 @@ export function App() {
               onToggleDepartment={handleToggleDepartment}
               onToggleActive={handleToggleActive}
               onResetPassword={handleResetUserPassword}
+              onUpdateUser={handleUpdateUser}
               onRefresh={refreshLiveUsers}
             />
           )}
           {effectiveSection === "settings" && (
             <SettingsPage
+              isSuperAdmin={currentUser.role === "super_admin"}
               gatewayUrl={gatewayUrl}
               gatewayStatus={gatewayStatus}
               onGatewayUrlChange={setGatewayUrl}

@@ -1,15 +1,17 @@
 import type { ReactNode } from "react";
 import type { DepartmentCode } from "@omni-commerce/shared-contracts";
-import type { NavSection } from "../types/ui";
+import type { NavSection, UpdateState } from "../types/ui";
 import {
   AppLogoIcon,
   IconAccounting,
   IconChannels,
+  IconCheck,
   IconConnect,
   IconOrders,
   IconOverview,
   IconProducts,
   IconSettings,
+  IconUpdate,
   IconUsers,
   IconWarehouse,
 } from "./Icons";
@@ -21,6 +23,9 @@ interface SidebarProps {
   readonly version: string;
   readonly channelCount: number;
   readonly gatewayOnline: boolean;
+  readonly updateState: UpdateState;
+  readonly onCheckUpdates: () => void;
+  readonly onInstallUpdate: () => void;
 }
 
 const NAV_ITEMS: ReadonlyArray<{
@@ -46,8 +51,16 @@ export function Sidebar({
   version,
   channelCount,
   gatewayOnline,
+  updateState,
+  onCheckUpdates,
+  onInstallUpdate,
 }: SidebarProps) {
   const visibleItems = NAV_ITEMS.filter((item) => allowedDepartments.includes(item.id));
+  const isDownloaded = updateState.status === "downloaded";
+  const isAvailable = updateState.status === "available";
+  const isChecking = updateState.status === "checking";
+  const isError = updateState.status === "error";
+  const hasNewUpdate = isDownloaded || isAvailable;
 
   return (
     <aside className="sidebar">
@@ -77,6 +90,136 @@ export function Sidebar({
           </button>
         ))}
       </nav>
+
+      <div
+        style={{
+          margin: "10px 0 8px",
+          padding: "10px 11px",
+          borderRadius: "11px",
+          border: hasNewUpdate
+            ? "1px solid rgba(79, 70, 229, 0.35)"
+            : isError
+              ? "1px solid rgba(239, 68, 68, 0.3)"
+              : "1px solid var(--border-color)",
+          background: isDownloaded
+            ? "linear-gradient(135deg, rgba(79, 70, 229, 0.12), rgba(16, 185, 129, 0.12))"
+            : isAvailable
+              ? "rgba(79, 70, 229, 0.08)"
+              : isError
+                ? "rgba(239, 68, 68, 0.06)"
+                : "var(--bg-subtle, rgba(148, 163, 184, 0.06))",
+          display: "flex",
+          flexDirection: "column",
+          gap: "8px",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+            <span
+              style={{
+                width: "26px",
+                height: "26px",
+                borderRadius: "8px",
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+                background: isDownloaded
+                  ? "linear-gradient(135deg, #4f46e5, #10b981)"
+                  : isAvailable
+                    ? "rgba(79, 70, 229, 0.16)"
+                    : isError
+                      ? "rgba(239, 68, 68, 0.14)"
+                      : "rgba(99, 102, 241, 0.12)",
+                color: isDownloaded ? "#ffffff" : isError ? "#dc2626" : "var(--accent)",
+              }}
+            >
+              {isDownloaded || isAvailable ? (
+                <IconUpdate width={15} height={15} />
+              ) : isChecking ? (
+                <IconConnect width={14} height={14} />
+              ) : (
+                <IconCheck width={14} height={14} />
+              )}
+            </span>
+            <div style={{ minWidth: 0 }}>
+              <div
+                style={{
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  color: "var(--text-primary)",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "5px",
+                }}
+              >
+                <span>
+                  {isDownloaded
+                    ? "Yeni Sürüm Hazır"
+                    : isAvailable
+                      ? "Güncelleme İndiriliyor"
+                      : isChecking
+                        ? "Denetleniyor..."
+                        : isError
+                          ? "Güncelleme Hatası"
+                          : "Uygulama Güncel"}
+                </span>
+                {hasNewUpdate && (
+                  <span
+                    style={{
+                      width: "7px",
+                      height: "7px",
+                      borderRadius: "999px",
+                      background: isDownloaded ? "#10b981" : "#4f46e5",
+                      flexShrink: 0,
+                    }}
+                  />
+                )}
+              </div>
+              <div
+                style={{
+                  fontSize: "11px",
+                  color: "var(--text-muted)",
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+                title={updateState.detail ?? `Sürüm v${version}`}
+              >
+                {updateState.detail ?? `Sürüm v${version}`}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {isDownloaded ? (
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{ width: "100%", padding: "6px 10px", fontSize: "12px", justifyContent: "center" }}
+            onClick={onInstallUpdate}
+          >
+            <IconUpdate width={14} height={14} />
+            Şimdi Güncelle
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn"
+            style={{ width: "100%", padding: "5px 8px", fontSize: "11.5px", justifyContent: "center" }}
+            disabled={isChecking || isAvailable}
+            onClick={onCheckUpdates}
+          >
+            {isChecking
+              ? "Kontrol ediliyor..."
+              : isAvailable
+                ? "İndiriliyor..."
+                : isError
+                  ? "Tekrar Denetle"
+                  : "Güncellemeleri Denetle"}
+          </button>
+        )}
+      </div>
 
       <div className="sidebar-footer">
         <span style={{ display: "inline-flex", alignItems: "center", gap: "7px" }}>

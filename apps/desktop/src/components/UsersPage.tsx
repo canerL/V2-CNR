@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from "react";
-import type { CreateUserInput, DepartmentCode, UserRole } from "@omni-commerce/shared-contracts";
+import { Fragment, useState, type FormEvent } from "react";
+import type { CreateUserInput, DepartmentCode, UpdateUserInput, UserRole } from "@omni-commerce/shared-contracts";
 import type { ManagedUser } from "../types/ui";
 import { IconPlus } from "./Icons";
 
@@ -12,6 +12,7 @@ interface UsersPageProps {
   readonly onToggleDepartment: (userId: string, department: DepartmentCode) => Promise<string | null>;
   readonly onToggleActive: (userId: string) => Promise<string | null>;
   readonly onResetPassword: (userId: string, newPassword: string) => Promise<string | null>;
+  readonly onUpdateUser: (userId: string, input: UpdateUserInput) => Promise<string | null>;
   readonly onRefresh: () => Promise<void>;
 }
 
@@ -35,7 +36,7 @@ export function UsersPage({
   onCreateUser,
   onToggleDepartment,
   onToggleActive,
-  onResetPassword,
+  onUpdateUser,
   onRefresh,
 }: UsersPageProps) {
   const [username, setUsername] = useState<string>("");
@@ -48,9 +49,13 @@ export function UsersPage({
   const [error, setError] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
-  const [editingPasswordUserId, setEditingPasswordUserId] = useState<string | null>(null);
-  const [newPasswordInput, setNewPasswordInput] = useState<string>("");
-  const [savingPassword, setSavingPassword] = useState<boolean>(false);
+  const [editingUserId, setEditingUserId] = useState<string | null>(null);
+  const [editFullName, setEditFullName] = useState<string>("");
+  const [editEmail, setEditEmail] = useState<string>("");
+  const [editPhone, setEditPhone] = useState<string>("");
+  const [editRole, setEditRole] = useState<UserRole>("staff");
+  const [editPassword, setEditPassword] = useState<string>("");
+  const [savingEdit, setSavingEdit] = useState<boolean>(false);
 
   function toggleNewUserDept(code: DepartmentCode): void {
     setSelectedDepts((prev) =>
@@ -146,25 +151,53 @@ export function UsersPage({
     }
   }
 
-  async function handleSaveNewPassword(userId: string, targetUsername: string): Promise<void> {
+  function startEditUser(user: ManagedUser): void {
+    setEditingUserId(user.id);
+    setEditFullName(user.fullName);
+    setEditEmail(user.email ?? "");
+    setEditPhone(user.phoneE164 ?? "");
+    setEditRole(user.role);
+    setEditPassword("");
     setError(null);
     setActionMessage(null);
-    if (!newPasswordInput) {
-      setError("Lütfen yeni bir şifre girin.");
+  }
+
+  async function handleSaveEditUser(user: ManagedUser): Promise<void> {
+    setError(null);
+    setActionMessage(null);
+    const trimmedName = editFullName.trim();
+    const trimmedEmail = editEmail.trim().toLowerCase();
+    const trimmedPhone = editPhone.trim();
+    if (trimmedName.length < 2) {
+      setError("Lütfen geçerli bir ad soyad girin.");
       return;
     }
-    setSavingPassword(true);
+    if (!trimmedEmail && !trimmedPhone) {
+      setError("2FA doğrulaması için en az bir e-posta veya telefon numarası zorunludur.");
+      return;
+    }
+    if (trimmedPhone && !/^\+[1-9]\d{7,14}$/.test(trimmedPhone)) {
+      setError("Telefon numarası uluslararası biçimde olmalıdır (ör. +905xxxxxxxxx).");
+      return;
+    }
+    setSavingEdit(true);
     try {
-      const err = await onResetPassword(userId, newPasswordInput);
+      const err = await onUpdateUser(user.id, {
+        fullName: trimmedName,
+        email: trimmedEmail,
+        phoneE164: trimmedPhone,
+        role: user.id === currentUserId ? user.role : editRole,
+        ...(editPassword.length > 0 ? { password: editPassword } : {}),
+      });
       if (err) {
         setError(err);
         return;
       }
-      setEditingPasswordUserId(null);
-      setNewPasswordInput("");
-      setActionMessage(`@${targetUsername} kullanıcısının şifresi güncellendi.`);
+      setEditingUserId(null);
+      setEditPassword("");
+      setActionMessage(`@${user.username} kullanıcısının bilgileri güncellendi.`);
     } finally {
-      setSavingPassword(false);
+      setSavingEdit(false);
     }
   }
 
@@ -311,92 +344,55 @@ export function UsersPage({
           <tbody>
             {users.map((user) => {
               const isSelf = user.id === currentUserId;
+              const isEditing = editingUserId === user.id;
               return (
-                <tr key={user.id}>
-                  <td>
-                    <div style={{ fontWeight: 600 }}>{user.fullName}</div>
-                    <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-                      <code>@{user.username}</code> · {user.role === "super_admin" ? "Tam Yetkili" : "Personel"}
-                    </div>
-                  </td>
-                  <td style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                    {user.email && <div>{user.email}</div>}
-                    {user.phoneE164 && <div>{user.phoneE164}</div>}
-                  </td>
-                  <td>
-                    {user.role === "super_admin" ? (
-                      <span className="badge badge-success">Tüm Departmanlar</span>
-                    ) : (
-                      <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
-                        {ALL_DEPARTMENTS.filter((d) => d.code !== "users").map((dept) => {
-                          const enabled = user.departments.includes(dept.code);
-                          return (
-                            <button
-                              key={dept.code}
-                              type="button"
-                              className={`pill-tab${enabled ? " active" : ""}`}
-                              style={{ padding: "3px 8px", fontSize: "11px" }}
-                              onClick={() => void handleDeptClick(user.id, dept.code)}
-                            >
-                              {dept.label}
-                            </button>
-                          );
-                        })}
+                <Fragment key={user.id}>
+                  <tr>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>{user.fullName}</div>
+                      <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                        <code>@{user.username}</code> · {user.role === "super_admin" ? "Tam Yetkili" : "Personel"}
                       </div>
-                    )}
-                  </td>
-                  <td>
-                    <span className={`badge ${user.isActive ? "badge-success" : "badge-danger"}`}>
-                      {user.isActive ? "Aktif" : "Askıda"}
-                    </span>
-                  </td>
-                  <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-                    {editingPasswordUserId === user.id ? (
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                        <input
-                          type="text"
-                          className="input"
-                          style={{ width: "130px", padding: "5px 8px", fontSize: "12px" }}
-                          placeholder="Yeni şifre"
-                          value={newPasswordInput}
-                          onChange={(e) => setNewPasswordInput(e.target.value)}
-                          autoFocus
-                        />
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          style={{ padding: "5px 10px", fontSize: "12px" }}
-                          disabled={savingPassword}
-                          onClick={() => void handleSaveNewPassword(user.id, user.username)}
-                        >
-                          {savingPassword ? "..." : "Kaydet"}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ padding: "5px 8px", fontSize: "12px" }}
-                          disabled={savingPassword}
-                          onClick={() => {
-                            setEditingPasswordUserId(null);
-                            setNewPasswordInput("");
-                          }}
-                        >
-                          İptal
-                        </button>
-                      </div>
-                    ) : (
+                    </td>
+                    <td style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                      {user.email && <div>{user.email}</div>}
+                      {user.phoneE164 && <div>{user.phoneE164}</div>}
+                    </td>
+                    <td>
+                      {user.role === "super_admin" ? (
+                        <span className="badge badge-success">Tüm Departmanlar</span>
+                      ) : (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
+                          {ALL_DEPARTMENTS.filter((d) => d.code !== "users").map((dept) => {
+                            const enabled = user.departments.includes(dept.code);
+                            return (
+                              <button
+                                key={dept.code}
+                                type="button"
+                                className={`pill-tab${enabled ? " active" : ""}`}
+                                style={{ padding: "3px 8px", fontSize: "11px" }}
+                                onClick={() => void handleDeptClick(user.id, dept.code)}
+                              >
+                                {dept.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      <span className={`badge ${user.isActive ? "badge-success" : "badge-danger"}`}>
+                        {user.isActive ? "Aktif" : "Askıda"}
+                      </span>
+                    </td>
+                    <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                       <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
                         <button
                           type="button"
                           className="btn"
-                          onClick={() => {
-                            setEditingPasswordUserId(user.id);
-                            setNewPasswordInput("");
-                            setError(null);
-                            setActionMessage(null);
-                          }}
+                          onClick={() => (isEditing ? setEditingUserId(null) : startEditUser(user))}
                         >
-                          Şifre Değiştir
+                          {isEditing ? "Kapat" : "Düzenle"}
                         </button>
                         {!isSelf && (
                           <button
@@ -408,9 +404,87 @@ export function UsersPage({
                           </button>
                         )}
                       </div>
-                    )}
-                  </td>
-                </tr>
+                    </td>
+                  </tr>
+                  {isEditing && (
+                    <tr>
+                      <td colSpan={5} style={{ background: "var(--bg-subtle, rgba(99,102,241,0.04))", padding: "14px" }}>
+                        <div className="settings-grid" style={{ gap: "10px", marginBottom: "10px" }}>
+                          <div>
+                            <label className="field-label">Ad Soyad</label>
+                            <input
+                              className="input"
+                              type="text"
+                              value={editFullName}
+                              onChange={(e) => setEditFullName(e.target.value)}
+                            />
+                          </div>
+                          <div>
+                            <label className="field-label">E-posta (2FA)</label>
+                            <input
+                              className="input"
+                              type="email"
+                              value={editEmail}
+                              placeholder="kullanici@alanadi.com"
+                              onChange={(e) => setEditEmail(e.target.value)}
+                            />
+                          </div>
+                          <div>
+                            <label className="field-label">Telefon (SMS 2FA)</label>
+                            <input
+                              className="input"
+                              type="tel"
+                              value={editPhone}
+                              placeholder="+905xxxxxxxxx"
+                              onChange={(e) => setEditPhone(e.target.value)}
+                            />
+                          </div>
+                          <div>
+                            <label className="field-label">Yeni Şifre (Opsiyonel)</label>
+                            <input
+                              className="input"
+                              type="text"
+                              value={editPassword}
+                              placeholder="Değiştirmek istemiyorsan boş bırak"
+                              onChange={(e) => setEditPassword(e.target.value)}
+                            />
+                          </div>
+                          {!isSelf && (
+                            <div>
+                              <label className="field-label">Rol</label>
+                              <select
+                                className="select"
+                                value={editRole}
+                                onChange={(e) => setEditRole(e.target.value as UserRole)}
+                              >
+                                <option value="staff">Personel (Seçili Departmanlar)</option>
+                                <option value="super_admin">Tam Yetkili Yönetici</option>
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={savingEdit}
+                            onClick={() => setEditingUserId(null)}
+                          >
+                            İptal
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={savingEdit}
+                            onClick={() => void handleSaveEditUser(user)}
+                          >
+                            {savingEdit ? "Kaydediliyor..." : "Değişiklikleri Kaydet"}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
               );
             })}
           </tbody>

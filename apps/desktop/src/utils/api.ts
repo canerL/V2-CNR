@@ -5,6 +5,8 @@ import type {
   CreateChannelConnectionInput,
   CreateUserInput,
   DepartmentCode,
+  UpdateUserInput,
+  UserAccount,
   ErpConnectionSummary,
   ErpGroupedModelRow,
   ErpSkuStateRow,
@@ -162,6 +164,22 @@ export async function apiResetUserPassword(
   );
   if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
   return { ok: true, data: true };
+}
+
+export async function apiUpdateUser(
+  gatewayUrl: string,
+  token: string,
+  userId: string,
+  input: UpdateUserInput,
+): Promise<ApiCallResult<Partial<UserAccount>>> {
+  const res = await requestGateway<{ readonly user?: Partial<UserAccount> }>(
+    gatewayUrl,
+    token,
+    `/api/v1/admin/users/${encodeURIComponent(userId)}`,
+    { method: "PUT", body: JSON.stringify(input) },
+  );
+  if (!res.ok) return { ok: false, errorMessage: res.errorMessage };
+  return { ok: true, data: res.data?.user ?? {} };
 }
 
 export async function apiListChannels(
