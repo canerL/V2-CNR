@@ -168,7 +168,8 @@ export interface ErpModelVariantRow {
 export interface VariantLastMovementInfo {
   readonly barcode: string;
   readonly lastMovementAt: string | null;
-  readonly source: "erp" | "storefront" | "none";
+  readonly source: "erp_stock_in" | "erp" | "storefront" | "none";
+  readonly debug?: string | undefined;
 }
 
 export const FetchLastMovementsInputSchema = z.object({
@@ -434,6 +435,7 @@ export interface StorefrontPushResultsMap {
   readonly tsoftRelated: StorefrontPushStepResult | null;
   readonly tsoftFilters: StorefrontPushStepResult | null;
   readonly tsoftDealerPrice: StorefrontPushStepResult | null;
+  readonly tsoftImages?: StorefrontPushStepResult | null;
 }
 
 export interface StorefrontPushModelResult {

@@ -84,23 +84,36 @@ function isUsableLocalDescription(raw: string): boolean {
 
 interface StorefrontImageProps {
   readonly url: string;
+  readonly fallbackUrl?: string | undefined;
   readonly alt: string;
   readonly gatewayUrl: string;
   readonly sessionToken: string;
   readonly storefrontId?: string | undefined;
 }
 
-function StorefrontImage({ url, alt, gatewayUrl, sessionToken, storefrontId }: StorefrontImageProps) {
+function StorefrontImage({ url, fallbackUrl, alt, gatewayUrl, sessionToken, storefrontId }: StorefrontImageProps) {
   const [src, setSrc] = useState<string>(url);
-  const [triedProxy, setTriedProxy] = useState<boolean>(false);
   const [failed, setFailed] = useState<boolean>(false);
   const blobUrlRef = useRef<string | null>(null);
+  const attemptRef = useRef<number>(0);
+  const retryTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef<boolean>(true);
 
   useEffect(() => {
+    mountedRef.current = true;
+    attemptRef.current = 0;
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
     setSrc(url);
-    setTriedProxy(false);
     setFailed(false);
     return () => {
+      mountedRef.current = false;
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
       if (blobUrlRef.current) {
         URL.revokeObjectURL(blobUrlRef.current);
         blobUrlRef.current = null;
@@ -108,32 +121,76 @@ function StorefrontImage({ url, alt, gatewayUrl, sessionToken, storefrontId }: S
     };
   }, [url]);
 
-  async function handleError(): Promise<void> {
-    if (triedProxy || !storefrontId || !/^https?:\/\//i.test(url)) {
-      setFailed(true);
-      return;
-    }
-    setTriedProxy(true);
+  async function tryProxyFetch(targetUrl: string): Promise<boolean> {
+    if (!storefrontId || !/^https?:\/\//i.test(targetUrl)) return false;
     try {
       const base = gatewayUrl.replace(/\/+$/, "");
-      const proxyUrl = `${base}/api/v1/connect/storefronts/${encodeURIComponent(storefrontId)}/image-proxy?url=${encodeURIComponent(url)}`;
+      const proxyUrl = `${base}/api/v1/connect/storefronts/${encodeURIComponent(storefrontId)}/image-proxy?url=${encodeURIComponent(targetUrl)}`;
       const res = await fetch(proxyUrl, {
         headers: { Authorization: `Bearer ${sessionToken}` },
       });
-      if (!res.ok) {
-        setFailed(true);
-        return;
-      }
+      if (!res.ok) return false;
       const blob = await res.blob();
-      if (!blob.type.startsWith("image/") || blob.size === 0) {
-        setFailed(true);
-        return;
-      }
+      if (!blob.type.startsWith("image/") || blob.size === 0) return false;
+      if (!mountedRef.current) return true;
       if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
       const objUrl = URL.createObjectURL(blob);
       blobUrlRef.current = objUrl;
+      setFailed(false);
       setSrc(objUrl);
+      return true;
     } catch {
+      return false;
+    }
+  }
+
+  async function handleError(): Promise<void> {
+    if (!/^https?:\/\//i.test(url)) {
+      if (fallbackUrl && src !== fallbackUrl) {
+        setSrc(fallbackUrl);
+        return;
+      }
+      setFailed(true);
+      return;
+    }
+
+    const attempt = attemptRef.current;
+    attemptRef.current += 1;
+
+    // Show local preview immediately if available while CDN finishes processing
+    if (fallbackUrl && src !== fallbackUrl) {
+      setSrc(fallbackUrl);
+    }
+
+    // Attempt 0: try proxy immediately (handles Referer/hotlink protection)
+    if (attempt === 0) {
+      const ok = await tryProxyFetch(url);
+      if (ok || !mountedRef.current) return;
+    }
+
+    // Retries 1..3: wait for newly uploaded image to propagate on T-Soft CDN
+    const delays = [1500, 2500, 4000];
+    if (attempt < delays.length) {
+      const delayMs = delays[attempt] ?? 2000;
+      if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = window.setTimeout(() => {
+        if (!mountedRef.current) return;
+        const sep = url.includes("?") ? "&" : "?";
+        const busted = `${url}${sep}_r=${Date.now()}`;
+        void tryProxyFetch(busted).then((ok) => {
+          if (!ok && mountedRef.current) {
+            if (!fallbackUrl) {
+              setSrc(busted);
+            } else {
+              void handleError();
+            }
+          }
+        });
+      }, delayMs);
+      return;
+    }
+
+    if (!fallbackUrl) {
       setFailed(true);
     }
   }
@@ -176,6 +233,7 @@ export function CatalogEditModal({
   const [liveLoading, setLiveLoading] = useState<boolean>(false);
   const [initialLoading, setInitialLoading] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
+  const localPreviewByIdRef = useRef<Map<string, string>>(new Map());
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
@@ -221,16 +279,20 @@ export function CatalogEditModal({
   const [pushRelated, setPushRelated] = useState<boolean>(false);
   const [crossRelate, setCrossRelate] = useState<boolean>(true);
 
-  // T-Soft Product Filters
+  // Storefront Product Filters
   const [filtersOpen, setFiltersOpen] = useState<boolean>(false);
   const [filters, setFilters] = useState<readonly CatalogFilterItem[]>([]);
   const [filterKeyInput, setFilterKeyInput] = useState<string>("");
   const [filterValInput, setFilterValInput] = useState<string>("");
   const [tsoftFilterGroups, setTsoftFilterGroups] = useState<readonly StorefrontFilterGroup[]>([]);
   const [assignedFiltersMap, setAssignedFiltersMap] = useState<Record<string, readonly string[]>>({});
+  const [assignedDecimalMap, setAssignedDecimalMap] = useState<Record<string, string>>({});
+  const [visibleFilterGroupIds, setVisibleFilterGroupIds] = useState<readonly string[]>([]);
+  const [filterPickerOpen, setFilterPickerOpen] = useState<boolean>(false);
+  const [filterPickerSearch, setFilterPickerSearch] = useState<string>("");
+  const [refreshingFilters, setRefreshingFilters] = useState<boolean>(false);
   const initialFilterGroupIdsRef = useRef<Set<string>>(new Set());
   const [filterGroupSearch, setFilterGroupSearch] = useState<Record<string, string>>({});
-  const [onlySelectedFilterGroups, setOnlySelectedFilterGroups] = useState<boolean>(false);
   const [pushFilters, setPushFilters] = useState<boolean>(false);
 
   // Dealer / Special Group Price (filtered to single configured dealer group)
@@ -271,11 +333,21 @@ export function CatalogEditModal({
       if (live.desi > 0) {
         setDesi((prev) => (prev > 0 ? prev : live.desi));
       }
-      if (live.images.length > 0) {
-        setImages(live.images);
+      const usableLiveImages = live.images.filter(
+        (img) =>
+          Boolean(img.url?.trim()) &&
+          !/no-?image|resim-?yok|gorsel-?yok|urun-gorseli|yakinda|hazirlaniyor|placeholder|\/default\.(jpg|jpeg|png|webp)/i.test(
+            img.url,
+          ),
+      );
+      if (usableLiveImages.length > 0) {
+        setImages(usableLiveImages);
       }
       if (live.categoryIds.length > 1) {
-        setSelectedCategoryIds(live.categoryIds);
+        const nextCats = live.primaryCategoryId
+          ? Array.from(new Set([live.primaryCategoryId, ...live.categoryIds]))
+          : live.categoryIds;
+        setSelectedCategoryIds(nextCats);
       } else if (live.categoryIds.length === 1) {
         setSelectedCategoryIds((prev) => {
           if (prev.length === 0 || prev.length >= 25) return live.categoryIds;
@@ -295,25 +367,71 @@ export function CatalogEditModal({
         setDealerActive(model.dealerMinor > 0 ? live.dealerActive : false);
       }
 
-      const filteredRelated = live.relatedProducts.filter((r) => r.id !== model.externalProductId);
-      if (filteredRelated.length > 0) {
-        setRelatedItems(filteredRelated);
+      if (live.relatedProducts.length > 0) {
+        setRelatedItems(live.relatedProducts);
       }
       if (live.filterGroups.length > 0) {
         setTsoftFilterGroups(live.filterGroups);
       }
       const nextMap: Record<string, readonly string[]> = {};
+      const nextDecimals: Record<string, string> = {};
       const initGroups = new Set<string>();
+      const initialVisible: string[] = [];
       for (const af of live.assignedFilters) {
         nextMap[af.groupId] = af.optionIds;
-        if (af.optionIds.length > 0 || af.decimalValue) {
+        if (af.decimalValue) {
+          nextDecimals[af.groupId] = af.decimalValue;
+        }
+        if (af.optionIds.length > 0 || (af.decimalValue && af.decimalValue.trim().length > 0)) {
           initGroups.add(af.groupId);
+          initialVisible.push(af.groupId);
         }
       }
       initialFilterGroupIdsRef.current = initGroups;
       setAssignedFiltersMap(nextMap);
+      setAssignedDecimalMap(nextDecimals);
+      setVisibleFilterGroupIds(initialVisible);
     } finally {
       setLiveLoading(false);
+    }
+  }, [gatewayUrl, model.externalProductId, sessionToken, storefront]);
+
+  const handleRefreshFilters = useCallback(async () => {
+    if (!storefront || !model.externalProductId) return;
+    setRefreshingFilters(true);
+    try {
+      const liveRes = await apiConnectGetLiveStorefrontProduct(
+        gatewayUrl,
+        sessionToken,
+        storefront.id,
+        model.externalProductId,
+      );
+      if (!liveRes.ok || !liveRes.data) return;
+      const live = liveRes.data;
+      if (live.filterGroups.length > 0) {
+        setTsoftFilterGroups(live.filterGroups);
+      }
+      const nextMap: Record<string, readonly string[]> = {};
+      const nextDecimals: Record<string, string> = {};
+      const initGroups = new Set<string>();
+      const liveAssignedIds: string[] = [];
+      for (const af of live.assignedFilters) {
+        nextMap[af.groupId] = af.optionIds;
+        if (af.decimalValue) {
+          nextDecimals[af.groupId] = af.decimalValue;
+        }
+        if (af.optionIds.length > 0 || (af.decimalValue && af.decimalValue.trim().length > 0)) {
+          initGroups.add(af.groupId);
+          liveAssignedIds.push(af.groupId);
+        }
+      }
+      initialFilterGroupIdsRef.current = initGroups;
+      setAssignedFiltersMap(nextMap);
+      setAssignedDecimalMap(nextDecimals);
+      setVisibleFilterGroupIds(liveAssignedIds);
+      setPushFilters(false);
+    } finally {
+      setRefreshingFilters(false);
     }
   }, [gatewayUrl, model.externalProductId, sessionToken, storefront]);
 
@@ -344,14 +462,21 @@ export function CatalogEditModal({
         setSeoDescription(ov.seoDescription);
         setSeoSlug(ov.seoSlug);
         setRelatedItems(
-          ov.relatedCodes
-            .filter((code) => code !== model.externalProductId)
-            .map((code) => ({
-              id: code,
-              name: `Ürün #${code}`,
-              productCode: "",
-              stock: 0,
-            })),
+          ov.relatedCodes.map((code) =>
+            code === model.externalProductId
+              ? {
+                  id: code,
+                  name: ov.customTitle || model.productName || model.productCode,
+                  productCode: model.productCode,
+                  stock: model.totalStock,
+                }
+              : {
+                  id: code,
+                  name: `Ürün #${code}`,
+                  productCode: "",
+                  stock: 0,
+                },
+          ),
         );
         setFilters(ov.filters);
         const resolvedDealer =
@@ -437,6 +562,7 @@ export function CatalogEditModal({
             },
           ]),
         );
+        setPushImages(true);
       };
       reader.readAsDataURL(file);
     });
@@ -454,10 +580,12 @@ export function CatalogEditModal({
     copy[index] = swap;
     copy[target] = current;
     setImages(normalizeImageOrder(copy));
+    setPushImages(true);
   }
 
   function removeImage(index: number): void {
     setImages((prev) => normalizeImageOrder(prev.filter((_, i) => i !== index)));
+    setPushImages(true);
   }
 
   function execFormat(cmd: string, value?: string): void {
@@ -627,30 +755,57 @@ export function CatalogEditModal({
         setErrorMsg(res.errorMessage ?? "Aynı modelin diğer renkleri aranamadı.");
         return;
       }
+      const selfFromSearch = model.externalProductId
+        ? res.data.find((p) => p.id === model.externalProductId)
+        : undefined;
+      const selfItem: StorefrontRelatedProduct | null = selfFromSearch
+        ? selfFromSearch
+        : model.externalProductId
+          ? {
+              id: model.externalProductId,
+              name: (customTitle || model.productName || model.productCode).trim(),
+              productCode: model.productCode,
+              stock: model.totalStock,
+            }
+          : null;
       const candidates = res.data.filter((p) => p.id !== model.externalProductId);
-      if (candidates.length === 0) {
+      if (candidates.length === 0 && !selfItem) {
         setInfoMsg(`"${baseCode}" koduna bağlı başka renk/ürün bulunamadı.`);
         return;
       }
-      let addedCount = 0;
-      setRelatedItems((prev) => {
-        const existing = new Set(prev.map((x) => x.id));
-        const next = [...prev];
-        for (const cand of candidates) {
-          if (!existing.has(cand.id)) {
-            next.push(cand);
-            existing.add(cand.id);
-            addedCount += 1;
-          }
+      const prev = relatedItems;
+      const next: StorefrontRelatedProduct[] = [];
+      const existing = new Set<string>();
+      const selfPrepended = Boolean(selfItem && prev[0]?.id !== selfItem.id);
+      if (selfItem) {
+        next.push(selfItem);
+        existing.add(selfItem.id);
+      }
+      for (const item of prev) {
+        if (!existing.has(item.id)) {
+          next.push(item);
+          existing.add(item.id);
         }
-        return next;
-      });
+      }
+      let addedSiblings = 0;
+      for (const cand of candidates) {
+        if (!existing.has(cand.id)) {
+          next.push(cand);
+          existing.add(cand.id);
+          addedSiblings += 1;
+        }
+      }
+      setRelatedItems(next);
       setPushRelated(true);
-      setInfoMsg(
-        addedCount > 0
-          ? `"${baseCode}" modeline ait ${addedCount} kardeş renk ilişkili ürünlere eklendi.`
-          : `"${baseCode}" modelinin tüm kardeş renkleri (${candidates.length}) zaten listede.`,
-      );
+      if (addedSiblings > 0 && selfPrepended) {
+        setInfoMsg(`Ana ürün en başa (#1) eklendi ve "${baseCode}" modeline ait ${addedSiblings} kardeş renk eşleştirildi.`);
+      } else if (addedSiblings > 0) {
+        setInfoMsg(`"${baseCode}" modeline ait ${addedSiblings} kardeş renk ilişkili ürünlere eklendi.`);
+      } else if (selfPrepended) {
+        setInfoMsg(`Ana ürün en başa (#1) eklendi; "${baseCode}" modelinin tüm kardeş renkleri zaten listede.`);
+      } else {
+        setInfoMsg(`Ana ürün (#1) ve "${baseCode}" modelinin tüm kardeş renkleri (${candidates.length}) zaten listede.`);
+      }
     } finally {
       setSearchingRelated(false);
     }
@@ -674,16 +829,18 @@ export function CatalogEditModal({
         setErrorMsg(res.errorMessage ?? "Ürün araması başarısız.");
         return;
       }
-      setRelatedSearchResults(res.data.filter((p) => p.id !== model.externalProductId));
+      setRelatedSearchResults(res.data);
     } finally {
       setSearchingRelated(false);
     }
   }
 
   function addRelatedProduct(prod: StorefrontRelatedProduct): void {
-    if (prod.id === model.externalProductId) return;
     setRelatedItems((prev) => {
       if (prev.some((x) => x.id === prod.id)) return prev;
+      if (prod.id === model.externalProductId) {
+        return [prod, ...prev];
+      }
       return [...prev, prod];
     });
     setPushRelated(true);
@@ -707,6 +864,38 @@ export function CatalogEditModal({
     setPushFilters(true);
   }
 
+  function updateDecimalFilter(groupId: string, value: string): void {
+    setAssignedDecimalMap((prev) => ({ ...prev, [groupId]: value }));
+    setPushFilters(true);
+  }
+
+  function addFilterGroupToView(groupId: string): void {
+    setVisibleFilterGroupIds((prev) => (prev.includes(groupId) ? prev : [...prev, groupId]));
+  }
+
+  function addAllFilterGroupsToView(): void {
+    setVisibleFilterGroupIds(tsoftFilterGroups.map((g) => g.id));
+    setFilterPickerOpen(false);
+    setFilterPickerSearch("");
+  }
+
+  function removeFilterGroupFromView(groupId: string): void {
+    const hadSelections = (assignedFiltersMap[groupId]?.length ?? 0) > 0 || Boolean(assignedDecimalMap[groupId]?.trim());
+    const wasInitiallyAssigned = initialFilterGroupIdsRef.current.has(groupId);
+    setAssignedFiltersMap((prev) => ({ ...prev, [groupId]: [] }));
+    setAssignedDecimalMap((prev) => ({ ...prev, [groupId]: "" }));
+    setVisibleFilterGroupIds((prev) => prev.filter((id) => id !== groupId));
+    setFilterGroupSearch((prev) => {
+      if (!(groupId in prev)) return prev;
+      const next = { ...prev };
+      delete next[groupId];
+      return next;
+    });
+    if (hadSelections || wasInitiallyAssigned) {
+      setPushFilters(true);
+    }
+  }
+
   function addFilterItem(): void {
     const k = filterKeyInput.trim();
     const v = filterValInput.trim();
@@ -716,10 +905,14 @@ export function CatalogEditModal({
     setFilterValInput("");
   }
 
-  const totalSelectedFilterOptions = useMemo(() => {
+  const activeFilterGroupCount = useMemo(() => {
     if (tsoftFilterGroups.length === 0) return filters.length;
-    return Object.values(assignedFiltersMap).reduce((sum, list) => sum + list.length, 0);
-  }, [assignedFiltersMap, filters.length, tsoftFilterGroups.length]);
+    return tsoftFilterGroups.filter((g) => {
+      const hasOpts = (assignedFiltersMap[g.id]?.length ?? 0) > 0;
+      const hasDec = Boolean(assignedDecimalMap[g.id]?.trim());
+      return hasOpts || hasDec;
+    }).length;
+  }, [assignedDecimalMap, assignedFiltersMap, filters.length, tsoftFilterGroups]);
 
   async function handleSave(closeAfter: boolean): Promise<void> {
     setSaving(true);
@@ -730,10 +923,14 @@ export function CatalogEditModal({
       const parsedDealer = Number.parseFloat(dealerPriceText.replace(",", "."));
       const dealerPriceMinor = Number.isFinite(parsedDealer) && parsedDealer > 0 ? Math.round(parsedDealer * 100) : 0;
 
-      // Mirror T-Soft filter selections into local CatalogFilterItem list for offline reference
+      // Mirror storefront filter selections into local CatalogFilterItem list for offline reference
       const localFilters: CatalogFilterItem[] =
         tsoftFilterGroups.length > 0
           ? tsoftFilterGroups.flatMap((g) => {
+              if (g.inputType === "decimal" && g.options.length === 0) {
+                const dec = assignedDecimalMap[g.id]?.trim() ?? "";
+                return dec ? [{ key: g.name, value: dec }] : [];
+              }
               const selIds = assignedFiltersMap[g.id] ?? [];
               return selIds
                 .map((optId) => {
@@ -744,11 +941,19 @@ export function CatalogEditModal({
             })
           : [...filters];
 
-      const relatedIds = relatedItems
-        .map((r) => r.id)
-        .filter((rid) => rid !== model.externalProductId);
+      const relatedIds = relatedItems.map((r) => r.id);
       const latestDescriptionHtml =
         !showHtmlSource && editorRef.current ? editorRef.current.innerHTML : descriptionHtml;
+
+      const effectivePrimaryCategoryId =
+        selectedCategoryIds.length > 0
+          ? selectedCategoryIds.includes(primaryCategoryId)
+            ? primaryCategoryId
+            : (selectedCategoryIds[0] ?? "")
+          : primaryCategoryId;
+      if (effectivePrimaryCategoryId !== primaryCategoryId) {
+        setPrimaryCategoryId(effectivePrimaryCategoryId);
+      }
 
       const res = await apiConnectSaveCatalogModel(gatewayUrl, sessionToken, {
         connectionId: model.connectionId,
@@ -764,7 +969,7 @@ export function CatalogEditModal({
         dealerPriceMinor,
         images: [...images],
         categoryIds: [...selectedCategoryIds],
-        primaryCategoryId,
+        primaryCategoryId: effectivePrimaryCategoryId,
         seoTitle: seoTitle.trim(),
         seoDescription: seoDescription.trim(),
         seoSlug: seoSlug.trim(),
@@ -802,23 +1007,28 @@ export function CatalogEditModal({
         ? `"${customTitle.trim() || model.productCode}" yerel kataloğa kaydedildi ve gönderim kuyruğuna eklendi.`
         : `"${customTitle.trim() || model.productCode}" yerel kataloğa kaydedildi.`;
 
-      const shouldPushToStorefront = Boolean(storefront && model.externalProductId);
+      const shouldPushToStorefront = Boolean(storefront);
       let allStepsOk = true;
 
-      if (shouldPushToStorefront && storefront && model.externalProductId) {
+      if (shouldPushToStorefront && storefront) {
         // Only push filter groups that currently have selections OR were previously assigned and cleared
         const filterAssignments: (StorefrontAssignedFilter & { inputType?: "multi" | "single" | "decimal" })[] =
           pushFilters
             ? tsoftFilterGroups
                 .filter((g) => {
                   const sel = assignedFiltersMap[g.id] ?? [];
-                  return sel.length > 0 || initialFilterGroupIdsRef.current.has(g.id);
+                  const dec = assignedDecimalMap[g.id]?.trim() ?? "";
+                  return sel.length > 0 || dec.length > 0 || initialFilterGroupIdsRef.current.has(g.id);
                 })
-                .map((g) => ({
-                  groupId: g.id,
-                  optionIds: assignedFiltersMap[g.id] ?? [],
-                  inputType: g.inputType,
-                }))
+                .map((g) => {
+                  const dec = assignedDecimalMap[g.id]?.trim() ?? "";
+                  return {
+                    groupId: g.id,
+                    optionIds: assignedFiltersMap[g.id] ?? [],
+                    ...(dec ? { decimalValue: dec } : {}),
+                    inputType: g.inputType,
+                  };
+                })
             : [];
 
         const pushRes = await apiConnectPushStorefrontModel(gatewayUrl, sessionToken, storefront.id, {
@@ -826,6 +1036,7 @@ export function CatalogEditModal({
           groupKey: model.groupKey,
           flags: {
             pushActive: true,
+            pushImages,
             pushCategories,
             pushStockPrices,
             pushDealerPrice,
@@ -841,10 +1052,30 @@ export function CatalogEditModal({
           const stepErrors = data.errors ?? [];
           allStepsOk = data.allSucceeded !== false && stepErrors.length === 0;
           finalMsg = `${finalMsg} ${data.message}`;
+          if (pushImages && data.results?.tsoftImages?.ok) {
+            const imgResp = data.results.tsoftImages.response as { images?: CatalogImageItem[] } | undefined;
+            if (Array.isArray(imgResp?.images) && (imgResp.images.length > 0 || images.length === 0)) {
+              // Remember local data: previews so freshly uploaded CDN images never flash 'Görsel yüklenemedi'
+              const prevDataUrls = images
+                .map((it, idx) => ({ idx, url: it.url }))
+                .filter((it) => it.url.startsWith("data:"));
+              if (prevDataUrls.length > 0) {
+                for (const item of prevDataUrls) {
+                  const target = imgResp.images[item.idx];
+                  if (target?.id) {
+                    localPreviewByIdRef.current.set(target.id, item.url);
+                  }
+                }
+              }
+              setImages(imgResp.images);
+            }
+          }
           if (pushFilters && allStepsOk) {
             const nextInit = new Set<string>();
             for (const g of tsoftFilterGroups) {
-              if ((assignedFiltersMap[g.id] ?? []).length > 0) nextInit.add(g.id);
+              const hasOpts = (assignedFiltersMap[g.id] ?? []).length > 0;
+              const hasDec = Boolean(assignedDecimalMap[g.id]?.trim());
+              if (hasOpts || hasDec) nextInit.add(g.id);
             }
             initialFilterGroupIdsRef.current = nextInit;
           }
@@ -1019,10 +1250,15 @@ export function CatalogEditModal({
     return rows;
   }, [categories, categorySearch, expandOverrides, onlySelectedCats, selectedCategoryIds]);
 
-  const displayedFilterGroups = tsoftFilterGroups.filter((g) => {
-    if (!onlySelectedFilterGroups) return true;
-    return (assignedFiltersMap[g.id]?.length ?? 0) > 0;
-  });
+  const visibleFilterGroupSet = useMemo(() => new Set(visibleFilterGroupIds), [visibleFilterGroupIds]);
+  const displayedFilterGroups = useMemo(
+    () => tsoftFilterGroups.filter((g) => visibleFilterGroupSet.has(g.id)),
+    [tsoftFilterGroups, visibleFilterGroupSet],
+  );
+  const remainingFilterGroups = useMemo(
+    () => tsoftFilterGroups.filter((g) => !visibleFilterGroupSet.has(g.id)),
+    [tsoftFilterGroups, visibleFilterGroupSet],
+  );
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Ürün Düzenleme">
@@ -1031,7 +1267,15 @@ export function CatalogEditModal({
           <div>
             <h3 style={{ margin: 0, fontSize: "17px" }}>{customTitle || model.productName || model.productCode}</h3>
             <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "6px" }}>
-              <span className="badge badge-neutral">Kod: {model.productCode}</span>
+              <span className="badge badge-neutral">
+                Kod:{" "}
+                {model.externalProductCode?.trim() ||
+                  (model.colorCode &&
+                  model.colorCode.trim().toUpperCase() !== "STD" &&
+                  !model.productCode.endsWith(`-${model.colorCode.trim()}`)
+                    ? `${model.productCode}-${model.colorCode.trim()}`
+                    : model.productCode)}
+              </span>
               <span className="badge badge-neutral">Renk: {model.colorName || model.colorCode || "-"}</span>
               <span className="badge badge-neutral">KDV %{(model.vatRateBps / 100).toFixed(0)}</span>
               <span className="badge badge-success">Toplam Stok: {model.totalStock}</span>
@@ -1114,6 +1358,7 @@ export function CatalogEditModal({
                         <span className="cover-pill">{idx === 0 ? "#1 Kapak" : `#${idx + 1}`}</span>
                         <StorefrontImage
                           url={img.url}
+                          fallbackUrl={localPreviewByIdRef.current.get(img.id)}
                           alt={`Görsel ${idx + 1}`}
                           gatewayUrl={gatewayUrl}
                           sessionToken={sessionToken}
@@ -1385,9 +1630,14 @@ export function CatalogEditModal({
                         {relatedItems.map((item, idx) => (
                           <div key={item.id} className="related-list-row">
                             <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: "13px", fontWeight: 600 }}>
-                                <span style={{ color: "var(--text-muted)", marginRight: "6px" }}>#{idx + 1}</span>
-                                {item.name}
+                              <div style={{ fontSize: "13px", fontWeight: 600, display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                                <span style={{ color: "var(--text-muted)" }}>#{idx + 1}</span>
+                                <span>{item.name}</span>
+                                {item.id === model.externalProductId && (
+                                  <span className="badge badge-info" style={{ fontSize: "10px", padding: "2px 6px" }}>
+                                    Ana Ürün
+                                  </span>
+                                )}
                               </div>
                               <div style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "2px" }}>
                                 {item.productCode ? `${item.productCode} · ` : ""}
@@ -1476,10 +1726,18 @@ export function CatalogEditModal({
                 )}
               </div>
 
-              {/* ACCORDION: PRODUCT FILTERS (T-SOFT) */}
+              {/* ACCORDION: PRODUCT FILTERS */}
               <div className="accordion-box">
                 <button type="button" className="accordion-trigger" onClick={() => setFiltersOpen((p) => !p)}>
-                  <span>Ürün Filtreleri & Özellikleri ({totalSelectedFilterOptions})</span>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                    <span>Ürün Filtreleri & Özellikleri</span>
+                    <span
+                      className={activeFilterGroupCount > 0 ? "filter-count-badge" : "badge badge-neutral"}
+                      style={{ fontSize: "11px", padding: "1px 7px" }}
+                    >
+                      {activeFilterGroupCount}
+                    </span>
+                  </span>
                   <span>{filtersOpen ? "▾ Kapat" : "▸ Aç"}</span>
                 </button>
                 {filtersOpen && (
@@ -1490,95 +1748,217 @@ export function CatalogEditModal({
                           <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
                             <button
                               type="button"
-                              className="btn btn-secondary"
-                              style={{ padding: "5px 10px", fontSize: "12px" }}
-                              disabled={liveLoading}
-                              onClick={() => void hydrateLiveStorefront()}
+                              className="btn btn-primary"
+                              style={{ padding: "6px 12px", fontSize: "12px" }}
+                              disabled={remainingFilterGroups.length === 0}
+                              onClick={() => setFilterPickerOpen((p) => !p)}
                             >
-                              {liveLoading ? "Yenileniyor..." : "Filtreleri Yenile"}
+                              + Filtre Grupları Seç ({remainingFilterGroups.length})
                             </button>
-                            <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", cursor: "pointer" }}>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ padding: "6px 12px", fontSize: "12px" }}
+                              disabled={remainingFilterGroups.length === 0}
+                              onClick={addAllFilterGroupsToView}
+                            >
+                              + Tümünü Ekle
+                            </button>
+                          </div>
+                          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ padding: "6px 10px", fontSize: "12px" }}
+                              disabled={liveLoading || refreshingFilters}
+                              onClick={() => void handleRefreshFilters()}
+                            >
+                              {refreshingFilters ? "Yenileniyor..." : "↻ Filtreleri Yenile"}
+                            </button>
+                            <label
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "6px",
+                                fontSize: "12px",
+                                cursor: "pointer",
+                                padding: "5px 10px",
+                                border: "1px solid var(--border-color)",
+                                borderRadius: "8px",
+                                background: "var(--bg-surface, #ffffff)",
+                              }}
+                            >
                               <input
                                 type="checkbox"
-                                checked={onlySelectedFilterGroups}
-                                onChange={(e) => setOnlySelectedFilterGroups(e.target.checked)}
+                                checked={pushFilters}
+                                onChange={(e) => setPushFilters(e.target.checked)}
                               />
-                              Sadece Seçili Gruplar
+                              Mağazaya Gönder
                             </label>
                           </div>
-                          <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", cursor: "pointer" }}>
-                            <input
-                              type="checkbox"
-                              checked={pushFilters}
-                              onChange={(e) => setPushFilters(e.target.checked)}
-                            />
-                            Mağazaya Gönder
-                          </label>
                         </div>
 
-                        <div className="filter-groups-grid">
-                          {displayedFilterGroups.map((group) => {
-                            const selectedOptIds = assignedFiltersMap[group.id] ?? [];
-                            const searchVal = filterGroupSearch[group.id] ?? "";
-                            const visibleOptions = group.options.filter((opt) =>
-                              !searchVal.trim()
-                                ? true
-                                : opt.name.toLocaleLowerCase("tr").includes(searchVal.trim().toLocaleLowerCase("tr")),
-                            );
-                            return (
-                              <div key={group.id} className="filter-group-card">
-                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
-                                  <strong style={{ fontSize: "12px" }}>{group.name}</strong>
-                                  {selectedOptIds.length > 0 && (
-                                    <span className="badge badge-success" style={{ fontSize: "10px", padding: "1px 6px" }}>
-                                      {selectedOptIds.length}
-                                    </span>
-                                  )}
-                                </div>
-                                {group.options.length > 8 && (
-                                  <input
-                                    className="input"
-                                    style={{ padding: "4px 8px", fontSize: "11px" }}
-                                    placeholder={`${group.name} içinde ara...`}
-                                    value={searchVal}
-                                    onChange={(e) =>
-                                      setFilterGroupSearch((prev) => ({ ...prev, [group.id]: e.target.value }))
-                                    }
-                                  />
-                                )}
-                                <div className="filter-options-list">
-                                  {visibleOptions.length === 0 ? (
-                                    <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>Seçenek yok</span>
-                                  ) : (
-                                    visibleOptions.map((opt) => {
-                                      const checked = selectedOptIds.includes(opt.id);
-                                      return (
-                                        <label
-                                          key={opt.id}
-                                          style={{
-                                            display: "inline-flex",
-                                            alignItems: "center",
-                                            gap: "6px",
-                                            fontSize: "12px",
-                                            cursor: "pointer",
-                                          }}
-                                        >
-                                          <input
-                                            type={group.inputType === "single" ? "radio" : "checkbox"}
-                                            name={`filter_grp_${group.id}`}
-                                            checked={checked}
-                                            onChange={() => toggleFilterOption(group, opt.id)}
-                                          />
-                                          <span>{opt.name}</span>
-                                        </label>
-                                      );
-                                    })
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })}
+                        <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                          {tsoftFilterGroups.length} filtre grubu hazır.
                         </div>
+
+                        {filterPickerOpen && remainingFilterGroups.length > 0 && (
+                          <div className="filter-picker-box">
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                              <strong style={{ fontSize: "12px" }}>Eklenebilir Filtre Grupları ({remainingFilterGroups.length})</strong>
+                              <button
+                                type="button"
+                                className="btn btn-secondary"
+                                style={{ padding: "2px 8px", fontSize: "11px" }}
+                                onClick={() => {
+                                  setFilterPickerOpen(false);
+                                  setFilterPickerSearch("");
+                                }}
+                              >
+                                Kapat
+                              </button>
+                            </div>
+                            {remainingFilterGroups.length > 8 && (
+                              <input
+                                className="input"
+                                style={{ padding: "5px 9px", fontSize: "12px" }}
+                                placeholder="Filtre grubu ara..."
+                                value={filterPickerSearch}
+                                onChange={(e) => setFilterPickerSearch(e.target.value)}
+                              />
+                            )}
+                            <div className="filter-picker-grid">
+                              {remainingFilterGroups
+                                .filter((g) =>
+                                  !filterPickerSearch.trim()
+                                    ? true
+                                    : g.name
+                                        .toLocaleLowerCase("tr")
+                                        .includes(filterPickerSearch.trim().toLocaleLowerCase("tr")),
+                                )
+                                .map((g) => (
+                                  <button
+                                    key={g.id}
+                                    type="button"
+                                    className="filter-picker-chip"
+                                    onClick={() => addFilterGroupToView(g.id)}
+                                  >
+                                    <span>+ {g.name}</span>
+                                    {g.options.length > 0 && (
+                                      <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>({g.options.length})</span>
+                                    )}
+                                  </button>
+                                ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {displayedFilterGroups.length === 0 ? (
+                          <div style={{ fontSize: "13px", color: "var(--text-muted)", padding: "8px 2px" }}>
+                            Bu üründe atanmış filtre yok. Yukarıdan filtre grubu ekleyebilirsiniz.
+                          </div>
+                        ) : (
+                          <div className="filter-groups-grid">
+                            {displayedFilterGroups.map((group) => {
+                              const selectedOptIds = assignedFiltersMap[group.id] ?? [];
+                              const selectedSet = new Set(selectedOptIds);
+                              const decimalVal = assignedDecimalMap[group.id] ?? "";
+                              const isDecimalOnly = group.inputType === "decimal" && group.options.length === 0;
+                              const selectedCount = isDecimalOnly ? (decimalVal.trim() ? 1 : 0) : selectedOptIds.length;
+                              const searchVal = filterGroupSearch[group.id] ?? "";
+                              const filteredOptions = group.options.filter((opt) =>
+                                !searchVal.trim()
+                                  ? true
+                                  : opt.name.toLocaleLowerCase("tr").includes(searchVal.trim().toLocaleLowerCase("tr")),
+                              );
+                              // Pin selected options to the top of the card
+                              const orderedOptions = [
+                                ...filteredOptions.filter((opt) => selectedSet.has(opt.id)),
+                                ...filteredOptions.filter((opt) => !selectedSet.has(opt.id)),
+                              ];
+                              return (
+                                <div key={group.id} className="filter-group-card">
+                                  <div className="filter-group-header">
+                                    <div style={{ display: "inline-flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
+                                      <strong style={{ fontSize: "12px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                        {group.name}
+                                      </strong>
+                                      {selectedCount > 0 && (
+                                        <span className="filter-count-badge" style={{ fontSize: "10px", padding: "1px 6px" }}>
+                                          {selectedCount}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="filter-remove-btn"
+                                      title="Bu filtre grubunu üründen kaldır"
+                                      aria-label={`${group.name} grubunu kaldır`}
+                                      onClick={() => removeFilterGroupFromView(group.id)}
+                                    >
+                                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <polyline points="3 6 5 6 21 6" />
+                                        <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                                        <path d="M10 11v6" />
+                                        <path d="M14 11v6" />
+                                        <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+                                      </svg>
+                                    </button>
+                                  </div>
+                                  {isDecimalOnly ? (
+                                    <input
+                                      className="input"
+                                      type="text"
+                                      inputMode="decimal"
+                                      style={{ padding: "6px 9px", fontSize: "12px" }}
+                                      placeholder="Sayısal değer girin..."
+                                      value={decimalVal}
+                                      onChange={(e) => updateDecimalFilter(group.id, e.target.value)}
+                                    />
+                                  ) : (
+                                    <>
+                                      {group.options.length > 6 && (
+                                        <input
+                                          className="input"
+                                          style={{ padding: "5px 8px", fontSize: "11px" }}
+                                          placeholder="Seçenek ara..."
+                                          value={searchVal}
+                                          onChange={(e) =>
+                                            setFilterGroupSearch((prev) => ({ ...prev, [group.id]: e.target.value }))
+                                          }
+                                        />
+                                      )}
+                                      <div className="filter-options-list">
+                                        {orderedOptions.length === 0 ? (
+                                          <span style={{ fontSize: "11px", color: "var(--text-muted)", padding: "4px 2px" }}>
+                                            Seçenek bulunamadı
+                                          </span>
+                                        ) : (
+                                          orderedOptions.map((opt) => {
+                                            const checked = selectedSet.has(opt.id);
+                                            return (
+                                              <label
+                                                key={opt.id}
+                                                className={`filter-option-row${checked ? " selected" : ""}`}
+                                              >
+                                                <span>{opt.name}</span>
+                                                <input
+                                                  type="checkbox"
+                                                  checked={checked}
+                                                  onChange={() => toggleFilterOption(group, opt.id)}
+                                                />
+                                              </label>
+                                            );
+                                          })
+                                        )}
+                                      </div>
+                                    </>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </>
                     ) : (
                       <>

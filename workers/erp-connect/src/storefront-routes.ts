@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import {
   SaveStorefrontConnectionInputSchema,
   UpdateStorefrontRestV1InputSchema,
+  type CatalogImageItem,
   type StorefrontAssignedFilter,
   type StorefrontConnectionSummary,
   type StorefrontCustomerGroup,
@@ -16,30 +17,65 @@ import {
   normalizeStoreDomain,
   tsoftBatchProductAction,
   tsoftCrossRelateProduct,
+  tsoftDeleteProductImage,
   tsoftFetchAllCategories,
   tsoftFetchFilterGroupsAndOptions,
   tsoftFetchProductDealerSpecialPrice,
   tsoftFetchProductDesiFromVariants,
   tsoftFetchProductFilters,
   tsoftFetchProductImages,
+  tsoftFetchProductImagesDetailed,
   tsoftFetchProductRelateds,
   tsoftFetchProductsPage,
   tsoftFetchSingleProduct,
+  tsoftFindProductByCode,
+  tsoftFindVariantByBarcode,
   tsoftPatchProduct,
   tsoftRequestAccessToken,
+  tsoftResolveProductCodesByIds,
   tsoftResolveReachableImageUrls,
   tsoftSearchProducts,
+  tsoftSortProductImages,
   tsoftTestConnection,
+  tsoftUploadProductImage,
 } from "./tsoft-v3.js";
 import {
   tsoftV1FetchProductExtras,
+  tsoftV1FindProductByCode,
   tsoftV1SyncProductCategories,
   tsoftV1SyncProductFilters,
   tsoftV1TestConnection,
   tsoftV1UpdateDealerVisibilityAndPrice,
   tsoftV1UpdateProductDetails,
+  tsoftV1UpdateRelatedProducts,
   type TSoftV1ProductExtras,
 } from "./tsoft-v1.js";
+
+function isPlaceholderImageUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.startsWith("data:")) return false;
+  return /no-?image|resim-?yok|gorsel-?yok|urun-gorseli|yakinda|hazirlaniyor|placeholder|\/default\.(jpg|jpeg|png|webp)/i.test(
+    trimmed,
+  );
+}
+
+function normalizeImageCompareKey(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.startsWith("data:")) return "";
+  try {
+    const u = new URL(trimmed);
+    const cleanPath = u.pathname
+      .toLowerCase()
+      .replace(/\/[kbot]\//g, "/")
+      .replace(/\/+/g, "/");
+    const lastSeg = cleanPath.split("/").filter(Boolean).pop() ?? "";
+    return lastSeg || cleanPath;
+  } catch {
+    const noQuery = trimmed.split("?")[0]?.toLowerCase() ?? "";
+    const lastSeg = noQuery.split("/").filter(Boolean).pop() ?? "";
+    return lastSeg || noQuery;
+  }
+}
 
 export interface StorefrontRouteBindings {
   readonly ENVIRONMENT?: string;
@@ -668,8 +704,33 @@ storefrontRoutes.get("/:id/live-product/:externalProductId", async (c) => {
 
     const resolvedDealerPrice = dealerSpecial.price ?? restV1Extras.dealerPrice;
     const resolvedDealerActive = dealerSpecial.active ?? restV1Extras.dealerActive;
-    const finalImages =
-      restV1Extras.images && restV1Extras.images.length > 0 ? restV1Extras.images : verifiedImages;
+    const cleanV1Images = (restV1Extras.images ?? []).filter((img) => !isPlaceholderImageUrl(img.url));
+    const cleanV3Images = verifiedImages.filter((img) => Boolean(img.url) && !isPlaceholderImageUrl(img.url));
+    const v3NumericCandidates = rawMergedImages.filter((v3Img) => /^\d+$/.test(v3Img.id));
+    const usedV3Ids = new Set<string>();
+    const finalImages: CatalogImageItem[] =
+      cleanV1Images.length > 0
+        ? cleanV1Images.map((img, idx) => {
+            const key = normalizeImageCompareKey(img.url);
+            let matchedId: string | undefined;
+            if (key) {
+              const byKey = v3NumericCandidates.find(
+                (cImg) => !usedV3Ids.has(cImg.id) && normalizeImageCompareKey(cImg.url) === key,
+              );
+              if (byKey) matchedId = byKey.id;
+            }
+            if (!matchedId && v3NumericCandidates.length === cleanV1Images.length) {
+              const byIdx = v3NumericCandidates[idx];
+              if (byIdx && !usedV3Ids.has(byIdx.id)) matchedId = byIdx.id;
+            }
+            if (!matchedId) {
+              const nextUnused = v3NumericCandidates.find((cImg) => !usedV3Ids.has(cImg.id) && !cImg.url);
+              if (nextUnused) matchedId = nextUnused.id;
+            }
+            if (matchedId) usedV3Ids.add(matchedId);
+            return { ...img, id: matchedId ?? img.id };
+          })
+        : cleanV3Images;
 
     const detail: StorefrontLiveProductDetail = {
       externalProductId,
@@ -684,7 +745,7 @@ storefrontRoutes.get("/:id/live-product/:externalProductId", async (c) => {
       seoDescription: singleProduct?.seoDescription ?? "",
       slug: singleProduct?.slug ?? "",
       images: finalImages,
-      relatedProducts: relatedProducts.filter((r) => r.id !== externalProductId),
+      relatedProducts,
       filterGroups,
       assignedFilters,
       ...(resolvedDealerPrice !== undefined ? { dealerPrice: resolvedDealerPrice } : {}),
@@ -952,17 +1013,43 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
         }
 
         if (!matched) {
-          const baseCandidate = cCodeUp || (pCodeUp.includes("-") ? pCodeUp.split("-")[0] : pCodeUp);
+          const dashIdx = pCodeUp.lastIndexOf("-");
+          const explicitColorSuffix = dashIdx > 0 ? pCodeUp.slice(dashIdx + 1).trim() : "";
+          const baseCandidate = cCodeUp || (dashIdx > 0 ? pCodeUp.slice(0, dashIdx).trim() : pCodeUp);
           const candidates = baseCandidate ? byProductCodeList.get(baseCandidate) : undefined;
           if (candidates && candidates.length === 1) {
-            matched = candidates[0];
+            const onlyCand = candidates[0]!;
+            const candColorUp = onlyCand.colorCode.trim().toUpperCase();
+            // Do not collide two different explicit color suffixes (e.g. MODEL-89 vs MODEL-81)
+            if (!explicitColorSuffix || !candColorUp || candColorUp === "STD" || candColorUp === explicitColorSuffix) {
+              matched = onlyCand;
+            }
           } else if (candidates && candidates.length > 1) {
             const nameNorm = normalizeMatchText(`${prod.name} ${prod.productCode}`);
-            matched = candidates.find((cand) => cand.colorNorm.length >= 2 && nameNorm.includes(cand.colorNorm));
+            matched = candidates.find((cand) => {
+              const candColorUp = cand.colorCode.trim().toUpperCase();
+              if (explicitColorSuffix && candColorUp && candColorUp !== "STD" && candColorUp !== explicitColorSuffix) {
+                return false;
+              }
+              return cand.colorNorm.length >= 2 && nameNorm.includes(cand.colorNorm);
+            });
           }
         }
 
-        if (!matched) continue;
+        // Preserve 0-stock storefront products in catalog_models even when ERP StockMevcut does not return them
+        if (!matched) {
+          const rawCode = prod.productCode.trim() || prod.catalogCode.trim() || prod.id.trim();
+          if (!rawCode) continue;
+          const lastDash = rawCode.lastIndexOf("-");
+          const fallbackProductCode = lastDash > 0 ? rawCode.slice(0, lastDash).trim() : rawCode;
+          const fallbackColorCode = lastDash > 0 ? rawCode.slice(lastDash + 1).trim() || "STD" : "STD";
+          matched = {
+            groupKey: `${fallbackProductCode}::${fallbackColorCode}`,
+            productCode: fallbackProductCode,
+            colorCode: fallbackColorCode,
+            colorNorm: "",
+          };
+        }
         matchedModels += 1;
 
         const catIds = prod.categoryId ? [prod.categoryId] : [];
@@ -1058,6 +1145,148 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
   }
 });
 
+/**
+ * Resolves the T-Soft external_product_id for a model from D1 (including legacy group_key forms
+ * and product_code+color_code), and if still missing, looks up the model's variant barcodes live
+ * on T-Soft v3 and caches the discovered external_product_id back into catalog_models.
+ */
+async function resolveOrDiscoverExternalProductId(
+  db: D1Database,
+  sfRow: StorefrontDbRow,
+  token: string,
+  encryptionKey: string,
+  tenantId: string,
+  connectionId: string,
+  groupKey: string,
+  productCode: string,
+  colorCode: string,
+  existingExternalId?: string | null,
+): Promise<string | null> {
+  const existing = (existingExternalId ?? "").trim();
+  if (existing) return existing;
+
+  const altGroupKey = groupKey.includes("::") ? groupKey.replace("::", "__") : groupKey.replace("__", "::");
+  const stdLegacyKey = productCode ? `${productCode}__STD` : altGroupKey;
+
+  const persistDiscovered = async (foundId: string, foundCode?: string): Promise<string> => {
+    const nowIso = new Date().toISOString();
+    const cleanCode = (foundCode ?? "").trim();
+    const upd = await db
+      .prepare(
+        `UPDATE catalog_models
+         SET external_product_id = ?,
+             external_product_code = CASE WHEN ? != '' THEN ? ELSE external_product_code END,
+             external_synced_at = ?,
+             updated_at = ?
+         WHERE tenant_id = ? AND connection_id = ? AND group_key IN (?, ?)`,
+      )
+      .bind(foundId, cleanCode, cleanCode, nowIso, nowIso, tenantId, connectionId, groupKey, altGroupKey)
+      .run()
+      .catch(() => null);
+    if (!upd || (upd.meta?.changes ?? 0) === 0) {
+      await db
+        .prepare(
+          `INSERT INTO catalog_models (
+             tenant_id, connection_id, group_key, product_code, color_code,
+             external_product_id, external_product_code, external_synced_at, updated_by, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'tsoft_live_link', ?)
+           ON CONFLICT(tenant_id, connection_id, group_key) DO UPDATE SET
+             external_product_id = excluded.external_product_id,
+             external_product_code = CASE WHEN excluded.external_product_code != '' THEN excluded.external_product_code ELSE catalog_models.external_product_code END,
+             external_synced_at = excluded.external_synced_at,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(tenantId, connectionId, groupKey, productCode, colorCode, foundId, cleanCode, nowIso, nowIso)
+        .run()
+        .catch(() => null);
+    }
+    return foundId;
+  };
+
+  if (productCode) {
+    // 1) Check D1 catalog_models (exact, legacy __ / __STD, or product_code+color_code)
+    const linked = await db
+      .prepare(
+        `SELECT external_product_id, external_product_code FROM catalog_models
+         WHERE tenant_id = ? AND connection_id = ?
+           AND (group_key IN (?, ?, ?) OR (product_code = ? AND (color_code = ? OR color_code = '' OR color_code = 'STD')))
+           AND external_product_id IS NOT NULL AND external_product_id != ''
+         ORDER BY CASE WHEN color_code = ? THEN 0 ELSE 1 END
+         LIMIT 1`,
+      )
+      .bind(tenantId, connectionId, groupKey, altGroupKey, stdLegacyKey, productCode, colorCode, colorCode)
+      .first<{ external_product_id: string | null; external_product_code: string | null }>()
+      .catch(() => null);
+    if (linked?.external_product_id?.trim()) {
+      return persistDiscovered(linked.external_product_id.trim(), linked.external_product_code ?? undefined);
+    }
+
+    // 2) Live T-Soft v3 product lookup by Webservis Kodu (productCode-colorCode)
+    if (token) {
+      const byCodeV3 = await tsoftFindProductByCode(
+        sfRow.store_domain,
+        sfRow.api_version,
+        token,
+        productCode,
+        colorCode,
+      ).catch(() => null);
+      if (byCodeV3?.id) {
+        return persistDiscovered(byCodeV3.id, byCodeV3.productCode);
+      }
+    }
+
+    // 3) Live T-Soft REST v1 product lookup by ProductCode (works for passive products too)
+    try {
+      const rawCreds = await unsealSecret(sfRow.encrypted_credentials_json, encryptionKey);
+      const parsedCreds = JSON.parse(rawCreds) as StorefrontCredentials;
+      const v1User = parsedCreds.restV1Username?.trim() ?? "";
+      const v1Pass = parsedCreds.restV1Password?.trim() ?? "";
+      if (v1User && v1Pass) {
+        const byCodeV1 = await tsoftV1FindProductByCode(
+          sfRow.store_domain,
+          v1User,
+          v1Pass,
+          productCode,
+          colorCode,
+        ).catch(() => null);
+        if (byCodeV1?.id) {
+          return persistDiscovered(byCodeV1.id, byCodeV1.productCode);
+        }
+      }
+    } catch {
+      // Ignore REST v1 credential error
+    }
+
+    // 4) Fallback: Live T-Soft v3 variant lookup by ERP barcodes
+    if (token) {
+      const skuRes = await db
+        .prepare(
+          `SELECT barcode FROM erp_sku_state
+           WHERE tenant_id = ? AND connection_id = ? AND product_code = ?
+             AND (? = '' OR UPPER(color_code) = UPPER(?) OR UPPER(color_name) = UPPER(?))
+           ORDER BY stock_quantity DESC
+           LIMIT 4`,
+        )
+        .bind(tenantId, connectionId, productCode, colorCode, colorCode, colorCode)
+        .all<{ barcode: string }>()
+        .catch(() => ({ results: [] as { barcode: string }[] }));
+
+      for (const sku of skuRes.results) {
+        const bc = sku.barcode?.trim();
+        if (!bc) continue;
+        const variant = await tsoftFindVariantByBarcode(sfRow.store_domain, sfRow.api_version, token, bc).catch(
+          () => null,
+        );
+        if (variant?.productId) {
+          return persistDiscovered(variant.productId);
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
 storefrontRoutes.post("/:id/push-model", async (c) => {
   if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
     return c.json({ ok: false, error: { code: "CONFIG_ERROR", message: "DB veya anahtar eksik.", retryable: false } }, 503);
@@ -1069,6 +1298,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
     groupKey?: string;
     flags?: {
       pushActive?: boolean;
+      pushImages?: boolean;
       pushCategories?: boolean;
       pushStockPrices?: boolean;
       pushDealerPrice?: boolean;
@@ -1083,12 +1313,26 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
     return c.json({ ok: false, error: { code: "INVALID_PAYLOAD", message: "connectionId ve groupKey gerekli.", retryable: false } }, 400);
   }
 
+  const altGroupKey = body.groupKey.includes("::")
+    ? body.groupKey.replace("::", "__")
+    : body.groupKey.replace("__", "::");
+  const [parsedProdCode, parsedColorCode] = body.groupKey.includes("::")
+    ? body.groupKey.split("::")
+    : body.groupKey.split("__");
+  const stdLegacyKey = parsedProdCode ? `${parsedProdCode}__STD` : altGroupKey;
+
   const [sfRow, catRow] = await Promise.all([
     c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
       .bind(tenantId, id)
       .first<StorefrontDbRow>(),
-    c.env.DB.prepare(`SELECT * FROM catalog_models WHERE tenant_id = ? AND connection_id = ? AND group_key = ? LIMIT 1`)
-      .bind(tenantId, body.connectionId, body.groupKey)
+    c.env.DB.prepare(
+      `SELECT * FROM catalog_models
+       WHERE tenant_id = ? AND connection_id = ? AND group_key IN (?, ?, ?)
+       ORDER BY CASE WHEN external_product_id IS NOT NULL AND external_product_id != '' THEN 0 ELSE 1 END,
+                CASE WHEN group_key = ? THEN 0 WHEN group_key = ? THEN 1 ELSE 2 END
+       LIMIT 1`,
+    )
+      .bind(tenantId, body.connectionId, body.groupKey, altGroupKey, stdLegacyKey, body.groupKey, altGroupKey)
       .first<{
         custom_title: string;
         description_html: string;
@@ -1097,6 +1341,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         dealer_active: number;
         dealer_group_code: string;
         dealer_price_minor: number;
+        images_json?: string;
         category_ids_json: string;
         primary_category_id: string;
         seo_title: string;
@@ -1110,23 +1355,34 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
   if (!sfRow) {
     return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Mağaza bağlantısı bulunamadı.", retryable: false } }, 404);
   }
-  if (!catRow?.external_product_id) {
-    return c.json(
-      {
-        ok: false,
-        error: {
-          code: "NO_EXTERNAL_ID",
-          message: "Bu model henüz T-Soft ürünüyle eşleşmedi. Önce Mağaza sekmesinden 'Ürün & Görselleri Çek' çalıştırın.",
-          retryable: false,
-        },
-      },
-      422,
-    );
-  }
 
   try {
     const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, sfRow);
-    const externalId = catRow.external_product_id;
+    const externalId = await resolveOrDiscoverExternalProductId(
+      c.env.DB,
+      sfRow,
+      token,
+      c.env.ENCRYPTION_KEY,
+      tenantId,
+      body.connectionId,
+      body.groupKey,
+      parsedProdCode ?? "",
+      parsedColorCode ?? "",
+      catRow?.external_product_id,
+    );
+    if (!catRow || !externalId) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: "NO_EXTERNAL_ID",
+            message: "Bu model henüz T-Soft ürünüyle eşleşmedi. Önce Mağaza sekmesinden 'Ürün & Görselleri Çek' çalıştırın.",
+            retryable: false,
+          },
+        },
+        422,
+      );
+    }
     const actionsApplied: string[] = [];
     const errors: string[] = [];
     let resolvedV1ProductCode: string | undefined;
@@ -1137,6 +1393,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
     let tsoftRelatedStep: StorefrontPushStepResult | null = null;
     let tsoftFiltersStep: StorefrontPushStepResult | null = null;
     let tsoftDealerPriceStep: StorefrontPushStepResult | null = null;
+    let tsoftImagesStep: StorefrontPushStepResult | null = null;
 
     let restV1User = "";
     let restV1Pass = "";
@@ -1149,6 +1406,28 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
       // Ignore credential parse error
     }
 
+    let parsedCatIds: string[] = [];
+    try {
+      parsedCatIds = JSON.parse(catRow.category_ids_json || "[]") as string[];
+    } catch {
+      parsedCatIds = [];
+    }
+    const cleanCatIds = parsedCatIds.map((cid) => String(cid).trim()).filter((cid) => /^\d+$/.test(cid));
+    const rawPrimaryCatId = (catRow.primary_category_id || "").trim();
+    const effectivePrimaryCategoryId =
+      cleanCatIds.length > 0
+        ? (cleanCatIds.includes(rawPrimaryCatId) ? rawPrimaryCatId : (cleanCatIds[0] ?? ""))
+        : (/^\d+$/.test(rawPrimaryCatId) ? rawPrimaryCatId : "");
+    if (effectivePrimaryCategoryId && effectivePrimaryCategoryId !== rawPrimaryCatId) {
+      await c.env.DB.prepare(
+        `UPDATE catalog_models SET primary_category_id = ?, updated_at = ?
+         WHERE tenant_id = ? AND connection_id = ? AND group_key IN (?, ?)`,
+      )
+        .bind(effectivePrimaryCategoryId, new Date().toISOString(), tenantId, body.connectionId, body.groupKey, altGroupKey)
+        .run()
+        .catch(() => null);
+    }
+
     const patchAttrs: Record<string, unknown> = {};
     if (catRow.custom_title) patchAttrs.name = catRow.custom_title;
     if (catRow.seo_title) patchAttrs.seoTitle = catRow.seo_title;
@@ -1157,11 +1436,14 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
     if (body.flags?.pushActive) {
       patchAttrs.visibility = catRow.is_published === 1 ? 1 : 0;
     }
-    if (body.flags?.pushCategories && catRow.primary_category_id && /^\d+$/.test(catRow.primary_category_id)) {
-      patchAttrs.categoryId = Number(catRow.primary_category_id);
+    if (body.flags?.pushCategories && effectivePrimaryCategoryId && /^\d+$/.test(effectivePrimaryCategoryId)) {
+      patchAttrs.categoryId = Number(effectivePrimaryCategoryId);
     }
 
-    let numericRelatedIds: number[] = [];
+    const orderedRelatedIds: number[] = [];
+    const nonSelfRelatedIds: number[] = [];
+    let relatedIncludesSelf = false;
+    const selfNum = Number(externalId);
     if (body.flags?.pushRelated) {
       let rawIds: string[] = [];
       try {
@@ -1170,16 +1452,24 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         rawIds = [];
       }
       const seen = new Set<number>();
-      const selfNum = Number(externalId);
       for (const r of rawIds) {
         const s = String(r).trim();
         if (!/^\d+$/.test(s)) continue;
         const n = Number(s);
-        if (n === selfNum || seen.has(n)) continue;
+        if (seen.has(n)) continue;
         seen.add(n);
-        numericRelatedIds.push(n);
+        orderedRelatedIds.push(n);
+        if (n === selfNum) {
+          relatedIncludesSelf = true;
+        } else {
+          nonSelfRelatedIds.push(n);
+        }
       }
-      patchAttrs.relatedProductIds = numericRelatedIds;
+      // T-Soft Admin API v3 returns HTTP 422 if a product's own ID is in relatedProductIds.
+      // When the list includes self and REST v1 credentials are available, Step 4 writes RelatedProductsBlock1 via REST v1.
+      if (!relatedIncludesSelf || !(restV1User && restV1Pass)) {
+        patchAttrs.relatedProductIds = nonSelfRelatedIds;
+      }
     }
 
     if (body.flags?.pushStockPrices) {
@@ -1196,27 +1486,31 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
       }
     }
 
+    const pushedRelatedViaV3 = body.flags?.pushRelated === true && patchAttrs.relatedProductIds !== undefined;
+
     // 1. T-Soft v3 core product PATCH (name, SEO, slug, visibility, primaryCategory, relatedProductIds, stock/prices)
     if (Object.keys(patchAttrs).length > 0) {
       try {
         await tsoftPatchProduct(sfRow.store_domain, sfRow.api_version, token, externalId, patchAttrs);
-        const msg = body.flags?.pushRelated
+        const msg = pushedRelatedViaV3
           ? "Ürün bilgileri, SEO & ilişkili ürünler güncellendi"
           : "Ürün bilgileri, SEO & durum güncellendi";
         actionsApplied.push(msg);
         tsoftProductStep = { ok: true, message: msg, response: { externalProductId: externalId, sentFields: Object.keys(patchAttrs) } };
-        if (body.flags?.pushRelated) {
+        if (pushedRelatedViaV3) {
           tsoftRelatedStep = {
             ok: true,
-            message: `${numericRelatedIds.length} ilişkili ürün güncellendi`,
-            response: { relatedProductIds: numericRelatedIds },
+            message: relatedIncludesSelf
+              ? `${nonSelfRelatedIds.length} ilişkili ürün v3 ile güncellendi (ana ürünün eklenmesi için REST v1 bilgileri gerekir)`
+              : `${nonSelfRelatedIds.length} ilişkili ürün güncellendi`,
+            response: { relatedProductIds: nonSelfRelatedIds },
           };
         }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : "Ürün PATCH hatası";
         errors.push(`Ürün Bilgileri: ${errMsg}`);
         tsoftProductStep = { ok: false, error: errMsg, response: { sentFields: Object.keys(patchAttrs) } };
-        if (body.flags?.pushRelated) {
+        if (pushedRelatedViaV3) {
           tsoftRelatedStep = { ok: false, error: errMsg };
         }
       }
@@ -1269,13 +1563,6 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
 
     // 3. Categories sync (REST v1 addCategory / removeCategory / DefaultCategoryCode, automatic v3 batch fallback)
     if (body.flags?.pushCategories) {
-      let catIds: string[] = [];
-      try {
-        catIds = JSON.parse(catRow.category_ids_json || "[]") as string[];
-      } catch {
-        catIds = [];
-      }
-      const cleanCatIds = catIds.filter((cid: string) => /^\d+$/.test(cid));
       try {
         if (restV1User && restV1Pass) {
           const catSync = await tsoftV1SyncProductCategories({
@@ -1284,7 +1571,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
             password: restV1Pass,
             externalProductId: externalId,
             ...(resolvedV1ProductCode ? { productCode: resolvedV1ProductCode } : {}),
-            primaryCategoryId: catRow.primary_category_id || cleanCatIds[0] || "",
+            primaryCategoryId: effectivePrimaryCategoryId,
             categoryIds: cleanCatIds,
           });
 
@@ -1381,16 +1668,83 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
       }
     }
 
-    // 4. Cross-relate related products (if enabled)
-    if (body.flags?.pushRelated && body.flags?.crossRelate && numericRelatedIds.length > 0) {
+    // 4. Related products (REST v1 when self-referencing) & Cross-relate
+    if (body.flags?.pushRelated && relatedIncludesSelf && restV1User && restV1Pass) {
+      try {
+        const idStrings = orderedRelatedIds.map((n) => String(n));
+        const codeMap = await tsoftResolveProductCodesByIds(sfRow.store_domain, sfRow.api_version, token, idStrings);
+        const selfCode = codeMap.get(externalId) || resolvedV1ProductCode || "";
+        if (selfCode && !codeMap.has(externalId)) {
+          codeMap.set(externalId, selfCode);
+        }
+        const orderedCodes: string[] = [];
+        const seenCodes = new Set<string>();
+        for (const idStr of idStrings) {
+          const code = codeMap.get(idStr)?.trim();
+          if (!code || seenCodes.has(code)) continue;
+          seenCodes.add(code);
+          orderedCodes.push(code);
+        }
+
+        if (!selfCode || orderedCodes.length === 0) {
+          throw new Error("İlişkili ürünlerin T-Soft web servis kodları çözümlenemedi.");
+        }
+
+        const v1Updates: Array<{ productCode: string; relatedProductCodes: readonly string[] }> = [
+          { productCode: selfCode, relatedProductCodes: orderedCodes },
+        ];
+        if (body.flags?.crossRelate) {
+          for (const siblingCode of orderedCodes) {
+            if (siblingCode === selfCode) continue;
+            v1Updates.push({
+              productCode: siblingCode,
+              relatedProductCodes: [siblingCode, ...orderedCodes.filter((c) => c !== siblingCode)],
+            });
+          }
+        }
+
+        const v1Rel = await tsoftV1UpdateRelatedProducts({
+          storeDomain: sfRow.store_domain,
+          username: restV1User,
+          password: restV1Pass,
+          updates: v1Updates,
+        });
+        if (!v1Rel.ok) {
+          throw new Error(v1Rel.errorMsg || "REST v1 ilişkili ürün güncellemesi başarısız.");
+        }
+        const msg = body.flags?.crossRelate
+          ? `${orderedCodes.length} ilişkili ürün (ana ürün dahil) güncellendi & çapraz bağlandı`
+          : `${orderedCodes.length} ilişkili ürün (ana ürün dahil) güncellendi`;
+        actionsApplied.push(msg);
+        tsoftRelatedStep = {
+          ok: true,
+          message: msg,
+          response: {
+            mode: "rest-v1-related-block1",
+            relatedProductIds: orderedRelatedIds,
+            relatedProductCodes: orderedCodes,
+            crossRelated: Boolean(body.flags?.crossRelate),
+            updatedProducts: v1Rel.updatedCount,
+          },
+        };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : "İlişkili ürün güncelleme hatası";
+        errors.push(`İlişkili Ürünler: ${errMsg}`);
+        tsoftRelatedStep = {
+          ok: false,
+          error: errMsg,
+          response: { relatedProductIds: orderedRelatedIds, crossRelated: false },
+        };
+      }
+    } else if (body.flags?.pushRelated && body.flags?.crossRelate && nonSelfRelatedIds.length > 0) {
       try {
         await tsoftCrossRelateProduct(sfRow.store_domain, sfRow.api_version, token, externalId, "related");
         const msg = "İlişkili ürünler çapraz (karşılıklı) bağlandı";
         actionsApplied.push(msg);
         tsoftRelatedStep = {
           ok: true,
-          message: `${numericRelatedIds.length} ilişkili ürün güncellendi & çapraz bağlandı`,
-          response: { relatedProductIds: numericRelatedIds, crossRelated: true },
+          message: `${nonSelfRelatedIds.length} ilişkili ürün güncellendi & çapraz bağlandı`,
+          response: { relatedProductIds: nonSelfRelatedIds, crossRelated: true },
         };
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : "Çapraz ilişkilendirme hatası";
@@ -1398,7 +1752,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         tsoftRelatedStep = {
           ok: false,
           error: errMsg,
-          response: { relatedProductIds: numericRelatedIds, crossRelated: false },
+          response: { relatedProductIds: nonSelfRelatedIds, crossRelated: false },
         };
       }
     }
@@ -1578,6 +1932,255 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
       }
     }
 
+    // 7. Product images upload, deletion & sort order sync (T-Soft v3 /catalog/product-images)
+    if (body.flags?.pushImages) {
+      let rawDesiredImages: CatalogImageItem[] = [];
+      try {
+        rawDesiredImages = JSON.parse(catRow.images_json || "[]") as CatalogImageItem[];
+      } catch {
+        rawDesiredImages = [];
+      }
+      const desiredImages = rawDesiredImages.filter((img) => Boolean(img?.url?.trim()));
+      try {
+        const liveFetch = await tsoftFetchProductImagesDetailed(
+          sfRow.store_domain,
+          sfRow.api_version,
+          token,
+          externalId,
+        );
+        const liveImages = liveFetch.images;
+        const liveById = new Map<string, CatalogImageItem>();
+        const liveNumericList: CatalogImageItem[] = [];
+        for (const li of liveImages) {
+          if (/^\d+$/.test(li.id)) {
+            liveById.set(li.id, li);
+            liveNumericList.push(li);
+          }
+        }
+
+        // 1-to-1 matching so deleting one copy of a duplicate image deletes its extra live ID
+        const keepLiveIds = new Set<string>();
+        const desiredMatchedLiveId: Array<string | null> = desiredImages.map(() => null);
+        // Pass 1: exact numeric ID match
+        for (let i = 0; i < desiredImages.length; i += 1) {
+          const img = desiredImages[i]!;
+          if (img.url.startsWith("data:")) continue;
+          if (/^\d+$/.test(img.id) && liveById.has(img.id) && !keepLiveIds.has(img.id)) {
+            keepLiveIds.add(img.id);
+            desiredMatchedLiveId[i] = img.id;
+          }
+        }
+        // Pass 2: normalized URL/filename match against remaining unused live IDs
+        for (let i = 0; i < desiredImages.length; i += 1) {
+          if (desiredMatchedLiveId[i]) continue;
+          const img = desiredImages[i]!;
+          if (img.url.startsWith("data:")) continue;
+          const key = normalizeImageCompareKey(img.url);
+          if (!key) continue;
+          const found = liveNumericList.find(
+            (li) => !keepLiveIds.has(li.id) && normalizeImageCompareKey(li.url) === key,
+          );
+          if (found) {
+            keepLiveIds.add(found.id);
+            desiredMatchedLiveId[i] = found.id;
+          }
+        }
+
+        let deletedCount = 0;
+        const deletedIds: string[] = [];
+        let uploadedCount = 0;
+        let skippedDuplicateCount = 0;
+        let skippedBrokenCount = 0;
+        const imgErrors: string[] = [];
+
+        for (const [liveId] of liveById) {
+          if (!keepLiveIds.has(liveId)) {
+            try {
+              await tsoftDeleteProductImage(sfRow.store_domain, sfRow.api_version, token, liveId);
+              deletedCount += 1;
+              deletedIds.push(liveId);
+            } catch (delErr) {
+              imgErrors.push(`Silme #${liveId}: ${delErr instanceof Error ? delErr.message : "hata"}`);
+            }
+          }
+        }
+
+        const finalOrderedIds: number[] = [];
+        for (let idx = 0; idx < desiredImages.length; idx += 1) {
+          const img = desiredImages[idx];
+          if (!img || !img.url?.trim()) continue;
+          const matchedId = desiredMatchedLiveId[idx];
+          if (matchedId) {
+            finalOrderedIds.push(Number(matchedId));
+            continue;
+          }
+          if (!img.url.trim().startsWith("data:") && isPlaceholderImageUrl(img.url)) {
+            skippedBrokenCount += 1;
+            continue;
+          }
+          try {
+            const uploaded = await tsoftUploadProductImage(
+              sfRow.store_domain,
+              sfRow.api_version,
+              token,
+              externalId,
+              img.url,
+              idx + 1,
+            );
+            uploadedCount += 1;
+            if (/^\d+$/.test(uploaded.id)) {
+              finalOrderedIds.push(Number(uploaded.id));
+            }
+          } catch (upErr) {
+            const rawErr = upErr instanceof Error ? upErr.message : "yüklenemedi";
+            const lowerErr = rawErr.toLocaleLowerCase("tr");
+            const isDeadExternalUrl =
+              !img.url.trim().startsWith("data:") &&
+              (lowerErr.includes("http 404") || lowerErr.includes("http 410"));
+            if (
+              lowerErr.includes("daha önce yüklenmiş") ||
+              lowerErr.includes("already uploaded") ||
+              lowerErr.includes("already exists")
+            ) {
+              skippedDuplicateCount += 1;
+            } else if (isDeadExternalUrl) {
+              skippedBrokenCount += 1;
+            } else {
+              imgErrors.push(`Görsel #${idx + 1}: ${rawErr}`);
+            }
+          }
+        }
+
+        // Guard: if v3 returned 0 live images yet T-Soft rejected uploads as already uploaded, report it clearly
+        if (liveImages.length === 0 && skippedDuplicateCount > 0 && deletedCount === 0 && uploadedCount === 0) {
+          const diag = liveFetch.errors.length > 0 ? ` (${liveFetch.errors[0]})` : "";
+          imgErrors.push(`T-Soft v3 canlı görsel listesi alınamadı${diag}; silme/sıralama yapılamadı.`);
+        }
+
+        let sorted = false;
+        if (finalOrderedIds.length > 1) {
+          sorted = await tsoftSortProductImages(sfRow.store_domain, sfRow.api_version, token, finalOrderedIds);
+        }
+
+        const refreshedFetch = await tsoftFetchProductImagesDetailed(
+          sfRow.store_domain,
+          sfRow.api_version,
+          token,
+          externalId,
+        );
+        const refreshedRaw = refreshedFetch.images;
+        const refreshedWithUrls = refreshedRaw.filter((img) => Boolean(img.url));
+        let refreshedImages: CatalogImageItem[] =
+          refreshedWithUrls.length > 0
+            ? Array.from(await tsoftResolveReachableImageUrls(sfRow.store_domain, refreshedWithUrls))
+            : [];
+
+        // Always prefer REST v1 working CDN URLs merged with v3 numeric IDs (same as live-product)
+        if (restV1User && restV1Pass) {
+          const v1After = await tsoftV1FetchProductExtras(
+            sfRow.store_domain,
+            restV1User,
+            restV1Pass,
+            externalId,
+            resolvedV1ProductCode,
+          ).catch(() => ({ categoryIds: [], images: [] } as TSoftV1ProductExtras));
+          const v1Imgs = (v1After.images ?? []).filter((img) => Boolean(img.url));
+          if (v1Imgs.length > 0) {
+            const usedIds = new Set<string>();
+            const v3Nums = refreshedRaw.filter((i) => /^\d+$/.test(i.id));
+            refreshedImages = v1Imgs.map((img, idx) => {
+              const key = normalizeImageCompareKey(img.url);
+              let matchedId = key
+                ? v3Nums.find((cImg) => !usedIds.has(cImg.id) && normalizeImageCompareKey(cImg.url) === key)?.id
+                : undefined;
+              if (!matchedId && v3Nums.length === v1Imgs.length && v3Nums[idx] && !usedIds.has(v3Nums[idx]!.id)) {
+                matchedId = v3Nums[idx]!.id;
+              }
+              if (!matchedId) {
+                const nextUnused = v3Nums.find((cImg) => !usedIds.has(cImg.id));
+                if (nextUnused) matchedId = nextUnused.id;
+              }
+              if (matchedId) usedIds.add(matchedId);
+              return { ...img, id: matchedId ?? img.id };
+            });
+          }
+        }
+
+        const safeToPersistImages = refreshedImages.length > 0 || (desiredImages.length === 0 && imgErrors.length === 0);
+        if (safeToPersistImages) {
+          await c.env.DB.prepare(
+            `UPDATE catalog_models SET images_json = ?, updated_at = ?
+             WHERE tenant_id = ? AND connection_id = ? AND group_key IN (?, ?)`,
+          )
+            .bind(
+              JSON.stringify(refreshedImages),
+              new Date().toISOString(),
+              tenantId,
+              body.connectionId,
+              body.groupKey,
+              altGroupKey,
+            )
+            .run()
+            .catch(() => null);
+        }
+
+        if (imgErrors.length > 0 && uploadedCount === 0 && deletedCount === 0) {
+          const errMsg = imgErrors.slice(0, 3).join(" | ");
+          errors.push(`Görseller: ${errMsg}`);
+          tsoftImagesStep = {
+            ok: false,
+            error: errMsg,
+            response: {
+              liveSource: liveFetch.source,
+              liveBeforeCount: liveImages.length,
+              liveErrors: liveFetch.errors,
+              uploadedCount,
+              deletedCount,
+              deletedIds,
+              skippedDuplicateCount,
+              skippedBrokenCount,
+              imgErrors,
+            },
+          };
+        } else {
+          const parts: string[] = [];
+          if (uploadedCount > 0) parts.push(`${uploadedCount} yüklendi`);
+          if (deletedCount > 0) parts.push(`${deletedCount} silindi`);
+          if (skippedBrokenCount > 0) parts.push(`${skippedBrokenCount} kırık URL temizlendi`);
+          if (sorted) parts.push("sıra güncellendi");
+          const msg =
+            parts.length > 0
+              ? `Görseller eşitlendi (${parts.join(", ")})`
+              : `Görseller güncel (${refreshedImages.length} görsel)`;
+          actionsApplied.push(msg);
+          if (imgErrors.length > 0) {
+            errors.push(`Görseller (kısmi): ${imgErrors.slice(0, 2).join(" | ")}`);
+          }
+          tsoftImagesStep = {
+            ok: imgErrors.length === 0,
+            message: msg,
+            ...(imgErrors.length > 0 ? { error: imgErrors.join(" | ") } : {}),
+            response: {
+              liveSource: liveFetch.source,
+              liveBeforeCount: liveImages.length,
+              uploadedCount,
+              deletedCount,
+              deletedIds,
+              skippedDuplicateCount,
+              skippedBrokenCount,
+              sorted,
+              liveCount: refreshedImages.length,
+              ...(safeToPersistImages ? { images: refreshedImages } : {}),
+            },
+          };
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : "Görsel gönderim hatası";
+        errors.push(`Görseller: ${errMsg}`);
+        tsoftImagesStep = { ok: false, error: errMsg };
+      }
+    }
+
     const allSucceeded = errors.length === 0;
     const result: StorefrontPushModelResult = {
       pushed: actionsApplied.length > 0,
@@ -1596,6 +2199,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         tsoftRelated: tsoftRelatedStep,
         tsoftFilters: tsoftFiltersStep,
         tsoftDealerPrice: tsoftDealerPriceStep,
+        tsoftImages: tsoftImagesStep,
       },
     };
     return c.json({ ok: true, data: result });
@@ -1623,13 +2227,28 @@ storefrontRoutes.post("/:id/toggle-dealer", async (c) => {
     return c.json({ ok: false, error: { code: "INVALID_PAYLOAD", message: "connectionId, groupKey ve dealerActive gerekli.", retryable: false } }, 400);
   }
 
+  const altGroupKey = body.groupKey.includes("::")
+    ? body.groupKey.replace("::", "__")
+    : body.groupKey.replace("__", "::");
+  const [parsedProdCode, parsedColorCode] = body.groupKey.includes("::")
+    ? body.groupKey.split("::")
+    : body.groupKey.split("__");
+  const stdLegacyKey = parsedProdCode ? `${parsedProdCode}__STD` : altGroupKey;
+
   const [sfRow, catRow] = await Promise.all([
     c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
       .bind(tenantId, id)
       .first<StorefrontDbRow>(),
-    c.env.DB.prepare(`SELECT * FROM catalog_models WHERE tenant_id = ? AND connection_id = ? AND group_key = ? LIMIT 1`)
-      .bind(tenantId, body.connectionId, body.groupKey)
+    c.env.DB.prepare(
+      `SELECT * FROM catalog_models
+       WHERE tenant_id = ? AND connection_id = ? AND group_key IN (?, ?, ?)
+       ORDER BY CASE WHEN external_product_id IS NOT NULL AND external_product_id != '' THEN 0 ELSE 1 END,
+                CASE WHEN group_key = ? THEN 0 WHEN group_key = ? THEN 1 ELSE 2 END
+       LIMIT 1`,
+    )
+      .bind(tenantId, body.connectionId, body.groupKey, altGroupKey, stdLegacyKey, body.groupKey, altGroupKey)
       .first<{
+        group_key: string;
         dealer_active: number;
         dealer_group_code: string;
         dealer_price_minor: number;
@@ -1640,7 +2259,22 @@ storefrontRoutes.post("/:id/toggle-dealer", async (c) => {
   if (!sfRow) {
     return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Mağaza bağlantısı bulunamadı.", retryable: false } }, 404);
   }
-  if (!catRow?.external_product_id) {
+
+  const prefetchedToken = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, sfRow).catch(() => "");
+  const resolvedExternalId = await resolveOrDiscoverExternalProductId(
+    c.env.DB,
+    sfRow,
+    prefetchedToken,
+    c.env.ENCRYPTION_KEY,
+    tenantId,
+    body.connectionId,
+    body.groupKey,
+    parsedProdCode ?? "",
+    parsedColorCode ?? "",
+    catRow?.external_product_id,
+  );
+
+  if (!resolvedExternalId) {
     return c.json(
       {
         ok: false,
@@ -1655,7 +2289,7 @@ storefrontRoutes.post("/:id/toggle-dealer", async (c) => {
   }
 
   const sfGroupsMeta = parseCustomerGroupsBlob(sfRow.customer_groups_json);
-  const groupCode = (body.dealerGroupId || catRow.dealer_group_code || sfGroupsMeta.defaultDealerGroupId || "").replace(/\D/g, "");
+  const groupCode = (body.dealerGroupId || catRow?.dealer_group_code || sfGroupsMeta.defaultDealerGroupId || "").replace(/\D/g, "");
   if (!groupCode) {
     return c.json(
       {
@@ -1673,7 +2307,7 @@ storefrontRoutes.post("/:id/toggle-dealer", async (c) => {
   const effectivePriceMinor =
     typeof body.dealerPriceMinor === "number" && body.dealerPriceMinor > 0
       ? Math.round(body.dealerPriceMinor)
-      : catRow.dealer_price_minor;
+      : (catRow?.dealer_price_minor ?? 0);
 
   if (body.dealerActive && effectivePriceMinor <= 0) {
     return c.json(
@@ -1692,7 +2326,7 @@ storefrontRoutes.post("/:id/toggle-dealer", async (c) => {
   const effectiveActive = body.dealerActive && effectivePriceMinor > 0;
 
   try {
-    const externalId = catRow.external_product_id;
+    const externalId = resolvedExternalId;
     const groupId = Number(groupCode);
     let restV1User = "";
     let restV1Pass = "";
@@ -1759,7 +2393,7 @@ storefrontRoutes.post("/:id/toggle-dealer", async (c) => {
            dealer_group_code = ?,
            dealer_price_minor = CASE WHEN ? > 0 THEN ? ELSE dealer_price_minor END,
            updated_at = ?
-       WHERE tenant_id = ? AND connection_id = ? AND group_key = ?`,
+       WHERE tenant_id = ? AND connection_id = ? AND group_key IN (?, ?)`,
     )
       .bind(
         effectiveActive ? 1 : 0,
@@ -1770,6 +2404,7 @@ storefrontRoutes.post("/:id/toggle-dealer", async (c) => {
         tenantId,
         body.connectionId,
         body.groupKey,
+        altGroupKey,
       )
       .run();
 
@@ -1808,13 +2443,28 @@ storefrontRoutes.post("/:id/toggle-active", async (c) => {
     );
   }
 
+  const altGroupKey = body.groupKey.includes("::")
+    ? body.groupKey.replace("::", "__")
+    : body.groupKey.replace("__", "::");
+  const [parsedProdCode, parsedColorCode] = body.groupKey.includes("::")
+    ? body.groupKey.split("::")
+    : body.groupKey.split("__");
+  const stdLegacyKey = parsedProdCode ? `${parsedProdCode}__STD` : altGroupKey;
+
   const [sfRow, catRow] = await Promise.all([
     c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
       .bind(tenantId, id)
       .first<StorefrontDbRow>(),
-    c.env.DB.prepare(`SELECT is_published, external_product_id FROM catalog_models WHERE tenant_id = ? AND connection_id = ? AND group_key = ? LIMIT 1`)
-      .bind(tenantId, body.connectionId, body.groupKey)
+    c.env.DB.prepare(
+      `SELECT group_key, is_published, external_product_id FROM catalog_models
+       WHERE tenant_id = ? AND connection_id = ? AND group_key IN (?, ?, ?)
+       ORDER BY CASE WHEN external_product_id IS NOT NULL AND external_product_id != '' THEN 0 ELSE 1 END,
+                CASE WHEN group_key = ? THEN 0 WHEN group_key = ? THEN 1 ELSE 2 END
+       LIMIT 1`,
+    )
+      .bind(tenantId, body.connectionId, body.groupKey, altGroupKey, stdLegacyKey, body.groupKey, altGroupKey)
       .first<{
+        group_key: string;
         is_published: number;
         external_product_id?: string;
       }>(),
@@ -1823,25 +2473,36 @@ storefrontRoutes.post("/:id/toggle-active", async (c) => {
   if (!sfRow) {
     return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Mağaza bağlantısı bulunamadı.", retryable: false } }, 404);
   }
-  if (!catRow?.external_product_id) {
-    return c.json(
-      {
-        ok: false,
-        error: {
-          code: "NO_EXTERNAL_ID",
-          message: "Bu ürün henüz T-Soft ile eşleşmemiş. Önce Mağaza sekmesinden 'Ürün & Görselleri Çek' çalıştırın.",
-          retryable: false,
-        },
-      },
-      422,
-    );
-  }
 
   const nextPublished = body.isPublished;
-  const externalId = catRow.external_product_id;
 
   try {
     const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, sfRow);
+    const externalId = await resolveOrDiscoverExternalProductId(
+      c.env.DB,
+      sfRow,
+      token,
+      c.env.ENCRYPTION_KEY,
+      tenantId,
+      body.connectionId,
+      body.groupKey,
+      parsedProdCode ?? "",
+      parsedColorCode ?? "",
+      catRow?.external_product_id,
+    );
+    if (!externalId) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: "NO_EXTERNAL_ID",
+            message: "Bu ürün henüz T-Soft ile eşleşmemiş. Önce Mağaza sekmesinden 'Ürün & Görselleri Çek' çalıştırın.",
+            retryable: false,
+          },
+        },
+        422,
+      );
+    }
     await tsoftPatchProduct(sfRow.store_domain, sfRow.api_version, token, externalId, {
       visibility: nextPublished ? 1 : 0,
     });
@@ -1852,9 +2513,9 @@ storefrontRoutes.post("/:id/toggle-active", async (c) => {
        SET is_published = ?,
            external_synced_at = ?,
            updated_at = ?
-       WHERE tenant_id = ? AND connection_id = ? AND group_key = ?`,
+       WHERE tenant_id = ? AND connection_id = ? AND group_key IN (?, ?)`,
     )
-      .bind(nextPublished ? 1 : 0, nowIso, nowIso, tenantId, body.connectionId, body.groupKey)
+      .bind(nextPublished ? 1 : 0, nowIso, nowIso, tenantId, body.connectionId, body.groupKey, altGroupKey)
       .run();
 
     return c.json({

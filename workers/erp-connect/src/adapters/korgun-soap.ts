@@ -605,25 +605,80 @@ function todayIstanbulIso(): string {
   }
 }
 
+function normTrUpper(raw: string): string {
+  return raw
+    .trim()
+    .replace(/İ/g, "I")
+    .replace(/ı/g, "I")
+    .replace(/Ş/g, "S")
+    .replace(/ş/g, "S")
+    .replace(/Ğ/g, "G")
+    .replace(/ğ/g, "G")
+    .replace(/Ü/g, "U")
+    .replace(/ü/g, "U")
+    .replace(/Ö/g, "O")
+    .replace(/ö/g, "O")
+    .replace(/Ç/g, "C")
+    .replace(/ç/g, "C")
+    .toUpperCase();
+}
+
+function isOutboundMovementRow(
+  row: Readonly<Record<string, string>>,
+  primaryLocNorm: string,
+  fromLocationToQuery: boolean,
+): boolean {
+  const movementType = normTrUpper(
+    pickField(row, ["Konum", "konum", "HareketTipi", "IslemTuru", "FisTipi", "Tip", "Tur", "BelgeTipi"]),
+  );
+  if (
+    movementType &&
+    (movementType.includes("SATIS") || movementType.includes("CIKIS") || movementType.includes("PERAKENDE")) &&
+    !movementType.includes("ALIS") &&
+    !movementType.includes("GIRIS")
+  ) {
+    return true;
+  }
+  if (!fromLocationToQuery && primaryLocNorm) {
+    const locTo = normTrUpper(
+      pickField(row, ["LocationTo", "LokasyonTo", "HedefLokasyon", "GirisLokasyon", "Lokasyon2", "AlanLokasyon"]),
+    );
+    const locFrom = normTrUpper(
+      pickField(row, ["LocationFrom", "LokasyonFrom", "KaynakLokasyon", "CikisLokasyon", "Lokasyon1", "VerenLokasyon"]),
+    );
+    if (locTo && locTo !== primaryLocNorm) return true;
+    if (!locTo && locFrom && locFrom === primaryLocNorm) return true;
+  }
+  return false;
+}
+
+export interface KorgunLastMovementsResult {
+  readonly movements: ReadonlyMap<string, string>;
+  readonly debug: string;
+}
+
 /**
- * Queries ERP SOAP retail (`GetPerakende`), internal transfer (`GetDahili` inbound + outbound),
- * and color/size lookup (`GetStokRnkBdn`) in parallel using WSDL-typed parameters and DD.MM.YYYY
- * date windows to compute the latest movement date (YYYY-MM-DD) for each variant barcode.
+ * Queries ERP SOAP inbound internal transfer (`GetDahili` — "Alış İrsaliye Dahili", representing
+ * stock entries) and color/size lookup (`GetStokRnkBdn`) in parallel using WSDL-typed parameters
+ * to compute the latest stock-entry date (YYYY-MM-DD) for each variant barcode.
  */
 export async function fetchKorgunLastMovementsByProduct(
   secrets: KorgunConnectionSecrets,
   config: KorgunAdapterConfig,
   input: ProductMovementQuery,
-): Promise<ReadonlyMap<string, string>> {
+): Promise<KorgunLastMovementsResult> {
   const result = new Map<string, string>();
   const rawProductCode = input.productCode.trim();
-  if (!rawProductCode || input.variants.length === 0) return result;
+  if (!rawProductCode || input.variants.length === 0) {
+    return { movements: result, debug: "empty_input" };
+  }
 
   const dashIdx = rawProductCode.indexOf("-");
   const baseSkod = dashIdx > 0 ? rawProductCode.slice(0, dashIdx).trim() : rawProductCode;
   const suffixColor = dashIdx > 0 ? rawProductCode.slice(dashIdx + 1).trim() : "";
-  const targetColor = (input.colorCode.trim() || suffixColor).toUpperCase();
+  const targetColor = normTrUpper(input.colorCode.trim() || suffixColor);
   const primaryLoc = config.locations[0]?.trim() ?? "";
+  const primaryLocNorm = normTrUpper(primaryLoc);
 
   const scanYears = Math.max(1, Math.min(5, input.scanYears ?? 2));
   const toIso = todayIstanbulIso();
@@ -634,41 +689,74 @@ export async function fetchKorgunLastMovementsByProduct(
   let wsdl = "";
   try {
     wsdl = await fetchWsdlRaw(secrets, 10000);
-  } catch {
-    return result;
+  } catch (err) {
+    return { movements: result, debug: `wsdl_err:${err instanceof Error ? err.message : String(err)}` };
   }
 
-  const perakendeParams = buildTypedSoapOpParams(wsdl, "GetPerakende", {
-    Location: primaryLoc,
+  // Discover relevant WSDL operations for diagnostics
+  const wsdlOps: string[] = [];
+  const opRe = /<(?:[a-z0-9]+:)?element\b[^>]*\bname="([^"]+)"/gi;
+  let opMatch: RegExpExecArray | null;
+  while ((opMatch = opRe.exec(wsdl)) !== null) {
+    const opName = opMatch[1] ?? "";
+    if (
+      opName &&
+      !opName.endsWith("Response") &&
+      /(?:dahili|alis|irs|hareket|ekstre|giris|fatura|sevk)/i.test(opName) &&
+      !wsdlOps.includes(opName)
+    ) {
+      wsdlOps.push(opName);
+    }
+  }
+
+  // Inspect GetDahili WSDL schema so we pass the exact dispatch/invoice date & location parameter names
+  const dahiliSchema = parseOpTypedSchemaFromWsdl(wsdl, "GetDahili") ?? [];
+  const schemaParamNames = dahiliSchema.map((p) => p.name);
+  const findParam = (re: RegExp): string | undefined => schemaParamNames.find((n) => re.test(n));
+
+  const locToParam = findParam(/^(locationto|lokasyonto|hedeflokasyon|girislokasyon|lokasyon2)$/i) ?? "LocationTo";
+  const irsDate1Param = findParam(/irs.*tar.*1/i);
+  const irsDate2Param = findParam(/irs.*tar.*2/i);
+  const fatDate1Param = findParam(/fat.*tar.*1/i) ?? "FatTarih1";
+  const fatDate2Param = findParam(/fat.*tar.*2/i) ?? "FatTarih2";
+  const genericDate1Param = !irsDate1Param ? findParam(/^tarih1$/i) : undefined;
+  const genericDate2Param = !irsDate2Param ? findParam(/^tarih2$/i) : undefined;
+
+  const baseDahiliValues: Record<string, string> = {
+    [locToParam]: primaryLoc,
     skod1: baseSkod,
     skod2: baseSkod,
-    SatTarih1: fromErpDate,
-    SatTarih2: toErpDate,
-  });
-  const dahiliInParams = buildTypedSoapOpParams(wsdl, "GetDahili", {
-    LocationTo: primaryLoc,
-    skod1: baseSkod,
-    skod2: baseSkod,
-    FatTarih1: fromErpDate,
-    FatTarih2: toErpDate,
-  });
-  const dahiliOutParams = buildTypedSoapOpParams(wsdl, "GetDahili", {
-    LocationFrom: primaryLoc,
-    skod1: baseSkod,
-    skod2: baseSkod,
-    FatTarih1: fromErpDate,
-    FatTarih2: toErpDate,
-  });
+  };
+
+  // Query 1: Dispatch-date window (IrsTarih1/2 or Tarih1/2 if present, otherwise no date filter)
+  const dahiliIrsValues: Record<string, string> = { ...baseDahiliValues };
+  if (irsDate1Param && irsDate2Param) {
+    dahiliIrsValues[irsDate1Param] = fromErpDate;
+    dahiliIrsValues[irsDate2Param] = toErpDate;
+  } else if (genericDate1Param && genericDate2Param) {
+    dahiliIrsValues[genericDate1Param] = fromErpDate;
+    dahiliIrsValues[genericDate2Param] = toErpDate;
+  }
+
+  const dahiliFatValues: Record<string, string> = {
+    ...baseDahiliValues,
+    [fatDate1Param]: fromErpDate,
+    [fatDate2Param]: toErpDate,
+  };
+
+  const dahiliFatParams = buildTypedSoapOpParams(wsdl, "GetDahili", dahiliFatValues);
   const rnkBdnParams = buildTypedSoapOpParams(wsdl, "GetStokRnkBdn", {
     stokkodu: baseSkod,
   });
 
-  const [perakendeRes, dahiliInRes, dahiliOutRes, rnkBdnRes] = await Promise.allSettled([
-    invokeRawSoapOperation(secrets, config.soapNamespace, "GetPerakende", perakendeParams, 15000),
-    invokeRawSoapOperation(secrets, config.soapNamespace, "GetDahili", dahiliInParams, 15000),
-    invokeRawSoapOperation(secrets, config.soapNamespace, "GetDahili", dahiliOutParams, 15000),
+  const [dahiliFatRes, rnkBdnRes] = await Promise.allSettled([
+    invokeRawSoapOperation(secrets, config.soapNamespace, "GetDahili", dahiliFatParams, 15000),
     invokeRawSoapOperation(secrets, config.soapNamespace, "GetStokRnkBdn", rnkBdnParams, 10000),
   ]);
+
+  const fatRows = dahiliFatRes.status === "fulfilled" ? dahiliFatRes.value : [];
+  const fromLocationToQuery = true;
+  const dahiliRows: ReadonlyArray<Record<string, string>> = fatRows;
 
   const sizeNameByCode = new Map<string, string>();
   if (rnkBdnRes.status === "fulfilled") {
@@ -700,35 +788,55 @@ export async function fetchKorgunLastMovementsByProduct(
     }
   };
 
-  if (perakendeRes.status === "fulfilled") {
-    for (const row of perakendeRes.value) {
-      const rowColor = pickField(row, ["RKOD", "rkod", "XKod", "xkod"]).toUpperCase();
-      if (targetColor && rowColor && rowColor !== targetColor) continue;
-      const bk = pickField(row, ["BedKod", "bedkod", "YKod", "ykod"]);
-      const rowBarcode = pickField(row, ["Barkod", "BARKOD", "Barcode"]);
-      if (!bk && !rowBarcode) continue;
-      const rawDate = pickField(row, ["SatTar", "kay_SevkTar", "insDT"]);
-      const isoDate = normalizeMovementDate(rawDate);
-      if (isoDate) {
-        recordSizeDate(bk, isoDate, rowBarcode || undefined);
-      }
-    }
-  }
+  const normColorCode = (raw: string): string => {
+    const c = normTrUpper(raw);
+    return /^0+\d+$/.test(c) ? String(Number(c)) : c;
+  };
+  const targetColorNorm = normColorCode(targetColor);
+  let modelLatestDate: string | null = null;
 
-  const dahiliRows = [
-    ...(dahiliInRes.status === "fulfilled" ? dahiliInRes.value : []),
-    ...(dahiliOutRes.status === "fulfilled" ? dahiliOutRes.value : []),
-  ];
   for (const row of dahiliRows) {
-    const rowColor = pickField(row, ["RKOD", "rkod", "XKod", "xkod"]).toUpperCase();
-    if (targetColor && rowColor && rowColor !== targetColor) continue;
-    const bk = pickField(row, ["BedKod", "bedkod", "YKod", "ykod"]);
-    const rowBarcode = pickField(row, ["Barkod", "BARKOD", "Barcode"]);
-    if (!bk && !rowBarcode) continue;
-    const rawDate = pickField(row, ["irsaliyetar", "fattar", "insDT"]);
+    if (isOutboundMovementRow(row, primaryLocNorm, fromLocationToQuery)) continue;
+    const rawDate = pickField(row, [
+      "irsaliyetar",
+      "IrsaliyeTar",
+      "IrsTarih",
+      "IrsaliyeTarihi",
+      "HareketTarihi",
+      "FisTarihi",
+      "Tarih",
+      "fattar",
+      "FatTar",
+      "FaturaTarihi",
+      "BelgeTarihi",
+      "insDT",
+      "KayitTarihi",
+    ]);
     const isoDate = normalizeMovementDate(rawDate);
-    if (isoDate) {
+    if (!isoDate || isoDate < fromIso) continue;
+
+    const rowColor = normColorCode(
+      pickField(row, ["RKOD", "rkod", "XKod", "xkod", "RnkKod", "rnkkod", "RenkKod", "Renk", "har_Rkod"]),
+    );
+    if (targetColorNorm && rowColor && rowColor !== targetColorNorm) continue;
+
+    const bk = pickField(row, [
+      "BedKod",
+      "bedkod",
+      "YKod",
+      "ykod",
+      "BdnKod",
+      "bdnkod",
+      "BedenKod",
+      "Beden",
+      "har_BedKod",
+    ]);
+    const rowBarcode = pickField(row, ["Barkod", "BARKOD", "Barcode", "har_Barkod"]);
+    if (bk || rowBarcode) {
       recordSizeDate(bk, isoDate, rowBarcode || undefined);
+    } else {
+      // GetDahili returns model-level header rows (no BedKod/Barkod/RKOD) — keep latest inbound date
+      modelLatestDate = pickLaterDate(modelLatestDate, isoDate);
     }
   }
 
@@ -740,12 +848,17 @@ export async function fetchKorgunLastMovementsByProduct(
     const kCode = normSizeKey(variant.sizeCode);
     if (kName) best = pickLaterDate(best, bySizeKey.get(kName) ?? null);
     if (kCode) best = pickLaterDate(best, bySizeKey.get(kCode) ?? null);
+    if (!best && modelLatestDate) {
+      best = modelLatestDate;
+    }
     if (best) {
       result.set(bc, best);
     }
   }
 
-  return result;
+  const debug = `fat=${fatRows.length} modelDate=${modelLatestDate ?? "none"}`;
+
+  return { movements: result, debug };
 }
 
 /**

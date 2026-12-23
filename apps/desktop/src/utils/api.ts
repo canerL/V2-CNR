@@ -739,6 +739,7 @@ export async function apiConnectPushStorefrontModel(
     readonly groupKey: string;
     readonly flags: {
       readonly pushActive?: boolean;
+      readonly pushImages?: boolean;
       readonly pushCategories?: boolean;
       readonly pushStockPrices?: boolean;
       readonly pushDealerPrice?: boolean;

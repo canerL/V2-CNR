@@ -87,6 +87,22 @@ function formatLogSource(source: ErpSyncLogRow["triggerSource"]): string {
   }
 }
 
+function formatModelDisplayCode(input: {
+  readonly productCode?: string | null | undefined;
+  readonly colorCode?: string | null | undefined;
+  readonly externalProductCode?: string | null | undefined;
+}): string {
+  const ext = input.externalProductCode?.trim();
+  if (ext) return ext;
+  const base = input.productCode?.trim() ?? "";
+  const color = input.colorCode?.trim() ?? "";
+  if (!base) return "-";
+  if (color && color.toUpperCase() !== "STD" && !base.endsWith(`-${color}`)) {
+    return `${base}-${color}`;
+  }
+  return base;
+}
+
 interface FormattedMovement {
   readonly primary: string;
   readonly secondary: string;
@@ -99,16 +115,16 @@ function formatLastMovement(
 ): FormattedMovement {
   if (!isoDate) {
     return {
-      primary: "2+ yıldır hareket yok",
-      secondary: "ERP hareketi yok",
+      primary: "2+ yıldır stok girişi yok",
+      secondary: "Alış İrsaliye Dahili yok",
       isStale: true,
     };
   }
   const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoDate.trim());
   if (!match) {
     return {
-      primary: "2+ yıldır hareket yok",
-      secondary: "ERP hareketi yok",
+      primary: "2+ yıldır stok girişi yok",
+      secondary: "Alış İrsaliye Dahili yok",
       isStale: true,
     };
   }
@@ -118,8 +134,8 @@ function formatLastMovement(
   const dt = new Date(Date.UTC(year, month - 1, day));
   if (Number.isNaN(dt.getTime())) {
     return {
-      primary: "2+ yıldır hareket yok",
-      secondary: "ERP hareketi yok",
+      primary: "2+ yıldır stok girişi yok",
+      secondary: "Alış İrsaliye Dahili yok",
       isStale: true,
     };
   }
@@ -129,8 +145,8 @@ function formatLastMovement(
   const diffDays = Math.max(0, Math.round((todayUtc - dt.getTime()) / 86_400_000));
   if (diffDays >= 730) {
     return {
-      primary: "2+ yıldır hareket yok",
-      secondary: "ERP hareketi yok",
+      primary: "2+ yıldır stok girişi yok",
+      secondary: "Alış İrsaliye Dahili yok",
       isStale: true,
     };
   }
@@ -151,7 +167,7 @@ function formatLastMovement(
     relText = "1 yıl önce";
   }
 
-  const sourceLabel = source === "storefront" ? "Mağaza Stok" : "ERP Hareket";
+  const sourceLabel = source === "storefront" ? "Mağaza Stok" : "Alış İrsaliye Dahili";
   return {
     primary: `${dd}.${mm}.${year}`,
     secondary: `${relText} · ${sourceLabel}`,
@@ -1571,7 +1587,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                               {isOpen ? "▾" : "▸"}
                             </td>
                             <td>
-                              <strong>{model.productCode || "-"}</strong>
+                              <strong>{formatModelDisplayCode(model)}</strong>
                               <div style={{ fontSize: "12px", opacity: 0.8 }}>{displayTitle}</div>
                               {model.primaryCategoryName && (
                                 <div style={{ fontSize: "11px", color: "var(--accent)" }}>
@@ -1716,7 +1732,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                                       <th>Beden</th>
                                       <th>Barkod</th>
                                       <th>Stok</th>
-                                      <th>Son Hareket</th>
+                                      <th>Son Hareket ( Stok )</th>
                                       <th>Site (Liste / Satış)</th>
                                       <th>Pazaryeri (Liste / Satış)</th>
                                       <th>Bayi</th>
@@ -1726,8 +1742,8 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                                   <tbody>
                                     {model.variants.map((v) => {
                                       const fetchedMove = variantMovements[v.barcode];
-                                      const moveIso = v.lastMovementAt ?? fetchedMove?.lastMovementAt ?? null;
-                                      const moveSource = v.lastMovementSource ?? fetchedMove?.source ?? null;
+                                      const moveIso = fetchedMove !== undefined ? fetchedMove.lastMovementAt : (v.lastMovementAt ?? null);
+                                      const moveSource = fetchedMove !== undefined ? fetchedMove.source : (v.lastMovementSource ?? null);
                                       const isMoveLoading =
                                         !moveIso && fetchedMove === undefined && Boolean(loadingMovementsByGroup[model.groupKey]);
                                       const formattedMove = formatLastMovement(moveIso, moveSource);
@@ -1813,7 +1829,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                         <code>{item.barcode}</code>
                       </td>
                       <td>
-                        <strong>{item.productCode || "-"}</strong>
+                        <strong>{formatModelDisplayCode(item)}</strong>
                         <div style={{ fontSize: "12px", opacity: 0.75 }}>{item.productName || "-"}</div>
                       </td>
                       <td>
@@ -1890,7 +1906,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                     <tr key={`${m.connectionId}_${m.barcode}`}>
                       <td><code>{m.barcode}</code></td>
                       <td>
-                        <strong>{m.productCode}</strong> — {m.productName}
+                        <strong>{formatModelDisplayCode(m)}</strong> — {m.productName}
                       </td>
                       <td>{m.colorName || m.colorCode} / {m.sizeName || m.sizeCode}</td>
                       <td><strong>{m.stockQuantity}</strong></td>

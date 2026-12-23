@@ -1158,6 +1158,75 @@ async function resolveV1ProductCodeAndLiveCategories(
   };
 }
 
+export async function tsoftV1FindProductByCode(
+  storeDomain: string,
+  username: string,
+  password: string,
+  productCode: string,
+  colorCode?: string,
+): Promise<{ id: string; productCode: string; visibility: boolean } | null> {
+  const user = username.trim();
+  const pass = password.trim();
+  const base = productCode.trim();
+  const color = (colorCode ?? "").trim();
+  if (!user || !pass || !base) return null;
+
+  const hasColor = Boolean(color && color.toUpperCase() !== "STD");
+  const candidates = hasColor
+    ? [`${base}-${color}`, `${base}_${color}`, `${base}${color}`]
+    : [base];
+
+  const attemptLookup = async (
+    authToken: string,
+  ): Promise<{ tokenExpired?: boolean; match?: { id: string; productCode: string; visibility: boolean } }> => {
+    for (const cand of candidates) {
+      const queries: Array<{ path: string; params: Record<string, string> }> = [
+        { path: `product/getProductByCode/${encodeURIComponent(cand)}`, params: { token: authToken } },
+        { path: "product/get", params: { token: authToken, limit: "5", f: `ProductCode|${cand}|equal` } },
+        { path: "product/getProducts", params: { token: authToken, limit: "5", ProductCode: cand } },
+      ];
+      for (const q of queries) {
+        const res = await tsoftV1Post(storeDomain, q.path, q.params);
+        if (!res) continue;
+        if (res.success === false) {
+          const msg = extractTsoftV1Message(res);
+          if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
+            return { tokenExpired: true };
+          }
+          continue;
+        }
+        const items = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
+        for (const item of items) {
+          const rec = asRecord(item);
+          if (!rec) continue;
+          const pid = normalizeNumericId(rec.ProductId ?? rec.Id ?? rec.id);
+          if (!pid) continue;
+          const wsCode = String(rec.ProductCode ?? rec.WsProductCode ?? cand).trim();
+          const isActRaw = rec.IsActive ?? rec.Active ?? rec.Visibility;
+          const visibility =
+            isActRaw === undefined || isActRaw === null
+              ? true
+              : String(isActRaw) !== "0" && String(isActRaw).toLowerCase() !== "false";
+          return { match: { id: pid, productCode: wsCode, visibility } };
+        }
+      }
+    }
+    return {};
+  };
+
+  try {
+    let token = await tsoftV1Login(storeDomain, user, pass, false);
+    let res = await attemptLookup(token);
+    if (res.tokenExpired) {
+      token = await tsoftV1Login(storeDomain, user, pass, true);
+      res = await attemptLookup(token);
+    }
+    return res.match ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function resolveV1CategoryCodeMap(
   storeDomain: string,
   user: string,
@@ -1389,6 +1458,8 @@ export async function tsoftV1SyncProductCategories(params: {
 
   const rawResponses: Record<string, unknown> = {
     productCode,
+    livePrimaryCategoryId: resolved.livePrimaryCategoryId,
+    desiredPrimaryCategoryId: primaryId,
     liveCategories: resolved.liveCategoryIds,
     desiredCategories: Array.from(desiredSet),
   };
@@ -1621,5 +1692,75 @@ export async function tsoftV1SyncProductFilters(params: {
     failedDeleteGroupIds,
     ...(errors.length > 0 ? { errorMsg: errors.join(" | ") } : {}),
     rawResponse: rawResponses,
+  };
+}
+
+/**
+ * Updates `RelatedProductsBlock1` (pipe-separated WS product codes) via T-Soft REST v1 `product/updateProducts`.
+ * Supports including the product's own code (e.g. placing the main product first at #1) and batch cross-relating.
+ */
+export async function tsoftV1UpdateRelatedProducts(params: {
+  readonly storeDomain: string;
+  readonly username: string;
+  readonly password: string;
+  readonly updates: readonly {
+    readonly productCode: string;
+    readonly relatedProductCodes: readonly string[];
+  }[];
+}): Promise<{
+  readonly ok: boolean;
+  readonly updatedCount: number;
+  readonly errorMsg?: string;
+  readonly rawResponse?: unknown;
+}> {
+  const user = params.username.trim();
+  const pass = params.password.trim();
+  if (!user || !pass) {
+    return { ok: false, updatedCount: 0, errorMsg: "T-Soft REST v1 kullanıcı adı veya şifresi tanımlı değil." };
+  }
+  const rows = params.updates
+    .map((u) => ({
+      ProductCode: u.productCode.trim(),
+      RelatedProductsBlock1: u.relatedProductCodes
+        .map((c) => c.trim())
+        .filter((c) => c.length > 0)
+        .join("|"),
+    }))
+    .filter((r) => r.ProductCode.length > 0);
+
+  if (rows.length === 0) {
+    return { ok: false, updatedCount: 0, errorMsg: "Güncellenecek ilişkili ürün kodu bulunamadı." };
+  }
+
+  let token = await tsoftV1Login(params.storeDomain, user, pass);
+  let res = await tsoftV1Post(params.storeDomain, "product/updateProducts", {
+    token,
+    data: JSON.stringify(rows),
+  });
+  if (res?.success === false) {
+    const msg = extractTsoftV1Message(res);
+    if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
+      token = await tsoftV1Login(params.storeDomain, user, pass, true);
+      res = await tsoftV1Post(params.storeDomain, "product/updateProducts", {
+        token,
+        data: JSON.stringify(rows),
+      });
+    }
+  }
+
+  if (!res || res.success === false) {
+    const errMsg = res ? extractTsoftV1Message(res) : "Boş yanıt";
+    return {
+      ok: false,
+      updatedCount: 0,
+      errorMsg: `T-Soft REST v1 ilişkili ürün güncelleme hatası: ${errMsg}`,
+      rawResponse: res,
+    };
+  }
+
+  return {
+    ok: true,
+    updatedCount: rows.length,
+    rawResponse: res,
   };
 }

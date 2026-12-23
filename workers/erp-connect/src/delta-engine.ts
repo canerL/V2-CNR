@@ -253,11 +253,12 @@ export async function runErpConnectionSync(
         vatRateBps,
       ].join("|");
       const payloadHash = await sha256Hex(hashInput);
-      const stockChanged = prev !== undefined && prev.stock_quantity !== row.stockQuantity;
-      const effectiveLastMovementAt =
-        row.lastMovementAt ?? (stockChanged ? todayIso : (prev?.last_movement_at ?? null));
-      const effectiveLastMovementSource =
-        row.lastMovementAt || stockChanged ? "erp" : (prev?.last_movement_source ?? null);
+      // When stock increases, clear cached stock-in date so the next open fetches the exact Alış İrsaliye Dahili date from ERP
+      const stockIncreased = prev !== undefined && row.stockQuantity > prev.stock_quantity;
+      const hasStockInCache =
+        !stockIncreased && prev?.last_movement_source === "erp_stock_in_v2" && Boolean(prev.last_movement_at);
+      const effectiveLastMovementAt = hasStockInCache ? prev!.last_movement_at : null;
+      const effectiveLastMovementSource = hasStockInCache ? "erp_stock_in_v2" : null;
 
       if (!prev || prev.payload_hash !== payloadHash) {
         changedRows += 1;
@@ -348,16 +349,6 @@ export async function runErpConnectionSync(
               nowIso,
             ),
         );
-      } else if (row.lastMovementAt && row.lastMovementAt !== prev.last_movement_at) {
-        writeStatements.push(
-          db
-            .prepare(
-              `UPDATE erp_sku_state
-               SET last_movement_at = ?, last_movement_source = 'erp', updated_at = ?
-               WHERE tenant_id = ? AND connection_id = ? AND barcode = ?`,
-            )
-            .bind(row.lastMovementAt, nowIso, tenantId, connectionId, row.barcode),
-        );
       }
     }
 
@@ -385,11 +376,10 @@ export async function runErpConnectionSync(
             db
               .prepare(
                 `UPDATE erp_sku_state
-                 SET stock_quantity = 0, payload_hash = ?, last_synced_at = ?,
-                     last_movement_at = ?, last_movement_source = 'erp', updated_at = ?
+                 SET stock_quantity = 0, payload_hash = ?, last_synced_at = ?, updated_at = ?
                  WHERE tenant_id = ? AND connection_id = ? AND barcode = ?`,
               )
-              .bind(zeroHash, nowIso, todayIso, nowIso, tenantId, connectionId, barcode),
+              .bind(zeroHash, nowIso, nowIso, tenantId, connectionId, barcode),
           );
 
           writeStatements.push(

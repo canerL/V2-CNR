@@ -641,9 +641,11 @@ app.get("/internal/models", async (c) => {
     conditions.push("stock_quantity > 0");
   }
   if (q) {
-    conditions.push("(barcode LIKE ? OR product_code LIKE ? OR product_name LIKE ? OR color_name LIKE ? OR color_code LIKE ?)");
+    conditions.push(
+      "(barcode LIKE ? OR product_code LIKE ? OR (product_code || '-' || color_code) LIKE ? OR product_name LIKE ? OR color_name LIKE ? OR color_code LIKE ?)",
+    );
     const pattern = `%${q}%`;
-    binds.push(pattern, pattern, pattern, pattern, pattern);
+    binds.push(pattern, pattern, pattern, pattern, pattern, pattern);
   }
 
   await ensureLastMovementColumns(c.env.DB);
@@ -716,8 +718,8 @@ app.get("/internal/models", async (c) => {
       marketplaceSaleMinor: r.marketplace_sale_minor,
       dealerMinor: r.dealer_minor,
       lastSyncedAt: r.last_synced_at,
-      lastMovementAt: r.last_movement_at ?? null,
-      lastMovementSource: r.last_movement_source ?? null,
+      lastMovementAt: r.last_movement_source === "erp_stock_in_v2" ? (r.last_movement_at ?? null) : null,
+      lastMovementSource: r.last_movement_source === "erp_stock_in_v2" ? "erp_stock_in" : null,
     };
 
     const existing = groups.get(key);
@@ -785,6 +787,7 @@ app.get("/internal/models", async (c) => {
     }
   >();
   const categoryNameMap = new Map<string, string>();
+  let allModels: ErpGroupedModelRow[] = [];
 
   try {
     const [catRows, overrideRows] = await Promise.all([
@@ -799,15 +802,19 @@ app.get("/internal/models", async (c) => {
         .bind(tenantId, connectionId)
         .all<{
           group_key: string;
+          product_code?: string;
+          color_code?: string;
           custom_title: string;
           is_published: number;
           dealer_active: number;
+          dealer_price_minor?: number;
           images_json: string;
           category_ids_json: string;
           primary_category_id: string;
           external_product_id?: string;
           external_product_code?: string;
           seo_slug?: string;
+          updated_at?: string;
         }>(),
     ]);
 
@@ -839,50 +846,139 @@ app.get("/internal/models", async (c) => {
         seoSlug: ov.seo_slug ?? "",
       });
     }
+
+    // Keep full catalog_models rows available for 0-stock storefront models when onlyInStock is off
+    const matchedCatalogKeys = new Set<string>();
+    const erpModels: ErpGroupedModelRow[] = Array.from(groups.entries()).map(([groupKey, g]) => {
+      g.variants.sort(sortSize);
+      const legacyKey = `${g.productCode}__${g.colorCode || "STD"}`;
+      matchedCatalogKeys.add(groupKey);
+      matchedCatalogKeys.add(legacyKey);
+      const ov = catalogMap.get(groupKey) ?? catalogMap.get(legacyKey);
+      const images = ov?.images ?? [];
+      const coverImg = images.find((img) => img.isCover) ?? images[0];
+      const primaryCatName = ov?.primaryCategoryId ? categoryNameMap.get(ov.primaryCategoryId) : undefined;
+
+      return {
+        groupKey,
+        connectionId: g.connectionId,
+        productCode: g.productCode,
+        productName: g.productName,
+        colorCode: g.colorCode,
+        colorName: g.colorName,
+        totalStock: g.totalStock,
+        variantCount: g.variants.length,
+        inStockVariantCount: g.inStockVariantCount,
+        siteListMinor: g.siteListMinor,
+        siteSaleMinor: g.siteSaleMinor,
+        marketplaceListMinor: g.marketplaceListMinor,
+        marketplaceSaleMinor: g.marketplaceSaleMinor,
+        dealerMinor: g.dealerMinor,
+        vatRateBps: g.vatRateBps,
+        currency: g.currency,
+        lastSyncedAt: g.lastSyncedAt,
+        variants: g.variants,
+        ...(ov?.customTitle ? { customTitle: ov.customTitle } : {}),
+        hasImages: images.length > 0,
+        imageCount: images.length,
+        ...(coverImg?.url ? { coverImageUrl: coverImg.url } : {}),
+        isPublished: ov ? ov.isPublished : g.totalStock > 0,
+        dealerActive: g.dealerMinor > 0 ? (ov ? ov.dealerActive : false) : false,
+        ...(primaryCatName ? { primaryCategoryName: primaryCatName } : {}),
+        categoryCount: ov?.categoryIds.length ?? 0,
+        ...(ov?.externalProductId ? { externalProductId: ov.externalProductId } : {}),
+        ...(ov?.externalProductCode ? { externalProductCode: ov.externalProductCode } : {}),
+        ...(ov?.seoSlug ? { seoSlug: ov.seoSlug } : {}),
+      };
+    });
+
+    if (!onlyInStock) {
+      const qLower = q.toLocaleLowerCase("tr");
+      for (const ovRow of overrideRows.results) {
+        if (matchedCatalogKeys.has(ovRow.group_key)) continue;
+        const ov = catalogMap.get(ovRow.group_key);
+        if (!ov) continue;
+        const pCode = (ovRow.product_code ?? "").trim() || ovRow.group_key.split("::")[0] || ovRow.group_key;
+        const cCode = (ovRow.color_code ?? "").trim() || ovRow.group_key.split("::")[1] || "STD";
+        const extCode = ov.externalProductCode || (cCode && cCode !== "STD" ? `${pCode}-${cCode}` : pCode);
+        if (qLower) {
+          const haystack = `${pCode} ${cCode} ${extCode} ${ov.customTitle} ${ovRow.group_key}`.toLocaleLowerCase("tr");
+          if (!haystack.includes(qLower)) continue;
+        }
+        const coverImg = ov.images.find((img) => img.isCover) ?? ov.images[0];
+        const primaryCatName = ov.primaryCategoryId ? categoryNameMap.get(ov.primaryCategoryId) : undefined;
+        const dealerMinor = Number(ovRow.dealer_price_minor ?? 0);
+        erpModels.push({
+          groupKey: ovRow.group_key,
+          connectionId,
+          productCode: pCode,
+          productName: ov.customTitle || extCode,
+          colorCode: cCode,
+          colorName: "",
+          totalStock: 0,
+          variantCount: 0,
+          inStockVariantCount: 0,
+          siteListMinor: 0,
+          siteSaleMinor: 0,
+          marketplaceListMinor: 0,
+          marketplaceSaleMinor: 0,
+          dealerMinor,
+          vatRateBps: 0,
+          currency: "TRY",
+          lastSyncedAt: ovRow.updated_at ?? "",
+          variants: [],
+          ...(ov.customTitle ? { customTitle: ov.customTitle } : {}),
+          hasImages: ov.images.length > 0,
+          imageCount: ov.images.length,
+          ...(coverImg?.url ? { coverImageUrl: coverImg.url } : {}),
+          isPublished: ov.isPublished,
+          dealerActive: dealerMinor > 0 ? ov.dealerActive : false,
+          ...(primaryCatName ? { primaryCategoryName: primaryCatName } : {}),
+          categoryCount: ov.categoryIds.length,
+          ...(ov.externalProductId ? { externalProductId: ov.externalProductId } : {}),
+          ...(ov.externalProductCode ? { externalProductCode: ov.externalProductCode } : {}),
+          ...(ov.seoSlug ? { seoSlug: ov.seoSlug } : {}),
+        });
+      }
+      erpModels.sort((a, b) => {
+        const pCmp = a.productCode.localeCompare(b.productCode, "tr");
+        if (pCmp !== 0) return pCmp;
+        return a.colorCode.localeCompare(b.colorCode, "tr");
+      });
+    }
+
+    allModels = erpModels;
   } catch {
     // Migration 0005 not yet applied; proceed with ERP-only defaults
+    allModels = Array.from(groups.entries()).map(([groupKey, g]) => {
+      g.variants.sort(sortSize);
+      return {
+        groupKey,
+        connectionId: g.connectionId,
+        productCode: g.productCode,
+        productName: g.productName,
+        colorCode: g.colorCode,
+        colorName: g.colorName,
+        totalStock: g.totalStock,
+        variantCount: g.variants.length,
+        inStockVariantCount: g.inStockVariantCount,
+        siteListMinor: g.siteListMinor,
+        siteSaleMinor: g.siteSaleMinor,
+        marketplaceListMinor: g.marketplaceListMinor,
+        marketplaceSaleMinor: g.marketplaceSaleMinor,
+        dealerMinor: g.dealerMinor,
+        vatRateBps: g.vatRateBps,
+        currency: g.currency,
+        lastSyncedAt: g.lastSyncedAt,
+        variants: g.variants,
+        hasImages: false,
+        imageCount: 0,
+        isPublished: g.totalStock > 0,
+        dealerActive: false,
+        categoryCount: 0,
+      };
+    });
   }
-
-  let allModels: ErpGroupedModelRow[] = Array.from(groups.entries()).map(([groupKey, g]) => {
-    g.variants.sort(sortSize);
-    const legacyKey = `${g.productCode}__${g.colorCode || "STD"}`;
-    const ov = catalogMap.get(groupKey) ?? catalogMap.get(legacyKey);
-    const images = ov?.images ?? [];
-    const coverImg = images.find((img) => img.isCover) ?? images[0];
-    const primaryCatName = ov?.primaryCategoryId ? categoryNameMap.get(ov.primaryCategoryId) : undefined;
-
-    return {
-      groupKey,
-      connectionId: g.connectionId,
-      productCode: g.productCode,
-      productName: g.productName,
-      colorCode: g.colorCode,
-      colorName: g.colorName,
-      totalStock: g.totalStock,
-      variantCount: g.variants.length,
-      inStockVariantCount: g.inStockVariantCount,
-      siteListMinor: g.siteListMinor,
-      siteSaleMinor: g.siteSaleMinor,
-      marketplaceListMinor: g.marketplaceListMinor,
-      marketplaceSaleMinor: g.marketplaceSaleMinor,
-      dealerMinor: g.dealerMinor,
-      vatRateBps: g.vatRateBps,
-      currency: g.currency,
-      lastSyncedAt: g.lastSyncedAt,
-      variants: g.variants,
-      ...(ov?.customTitle ? { customTitle: ov.customTitle } : {}),
-      hasImages: images.length > 0,
-      imageCount: images.length,
-      ...(coverImg?.url ? { coverImageUrl: coverImg.url } : {}),
-      isPublished: ov ? ov.isPublished : g.totalStock > 0,
-      dealerActive: g.dealerMinor > 0 ? (ov ? ov.dealerActive : false) : false,
-      ...(primaryCatName ? { primaryCategoryName: primaryCatName } : {}),
-      categoryCount: ov?.categoryIds.length ?? 0,
-      ...(ov?.externalProductId ? { externalProductId: ov.externalProductId } : {}),
-      ...(ov?.externalProductCode ? { externalProductCode: ov.externalProductCode } : {}),
-      ...(ov?.seoSlug ? { seoSlug: ov.seoSlug } : {}),
-    };
-  });
 
   if (statusFilter === "active") {
     allModels = allModels.filter((m) => m.isPublished);
@@ -969,7 +1065,10 @@ app.post("/internal/models/last-movements", async (c) => {
     }
   >();
   const cachedStorefrontFallback = new Map<string, string>();
-  const resolvedMap = new Map<string, { lastMovementAt: string | null; source: "erp" | "storefront" | "none" }>();
+  const resolvedMap = new Map<
+    string,
+    { lastMovementAt: string | null; source: "erp_stock_in" | "erp" | "storefront" | "none"; debug?: string | undefined }
+  >();
 
   for (const row of cachedRes.results) {
     skuRowByBarcode.set(row.barcode, {
@@ -979,8 +1078,8 @@ app.post("/internal/models/last-movements", async (c) => {
       sizeName: (row.size_name ?? "").trim(),
     });
     if (row.last_movement_at) {
-      if (row.last_movement_source === "erp") {
-        resolvedMap.set(row.barcode, { lastMovementAt: row.last_movement_at, source: "erp" });
+      if (row.last_movement_source === "erp_stock_in_v2") {
+        resolvedMap.set(row.barcode, { lastMovementAt: row.last_movement_at, source: "erp_stock_in" });
       } else if (row.last_movement_source === "storefront") {
         cachedStorefrontFallback.set(row.barcode, row.last_movement_at);
       }
@@ -988,9 +1087,10 @@ app.post("/internal/models/last-movements", async (c) => {
   }
 
   let missing = uniqueBarcodes.filter((b) => !resolvedMap.has(b));
-  const newlyDiscovered: Array<{ barcode: string; date: string; source: "erp" | "storefront" }> = [];
+  const newlyDiscovered: Array<{ barcode: string; date: string | null; source: "erp_stock_in" | "storefront" | "none" }> = [];
+  let erpStockInChecked = false;
 
-  // Step 2: Query ERP SOAP movement operations (GetPerakende + GetDahili + GetStokRnkBdn) per (productCode, colorCode)
+  // Step 2: Query ERP SOAP inbound transfer operation (GetDahili LocationTo -> Alış İrsaliye Dahili) per (productCode, colorCode)
   if (missing.length > 0) {
     try {
       const conn = await c.env.DB.prepare(
@@ -1033,32 +1133,42 @@ app.post("/internal/models/last-movements", async (c) => {
         };
 
         for (const grp of Array.from(groups.values()).slice(0, 6)) {
-          const erpMoves = await fetchKorgunLastMovementsByProduct(secrets, adapterCfg, {
+          const erpRes = await fetchKorgunLastMovementsByProduct(secrets, adapterCfg, {
             productCode: grp.productCode,
             colorCode: grp.colorCode,
             variants: grp.variants,
             scanYears: 2,
           });
+          const erpMoves = erpRes.movements;
+          erpStockInChecked = true;
           for (const [barcode, date] of erpMoves.entries()) {
-            resolvedMap.set(barcode, { lastMovementAt: date, source: "erp" });
-            newlyDiscovered.push({ barcode, date, source: "erp" });
+            resolvedMap.set(barcode, { lastMovementAt: date, source: "erp_stock_in" });
+            newlyDiscovered.push({ barcode, date, source: "erp_stock_in" });
+          }
+          // Mark variants without an inbound Alış İrsaliye Dahili in the last 2 years as cleared (no stale sale date)
+          for (const v of grp.variants) {
+            if (!erpMoves.has(v.barcode)) {
+              resolvedMap.set(v.barcode, { lastMovementAt: null, source: "none", debug: erpRes.debug });
+              newlyDiscovered.push({ barcode: v.barcode, date: null, source: "none" });
+            }
           }
         }
       }
     } catch {
       // Best-effort ERP movement probe
     }
-    // Restore any cached storefront fallback for barcodes still unresolved by ERP
-    for (const [bc, sfDate] of cachedStorefrontFallback.entries()) {
-      if (!resolvedMap.has(bc)) {
-        resolvedMap.set(bc, { lastMovementAt: sfDate, source: "storefront" });
+    if (!erpStockInChecked) {
+      for (const [bc, sfDate] of cachedStorefrontFallback.entries()) {
+        if (!resolvedMap.has(bc)) {
+          resolvedMap.set(bc, { lastMovementAt: sfDate, source: "storefront" });
+        }
       }
     }
     missing = uniqueBarcodes.filter((b) => !resolvedMap.has(b));
   }
 
-  // Step 3: Fallback to Storefront REST v1 sub-product StockUpdateDate
-  if (missing.length > 0) {
+  // Step 3: Fallback to Storefront REST v1 sub-product StockUpdateDate only when ERP stock-in was not available
+  if (missing.length > 0 && !erpStockInChecked) {
     try {
       const sfRow = storefrontConnectionId
         ? await c.env.DB.prepare(
@@ -1106,7 +1216,7 @@ app.post("/internal/models/last-movements", async (c) => {
     }
   }
 
-  // Persist newly discovered dates to D1 cache
+  // Persist newly discovered stock-entry dates to D1 cache (v2 invalidates earlier stale delta dates)
   if (newlyDiscovered.length > 0) {
     const nowIso = new Date().toISOString();
     const stmts = newlyDiscovered.map((item) =>
@@ -1114,7 +1224,14 @@ app.post("/internal/models/last-movements", async (c) => {
         `UPDATE erp_sku_state
          SET last_movement_at = ?, last_movement_source = ?, updated_at = ?
          WHERE tenant_id = ? AND connection_id = ? AND barcode = ?`,
-      ).bind(item.date, item.source, nowIso, tenantId, connectionId, item.barcode),
+      ).bind(
+        item.date,
+        item.source === "erp_stock_in" ? "erp_stock_in_v2" : item.source === "none" ? null : item.source,
+        nowIso,
+        tenantId,
+        connectionId,
+        item.barcode,
+      ),
     );
     try {
       await c.env.DB.batch(stmts);
@@ -1129,6 +1246,7 @@ app.post("/internal/models/last-movements", async (c) => {
       barcode,
       lastMovementAt: found?.lastMovementAt ?? null,
       source: found?.source ?? "none",
+      ...(found?.debug ? { debug: found.debug } : {}),
     };
   });
 
@@ -1257,6 +1375,37 @@ app.put("/internal/catalog/model", async (c) => {
 
   const d = parsed.data;
   const nowIso = new Date().toISOString();
+  const legacyKey = d.groupKey.includes("::")
+    ? d.groupKey.replace("::", "__")
+    : d.groupKey.replace("__", "::");
+  const stdLegacyKey = d.productCode ? `${d.productCode}__STD` : legacyKey;
+
+  const existingLink = await c.env.DB.prepare(
+    `SELECT external_product_id, external_product_code, external_synced_at
+     FROM catalog_models
+     WHERE tenant_id = ? AND connection_id = ?
+       AND (group_key IN (?, ?, ?) OR (product_code = ? AND color_code = ?))
+       AND external_product_id IS NOT NULL AND external_product_id != ''
+     ORDER BY CASE WHEN group_key = ? THEN 0 WHEN group_key = ? THEN 1 ELSE 2 END
+     LIMIT 1`,
+  )
+    .bind(
+      tenantId,
+      d.connectionId,
+      d.groupKey,
+      legacyKey,
+      stdLegacyKey,
+      d.productCode,
+      d.colorCode,
+      d.groupKey,
+      legacyKey,
+    )
+    .first<{
+      external_product_id: string | null;
+      external_product_code: string | null;
+      external_synced_at: string | null;
+    }>()
+    .catch(() => null);
 
   await c.env.DB.prepare(
     `INSERT INTO catalog_models (
@@ -1265,8 +1414,10 @@ app.put("/internal/catalog/model", async (c) => {
        dealer_active, dealer_group_code, dealer_price_minor,
        images_json, category_ids_json, primary_category_id,
        seo_title, seo_description, seo_slug,
-       related_codes_json, filters_json, updated_by, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       related_codes_json, filters_json,
+       external_product_id, external_product_code, external_synced_at,
+       updated_by, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(tenant_id, connection_id, group_key) DO UPDATE SET
        product_code = excluded.product_code,
        color_code = excluded.color_code,
@@ -1285,6 +1436,17 @@ app.put("/internal/catalog/model", async (c) => {
        seo_slug = excluded.seo_slug,
        related_codes_json = excluded.related_codes_json,
        filters_json = excluded.filters_json,
+       external_product_id = CASE
+         WHEN catalog_models.external_product_id IS NOT NULL AND catalog_models.external_product_id != ''
+           THEN catalog_models.external_product_id
+         ELSE excluded.external_product_id
+       END,
+       external_product_code = CASE
+         WHEN catalog_models.external_product_code IS NOT NULL AND catalog_models.external_product_code != ''
+           THEN catalog_models.external_product_code
+         ELSE excluded.external_product_code
+       END,
+       external_synced_at = COALESCE(catalog_models.external_synced_at, excluded.external_synced_at),
        updated_by = excluded.updated_by,
        updated_at = excluded.updated_at`,
   )
@@ -1309,6 +1471,9 @@ app.put("/internal/catalog/model", async (c) => {
       d.seoSlug.trim(),
       JSON.stringify(d.relatedCodes),
       JSON.stringify(d.filters),
+      existingLink?.external_product_id ?? "",
+      existingLink?.external_product_code ?? "",
+      existingLink?.external_synced_at ?? null,
       actor,
       nowIso,
     )
@@ -2002,9 +2167,11 @@ app.get("/internal/products", async (c) => {
     conditions.push("stock_quantity > 0");
   }
   if (q) {
-    conditions.push("(barcode LIKE ? OR product_code LIKE ? OR product_name LIKE ? OR color_name LIKE ?)");
+    conditions.push(
+      "(barcode LIKE ? OR product_code LIKE ? OR (product_code || '-' || color_code) LIKE ? OR product_name LIKE ? OR color_name LIKE ? OR color_code LIKE ?)",
+    );
     const pattern = `%${q}%`;
-    binds.push(pattern, pattern, pattern, pattern);
+    binds.push(pattern, pattern, pattern, pattern, pattern, pattern);
   }
 
   await ensureLastMovementColumns(c.env.DB);
@@ -2070,8 +2237,8 @@ app.get("/internal/products", async (c) => {
     payloadHash: r.payload_hash,
     isActive: r.is_active === 1,
     lastSyncedAt: r.last_synced_at,
-    lastMovementAt: r.last_movement_at ?? null,
-    lastMovementSource: r.last_movement_source ?? null,
+    lastMovementAt: r.last_movement_source === "erp_stock_in_v2" ? (r.last_movement_at ?? null) : null,
+    lastMovementSource: r.last_movement_source === "erp_stock_in_v2" ? "erp_stock_in" : null,
   }));
 
   return c.json({ ok: true, data: { items, total: countRow?.cnt ?? items.length } });
@@ -2094,11 +2261,11 @@ app.get("/internal/barcode/:code", async (c) => {
 
   const query = connectionId
     ? c.env.DB.prepare(
-        `SELECT * FROM erp_sku_state WHERE tenant_id = ? AND connection_id = ? AND (barcode = ? OR product_code = ?) LIMIT 25`,
-      ).bind(tenantId, connectionId, code, code)
+        `SELECT * FROM erp_sku_state WHERE tenant_id = ? AND connection_id = ? AND (barcode = ? OR product_code = ? OR (product_code || '-' || color_code) = ?) LIMIT 25`,
+      ).bind(tenantId, connectionId, code, code, code)
     : c.env.DB.prepare(
-        `SELECT * FROM erp_sku_state WHERE tenant_id = ? AND (barcode = ? OR product_code = ?) LIMIT 25`,
-      ).bind(tenantId, code, code);
+        `SELECT * FROM erp_sku_state WHERE tenant_id = ? AND (barcode = ? OR product_code = ? OR (product_code || '-' || color_code) = ?) LIMIT 25`,
+      ).bind(tenantId, code, code, code);
 
   const rows = await query.all<{
     connection_id: string;

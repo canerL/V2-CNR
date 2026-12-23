@@ -140,17 +140,26 @@ function extractImageUrlFromObject(attrs: Record<string, unknown>): string {
   const relKeys = [
     "url",
     "imageUrl",
+    "image_url",
     "image",
+    "img",
     "originalUrl",
     "largeUrl",
     "bigImageUrl",
+    "big",
     "mediumUrl",
+    "medium",
     "smallUrl",
+    "small",
+    "original",
     "imagePath",
+    "image_path",
     "path",
     "src",
     "file",
     "fileName",
+    "filename",
+    "file_name",
   ];
   for (const key of relKeys) {
     const val = attrs[key];
@@ -548,11 +557,11 @@ function parseIncludedImages(
     if (!id) continue;
     const attrs = (inc.attributes ?? {}) as Record<string, unknown>;
     const rawUrl = extractImageUrlFromObject(attrs);
-    if (!rawUrl) continue;
+    if (!rawUrl && !/^\d+$/.test(id)) continue;
     const sortOrder = Number(attrs.sortOrder ?? attrs.order ?? attrs.sequence ?? attrs.listNo ?? 0) || 0;
     map.set(id, {
       id,
-      url: resolveImageUrl(storeDomain, rawUrl),
+      url: rawUrl ? resolveImageUrl(storeDomain, rawUrl) : "",
       sortOrder,
     });
   }
@@ -1048,30 +1057,30 @@ export async function tsoftFetchProductDealerSpecialPrice(
   return {};
 }
 
-export async function tsoftFetchProductImages(
+export interface TsoftFetchProductImagesDetailedResult {
+  images: readonly CatalogImageItem[];
+  source: string;
+  errors: string[];
+}
+
+export async function tsoftFetchProductImagesDetailed(
   storeDomain: string,
   apiVersion: string,
   accessToken: string,
   productId: string,
-): Promise<readonly CatalogImageItem[]> {
-  try {
-    const json = await tsoftGetJson(
-      storeDomain,
-      apiVersion,
-      accessToken,
-      `/catalog/product-images?filter[productId]=${encodeURIComponent(productId)}&page[size]=50`,
-    );
-    const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+): Promise<TsoftFetchProductImagesDetailedResult> {
+  const errors: string[] = [];
+  const parseListItems = (items: Array<Record<string, unknown>>): CatalogImageItem[] => {
     const collected: Array<{ id: string; url: string; sortOrder: number }> = [];
     for (const item of items) {
       const id = String(item.id ?? "").trim();
       const attrs = (item.attributes ?? {}) as Record<string, unknown>;
       const rawUrl = extractImageUrlFromObject(attrs);
-      if (!rawUrl) continue;
+      if (!rawUrl && !/^\d+$/.test(id)) continue;
       const sortOrder = Number(attrs.sortOrder ?? attrs.order ?? attrs.sequence ?? attrs.listNo ?? 0) || 0;
       collected.push({
         id: id || `img_${collected.length}`,
-        url: resolveImageUrl(storeDomain, rawUrl),
+        url: rawUrl ? resolveImageUrl(storeDomain, rawUrl) : "",
         sortOrder,
       });
     }
@@ -1082,9 +1091,248 @@ export async function tsoftFetchProductImages(
       sortOrder: idx,
       isCover: idx === 0,
     }));
-  } catch {
-    return [];
+  };
+
+  const endpoints = [
+    { name: "product-images?filter[productId]&page[size]=50", path: `/catalog/product-images?filter[productId]=${encodeURIComponent(productId)}&page[size]=50` },
+    { name: "product-images?filter[productId]", path: `/catalog/product-images?filter[productId]=${encodeURIComponent(productId)}` },
+  ];
+
+  for (const ep of endpoints) {
+    try {
+      const json = await tsoftGetJson(storeDomain, apiVersion, accessToken, ep.path);
+      const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+      const parsed = parseListItems(items);
+      if (parsed.length > 0) {
+        return { images: parsed, source: ep.name, errors };
+      }
+    } catch (err) {
+      errors.push(`${ep.name}: ${err instanceof Error ? err.message : "hata"}`);
+    }
   }
+
+  // Fallback: /catalog/products/{id}?include=images
+  try {
+    const json = await tsoftGetJson(
+      storeDomain,
+      apiVersion,
+      accessToken,
+      `/catalog/products/${encodeURIComponent(productId)}?include=images`,
+    );
+    const included = Array.isArray(json.included) ? (json.included as Array<Record<string, unknown>>) : [];
+    const includedMap = parseIncludedImages(storeDomain, included);
+    const dataObj = (json.data ?? {}) as Record<string, unknown>;
+    const rels = (dataObj.relationships ?? {}) as Record<string, { data?: unknown }>;
+    const relImages = Array.isArray(rels.images?.data) ? (rels.images.data as Array<Record<string, unknown>>) : [];
+
+    const collected: Array<{ id: string; url: string; sortOrder: number }> = [];
+    const seenIds = new Set<string>();
+    for (let i = 0; i < relImages.length; i += 1) {
+      const refId = String(relImages[i]?.id ?? "").trim();
+      if (!refId || seenIds.has(refId)) continue;
+      seenIds.add(refId);
+      const inc = includedMap.get(refId);
+      collected.push({
+        id: refId,
+        url: inc?.url ?? "",
+        sortOrder: inc?.sortOrder ?? i,
+      });
+    }
+    for (const [incId, inc] of includedMap.entries()) {
+      if (seenIds.has(incId)) continue;
+      seenIds.add(incId);
+      collected.push(inc);
+    }
+    collected.sort((a, b) => a.sortOrder - b.sortOrder);
+    const parsed = collected.map((img, idx) => ({
+      id: img.id,
+      url: img.url,
+      sortOrder: idx,
+      isCover: idx === 0,
+    }));
+    if (parsed.length > 0) {
+      return { images: parsed, source: "products/{id}?include=images", errors };
+    }
+  } catch (err) {
+    errors.push(`products?include=images: ${err instanceof Error ? err.message : "hata"}`);
+  }
+
+  return { images: [], source: "none", errors };
+}
+
+export async function tsoftFetchProductImages(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  productId: string,
+): Promise<readonly CatalogImageItem[]> {
+  const res = await tsoftFetchProductImagesDetailed(storeDomain, apiVersion, accessToken, productId);
+  return res.images;
+}
+
+function decodeImageDataUri(dataUri: string): { bytes: Uint8Array; mime: string; ext: string } | null {
+  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/.exec(dataUri.trim());
+  if (!match) return null;
+  const mime = (match[1] ?? "image/jpeg").toLowerCase();
+  const b64 = (match[2] ?? "").replace(/\s+/g, "");
+  const binStr = atob(b64);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i += 1) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  const ext = mime.includes("png")
+    ? "png"
+    : mime.includes("webp")
+      ? "webp"
+      : mime.includes("gif")
+        ? "gif"
+        : "jpg";
+  return { bytes, mime, ext };
+}
+
+export async function tsoftUploadProductImage(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  productId: string,
+  imageUrlOrDataUri: string,
+  listNo: number,
+): Promise<{ id: string; url: string }> {
+  let bytes: Uint8Array;
+  let mime = "image/jpeg";
+  let ext = "jpg";
+
+  const trimmed = imageUrlOrDataUri.trim();
+  if (trimmed.startsWith("data:image/")) {
+    const decoded = decodeImageDataUri(trimmed);
+    if (!decoded) throw new Error("Geçersiz görsel veri formatı (base64).");
+    bytes = decoded.bytes;
+    mime = decoded.mime;
+    ext = decoded.ext;
+  } else if (/^https?:\/\//i.test(trimmed)) {
+    const domain = normalizeStoreDomain(storeDomain);
+    const dl = await fetch(trimmed, {
+      headers: {
+        Referer: `https://${domain}/`,
+        "User-Agent": "Mozilla/5.0",
+      },
+    });
+    if (!dl.ok) throw new Error(`Görsel indirilemedi (HTTP ${dl.status})`);
+    const ct = (dl.headers.get("content-type") ?? "").toLowerCase();
+    if (ct.includes("png")) {
+      mime = "image/png";
+      ext = "png";
+    } else if (ct.includes("webp")) {
+      mime = "image/webp";
+      ext = "webp";
+    } else if (ct.includes("gif")) {
+      mime = "image/gif";
+      ext = "gif";
+    }
+    bytes = new Uint8Array(await dl.arrayBuffer());
+  } else {
+    throw new Error("Desteklenmeyen görsel kaynağı.");
+  }
+
+  const baseUrl = buildBaseUrl(storeDomain, apiVersion);
+  const form = new FormData();
+  form.append("productId", String(productId));
+  form.append("listNo", String(Math.max(1, listNo)));
+  const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mime });
+  form.append("img1", blob, `product_${productId}_${listNo}.${ext}`);
+
+  const res = await fetch(`${baseUrl}/catalog/product-images/-actions/upload`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: "application/vnd.api+json",
+    },
+    body: form,
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`T-Soft görsel yükleme hatası (${extractJsonApiError(res.status, text)})`);
+  }
+  let parsedId = "";
+  let parsedUrl = "";
+  try {
+    const json = JSON.parse(text) as {
+      data?: Record<string, unknown> | Array<Record<string, unknown>>;
+    };
+    const item = Array.isArray(json.data) ? json.data[0] : json.data;
+    if (item) {
+      parsedId = String(item.id ?? "").trim();
+      const attrs = (item.attributes ?? {}) as Record<string, unknown>;
+      parsedUrl = resolveImageUrl(storeDomain, extractImageUrlFromObject(attrs));
+    }
+  } catch {
+    // Ignore parse error; caller re-fetches image list
+  }
+  return { id: parsedId, url: parsedUrl };
+}
+
+export async function tsoftDeleteProductImage(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  imageId: string,
+): Promise<void> {
+  const baseUrl = buildBaseUrl(storeDomain, apiVersion);
+  const res = await fetch(`${baseUrl}/catalog/product-images/${encodeURIComponent(imageId)}`, {
+    method: "DELETE",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: "application/vnd.api+json",
+    },
+  });
+  if (!res.ok && res.status !== 404) {
+    const text = await res.text();
+    throw new Error(`T-Soft görsel silme hatası (${extractJsonApiError(res.status, text)})`);
+  }
+}
+
+export async function tsoftSortProductImages(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  orderedNumericIds: readonly number[],
+): Promise<boolean> {
+  if (orderedNumericIds.length <= 1) return true;
+  const baseUrl = buildBaseUrl(storeDomain, apiVersion);
+  const res = await fetch(`${baseUrl}/catalog/product-images/-actions/sort`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: "application/vnd.api+json",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ order: orderedNumericIds }),
+  }).catch(() => null);
+  if (res && res.ok) return true;
+
+  // Fallback: PATCH each image's listNo
+  let anyOk = false;
+  for (let i = 0; i < orderedNumericIds.length; i += 1) {
+    const imgId = orderedNumericIds[i];
+    if (imgId === undefined) continue;
+    const pRes = await fetch(`${baseUrl}/catalog/product-images/${imgId}`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/vnd.api+json",
+        "Content-Type": "application/vnd.api+json",
+      },
+      body: JSON.stringify({
+        data: {
+          type: "product-images",
+          id: String(imgId),
+          attributes: { listNo: i + 1 },
+        },
+      }),
+    }).catch(() => null);
+    if (pRes && pRes.ok) anyOk = true;
+  }
+  return anyOk;
 }
 
 export async function tsoftFetchProductRelateds(
@@ -1156,6 +1404,43 @@ export async function tsoftFetchProductRelateds(
   }
 }
 
+export async function tsoftResolveProductCodesByIds(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  productIds: readonly string[],
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  const uniqueIds = Array.from(
+    new Set(productIds.map((id) => String(id).trim()).filter((id) => /^\d+$/.test(id))),
+  );
+  if (uniqueIds.length === 0) return result;
+
+  for (let i = 0; i < uniqueIds.length; i += 50) {
+    const chunk = uniqueIds.slice(i, i + 50);
+    try {
+      const json = await tsoftGetJson(
+        storeDomain,
+        apiVersion,
+        accessToken,
+        `/catalog/products?filter[id]=${encodeURIComponent(chunk.join(","))}&page[size]=50`,
+      );
+      const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+      for (const it of items) {
+        const id = String(it.id ?? "").trim();
+        const attrs = (it.attributes ?? {}) as Record<string, unknown>;
+        const code = String(attrs.wsProductCode ?? attrs.productCode ?? "").trim();
+        if (id && code) {
+          result.set(id, code);
+        }
+      }
+    } catch {
+      // Ignore chunk error and continue with other chunks
+    }
+  }
+  return result;
+}
+
 export async function tsoftSearchProducts(
   storeDomain: string,
   apiVersion: string,
@@ -1179,12 +1464,82 @@ export async function tsoftSearchProducts(
     results.push({
       id,
       name: String(attrs.name ?? `Ürün #${id}`).trim(),
-      productCode: String(attrs.productCode ?? attrs.wsProductCode ?? "").trim(),
+      productCode: String(attrs.productCode ?? attrs.wsProductCode ?? attrs.code ?? "").trim(),
       stock: Number(attrs.stock ?? 0) || 0,
       visibility: attrs.visibility === undefined ? true : Number(attrs.visibility) !== 0,
     });
   }
   return results;
+}
+
+export async function tsoftFindProductByCode(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  productCode: string,
+  colorCode?: string,
+): Promise<{ id: string; productCode: string; visibility: boolean } | null> {
+  const base = productCode.trim();
+  const color = (colorCode ?? "").trim();
+  if (!base) return null;
+
+  const hasColor = Boolean(color && color.toUpperCase() !== "STD");
+  const exactCandidates: string[] = [];
+  if (hasColor) {
+    exactCandidates.push(`${base}-${color}`, `${base}_${color}`, `${base}${color}`);
+  } else {
+    exactCandidates.push(base);
+  }
+  const exactSet = new Set(exactCandidates.map((c) => c.toUpperCase()));
+
+  const paths: string[] = [];
+  for (const cand of exactCandidates.slice(0, 2)) {
+    paths.push(`/catalog/products?filter[productCode]=${encodeURIComponent(cand)}&page[size]=10`);
+    paths.push(`/catalog/products?filter[wsProductCode]=${encodeURIComponent(cand)}&page[size]=10`);
+    paths.push(
+      `/catalog/products?filter[search]=${encodeURIComponent(cand)}&filter[searchFields]=productCode,wsProductCode,catalogCode,barcode&page[size]=20`,
+    );
+  }
+  paths.push(
+    `/catalog/products?filter[search]=${encodeURIComponent(base)}&filter[searchFields]=productCode,wsProductCode,catalogCode&page[size]=50`,
+  );
+
+  for (const path of paths) {
+    try {
+      const json = await tsoftGetJson(storeDomain, apiVersion, accessToken, path);
+      const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+      for (const item of items) {
+        const id = String(item.id ?? "").trim();
+        if (!id) continue;
+        const attrs = (item.attributes ?? {}) as Record<string, unknown>;
+        const wsCode = String(attrs.productCode ?? attrs.wsProductCode ?? attrs.code ?? "").trim();
+        const wsUp = wsCode.toUpperCase();
+        if (wsUp && exactSet.has(wsUp)) {
+          return {
+            id,
+            productCode: wsCode,
+            visibility: attrs.visibility === undefined ? true : Number(attrs.visibility) !== 0,
+          };
+        }
+      }
+      if (!hasColor && items.length === 1) {
+        const only = items[0]!;
+        const id = String(only.id ?? "").trim();
+        if (id) {
+          const attrs = (only.attributes ?? {}) as Record<string, unknown>;
+          return {
+            id,
+            productCode: String(attrs.productCode ?? attrs.wsProductCode ?? attrs.code ?? base).trim(),
+            visibility: attrs.visibility === undefined ? true : Number(attrs.visibility) !== 0,
+          };
+        }
+      }
+    } catch {
+      // Try next query variant
+    }
+  }
+
+  return null;
 }
 
 export async function tsoftCrossRelateProduct(
@@ -1216,19 +1571,29 @@ export async function tsoftFetchFilterGroupsAndOptions(
   accessToken: string,
 ): Promise<readonly StorefrontFilterGroup[]> {
   try {
-    const groupsJson = await tsoftGetJson(
-      storeDomain,
-      apiVersion,
-      accessToken,
-      "/catalog/filter-groups?page[size]=100",
-    );
-    const groupItems = Array.isArray(groupsJson.data) ? (groupsJson.data as Array<Record<string, unknown>>) : [];
+    const groupItems: Array<Record<string, unknown>> = [];
+    let grpPage = 1;
+    let grpLastPage = 1;
+    while (grpPage <= grpLastPage && grpPage <= 5) {
+      const groupsJson = await tsoftGetJson(
+        storeDomain,
+        apiVersion,
+        accessToken,
+        `/catalog/filter-groups?page[size]=100&page[number]=${grpPage}`,
+      );
+      const pageItems = Array.isArray(groupsJson.data) ? (groupsJson.data as Array<Record<string, unknown>>) : [];
+      groupItems.push(...pageItems);
+      const grpMeta = (groupsJson.meta ?? {}) as { page?: { lastPage?: number } };
+      grpLastPage = Math.max(1, Number(grpMeta.page?.lastPage ?? 1));
+      if (pageItems.length === 0) break;
+      grpPage += 1;
+    }
     if (groupItems.length === 0) return [];
 
     const optionsByGroup = new Map<string, StorefrontFilterOption[]>();
     let optPage = 1;
     let optLastPage = 1;
-    while (optPage <= optLastPage && optPage <= 6) {
+    while (optPage <= optLastPage && optPage <= 10) {
       try {
         const optJson = await tsoftGetJson(
           storeDomain,
@@ -1252,6 +1617,7 @@ export async function tsoftFetchFilterGroupsAndOptions(
           list.push({ id, groupId, name });
           optionsByGroup.set(groupId, list);
         }
+        if (optItems.length === 0) break;
         optPage += 1;
       } catch {
         break;
@@ -1264,12 +1630,14 @@ export async function tsoftFetchFilterGroupsAndOptions(
       if (!id) continue;
       const attrs = (item.attributes ?? {}) as Record<string, unknown>;
       const name = String(attrs.name ?? attrs.title ?? `Filtre #${id}`).trim();
-      const rawType = String(attrs.type ?? attrs.inputType ?? "multi").toLowerCase();
-      const inputType: "multi" | "single" | "decimal" = rawType.includes("decimal")
-        ? "decimal"
-        : rawType.includes("single") || rawType === "radio" || rawType === "select"
-          ? "single"
-          : "multi";
+      // T-Soft filter types: 0 = multi, 1 = single, 2 = decimal (or string equivalents)
+      const rawType = String(attrs.type ?? attrs.inputType ?? "multi").trim().toLowerCase();
+      const inputType: "multi" | "single" | "decimal" =
+        rawType === "2" || rawType.includes("decimal") || rawType.includes("numeric")
+          ? "decimal"
+          : rawType === "1" || rawType.includes("single") || rawType === "radio" || rawType === "select"
+            ? "single"
+            : "multi";
       const options = optionsByGroup.get(id) ?? [];
       results.push({ id, name, inputType, options });
     }
