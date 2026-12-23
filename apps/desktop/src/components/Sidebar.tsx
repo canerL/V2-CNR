@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { ReactNode } from "react";
 import type { DepartmentCode } from "@omni-commerce/shared-contracts";
 import type { NavSection, UpdateState } from "../types/ui";
@@ -29,13 +30,24 @@ interface SidebarProps {
   readonly updateState: UpdateState;
   readonly onCheckUpdates: () => void;
   readonly onInstallUpdate: () => void;
+  readonly collapsed: boolean;
+  readonly onToggleCollapse: () => void;
 }
 
-const NAV_ITEMS: ReadonlyArray<{
+interface NavSubItem {
   readonly id: NavSection;
   readonly label: string;
   readonly icon: ReactNode;
-}> = [
+}
+
+interface NavItem {
+  readonly id: DepartmentCode | "platform_tenants";
+  readonly label: string;
+  readonly icon: ReactNode;
+  readonly children?: readonly NavSubItem[];
+}
+
+const NAV_ITEMS: ReadonlyArray<NavItem> = [
   { id: "overview", label: "Genel Bakış", icon: <IconOverview /> },
   { id: "connect", label: "Connect ERP", icon: <IconConnect /> },
   { id: "channels", label: "Kanallar", icon: <IconChannels /> },
@@ -61,7 +73,11 @@ export function Sidebar({
   updateState,
   onCheckUpdates,
   onInstallUpdate,
+  collapsed,
+  onToggleCollapse,
 }: SidebarProps) {
+  const [expandedMenus, setExpandedMenus] = useState<Record<string, boolean>>({});
+
   const visibleItems = NAV_ITEMS.filter((item) =>
     item.id === "platform_tenants"
       ? isPlatformAdmin
@@ -74,40 +90,167 @@ export function Sidebar({
   const hasNewUpdate = isDownloaded || isAvailable;
 
   return (
-    <aside className="sidebar">
+    <aside className={`sidebar${collapsed ? " collapsed" : ""}`}>
       <div className="brand-block">
-        <AppLogoIcon size={36} />
-        <div style={{ minWidth: 0 }}>
-          <h1 className="brand-title">CONNECT Portal V2</h1>
-          <p
-            className="brand-sub"
-            title={tenantCode ? `Firma Kodu: ${tenantCode}` : undefined}
-            style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
+        {!collapsed && (
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0, flex: 1 }}>
+            <AppLogoIcon size={34} />
+            <div style={{ minWidth: 0 }}>
+              <h1 className="brand-title">CONNECT Portal V2</h1>
+              <p
+                className="brand-sub"
+                title={tenantCode ? `Firma Kodu: ${tenantCode}` : undefined}
+                style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
+              >
+                {tenantName || "Çoklu Firma Otomasyon"}
+              </p>
+            </div>
+          </div>
+        )}
+        <button
+          type="button"
+          className="sidebar-toggle-btn"
+          title={collapsed ? "Menüyü genişlet" : "Menüyü daralt"}
+          aria-label={collapsed ? "Menüyü genişlet" : "Menüyü daralt"}
+          onClick={onToggleCollapse}
+        >
+          <svg
+            width="17"
+            height="17"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.9"
+            strokeLinecap="round"
+            strokeLinejoin="round"
           >
-            {tenantName || "Çoklu Firma Otomasyon"}
-          </p>
-        </div>
+            <rect x="3" y="3" width="18" height="18" rx="3" />
+            <line x1="9" y1="3" x2="9" y2="21" />
+          </svg>
+        </button>
       </div>
 
       <nav className="nav-list" aria-label="Ana menü">
-        {visibleItems.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            className={`nav-item${activeSection === item.id ? " active" : ""}`}
-            onClick={() => onSelect(item.id)}
-          >
-            <span className="nav-item-left">
-              {item.icon}
-              <span>{item.label}</span>
-            </span>
-            {item.id === "channels" && channelCount > 0 && (
-              <span className="badge badge-neutral">{channelCount}</span>
-            )}
-          </button>
-        ))}
+        {visibleItems.map((item) => {
+          const hasChildren = Boolean(item.children && item.children.length > 0);
+          const isChildActive = hasChildren && item.children!.some((c) => c.id === activeSection);
+          const isExpanded = Boolean(expandedMenus[item.id]);
+
+          return (
+            <div key={item.id} className="nav-group">
+              <button
+                type="button"
+                className={`nav-item${activeSection === item.id ? " active" : isChildActive ? " active-parent" : ""}`}
+                title={collapsed ? item.label : undefined}
+                aria-label={item.label}
+                aria-expanded={hasChildren ? isExpanded : undefined}
+                onClick={() => {
+                  if (hasChildren && !collapsed) {
+                    setExpandedMenus((prev) => ({ ...prev, [item.id]: !prev[item.id] }));
+                    if (activeSection !== item.id && !isChildActive) {
+                      onSelect(item.children![0]!.id);
+                    }
+                  } else if (hasChildren && collapsed) {
+                    onSelect(item.children![0]!.id);
+                  } else {
+                    onSelect(item.id);
+                  }
+                }}
+              >
+                <span className="nav-item-left">
+                  {item.icon}
+                  {!collapsed && <span>{item.label}</span>}
+                </span>
+                {!collapsed && item.id === "channels" && channelCount > 0 && (
+                  <span className="badge badge-neutral">{channelCount}</span>
+                )}
+                {!collapsed && hasChildren && (
+                  <svg
+                    className={`nav-chevron${isExpanded ? " expanded" : ""}`}
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <polyline points="9 18 15 12 9 6" />
+                  </svg>
+                )}
+              </button>
+
+              {!collapsed && hasChildren && isExpanded && (
+                <div className="nav-sublist">
+                  {item.children!.map((sub) => (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      className={`nav-subitem${activeSection === sub.id ? " active" : ""}`}
+                      onClick={() => onSelect(sub.id)}
+                    >
+                      {sub.icon}
+                      <span>{sub.label}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </nav>
 
+      {collapsed ? (
+        <div className="sidebar-collapsed-bottom">
+          <button
+            type="button"
+            className="sidebar-toggle-btn"
+            style={{
+              position: "relative",
+              color: isDownloaded ? "#10b981" : isError ? "#dc2626" : "var(--accent)",
+              background: hasNewUpdate ? "var(--accent-soft)" : undefined,
+            }}
+            title={
+              isDownloaded
+                ? "Yeni sürüm hazır — yüklemek için tıklayın"
+                : isAvailable
+                  ? "Güncelleme indiriliyor..."
+                  : isChecking
+                    ? "Güncellemeler denetleniyor..."
+                    : `Uygulama Güncel (v${version}) — Denetlemek için tıklayın`
+            }
+            disabled={isChecking || isAvailable}
+            onClick={isDownloaded ? onInstallUpdate : onCheckUpdates}
+          >
+            {isDownloaded || isAvailable ? (
+              <IconUpdate width={16} height={16} />
+            ) : isChecking ? (
+              <IconConnect width={15} height={15} />
+            ) : (
+              <IconCheck width={15} height={15} />
+            )}
+            {hasNewUpdate && (
+              <span
+                style={{
+                  position: "absolute",
+                  top: "5px",
+                  right: "5px",
+                  width: "7px",
+                  height: "7px",
+                  borderRadius: "999px",
+                  background: isDownloaded ? "#10b981" : "#4f46e5",
+                }}
+              />
+            )}
+          </button>
+          <span
+            className={`status-dot ${gatewayOnline ? "online" : "offline"}`}
+            title={`${gatewayOnline ? "Gateway Aktif" : "Lokal Mod"} · v${version}`}
+          />
+        </div>
+      ) : (
+        <>
       <div
         style={{
           margin: "10px 0 8px",
@@ -245,6 +388,8 @@ export function Sidebar({
         </span>
         <span>v{version}</span>
       </div>
+        </>
+      )}
     </aside>
   );
 }

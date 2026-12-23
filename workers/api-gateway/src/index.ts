@@ -41,6 +41,7 @@ export interface GatewayBindings extends NotificationBindings {
   readonly DB?: D1Database;
   readonly SYNC_QUEUE?: Queue<unknown>;
   readonly ERP_CONNECT?: Fetcher;
+  readonly ORDERS_HUB?: Fetcher;
 }
 
 interface GatewayVariables {
@@ -743,11 +744,12 @@ const ALL_SUPER_ADMIN_DEPARTMENTS: readonly DepartmentCode[] = [
 ];
 
 function requireDepartment(
-  dept: DepartmentCode,
+  dept: DepartmentCode | readonly DepartmentCode[],
 ): (c: Context<{ Bindings: GatewayBindings; Variables: GatewayVariables }>, next: Next) => Promise<Response | void> {
+  const allowedList = Array.isArray(dept) ? dept : [dept];
   return (c, next) => {
     const session = c.get("session");
-    if (session.role === "super_admin" || session.departments.includes(dept)) {
+    if (session.role === "super_admin" || allowedList.some((d) => session.departments.includes(d))) {
       return next();
     }
     return Promise.resolve(
@@ -1474,6 +1476,83 @@ app.all("/api/v1/connect/*", requireAuth, requireDepartment("connect"), async (c
   }
 
   const upstream = await c.env.ERP_CONNECT.fetch(targetUrl, init);
+  const responseBody = await upstream.text();
+  return new Response(responseBody, {
+    status: upstream.status,
+    headers: {
+      "content-type": upstream.headers.get("content-type") ?? "application/json; charset=utf-8",
+    },
+  });
+});
+
+/**
+ * Orders Department Proxy -> Dedicated workers/orders-hub Service Binding.
+ * Enforces JWT authentication, 'orders' department RBAC, and tenant isolation.
+ */
+app.all(
+  "/api/v1/orders/*",
+  requireAuth,
+  requireDepartment(["warehouse", "orders", "channels", "overview"]),
+  async (c) => {
+  if (!c.env.ORDERS_HUB) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "ORDERS_HUB_UNBOUND",
+          message: "Siparişler servisi henüz bağlı değil (omni-commerce-orders-hub dağıtılmalı).",
+          retryable: true,
+        },
+      },
+      503,
+    );
+  }
+
+  const session = c.get("session");
+  const incomingUrl = new URL(c.req.url);
+  const subPath = incomingUrl.pathname.replace(/^\/api\/v1\/orders/, "") || "/health";
+  const method = c.req.method.toUpperCase();
+
+  const isAdminOnlyOrdersAction =
+    (method === "POST" && /^\/channels\/?$/.test(subPath)) ||
+    (method === "DELETE" && /^\/channels\/[^/]+\/?$/.test(subPath)) ||
+    (method === "DELETE" && /^\/cargo-label\/mark-printed\/?$/.test(subPath)) ||
+    (method === "POST" && /^\/cancellations\/delete\/?$/.test(subPath));
+
+  if (isAdminOnlyOrdersAction && session.role !== "super_admin") {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "FORBIDDEN",
+          message: "Bu sipariş yönetim işlemini yalnızca tam yetkili yöneticiler yapabilir.",
+          retryable: false,
+        },
+      },
+      403,
+    );
+  }
+
+  const targetUrl = `https://orders-hub.internal/internal${subPath}${incomingUrl.search}`;
+
+  const headers = new Headers();
+  const contentType = c.req.header("content-type");
+  if (contentType) headers.set("content-type", contentType);
+  headers.set("x-internal-gateway", "omni-api-gateway");
+  headers.set("x-internal-tenant-id", session.tenantId);
+  headers.set("x-internal-actor", session.username);
+  headers.set("x-internal-role", session.role);
+  headers.set("x-correlation-id", c.get("correlationId"));
+
+  const init: RequestInit = {
+    method,
+    headers,
+  };
+  if (method !== "GET" && method !== "HEAD") {
+    init.body = await c.req.text();
+  }
+
+  const upstream = await c.env.ORDERS_HUB.fetch(targetUrl, init);
   const responseBody = await upstream.text();
   return new Response(responseBody, {
     status: upstream.status,

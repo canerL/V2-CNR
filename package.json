@@ -4,8 +4,8 @@
   "private": true,
   "description": "Multi-tenant, white-label e-commerce, marketplace, and accounting automation platform",
   "scripts": {
-    "install:all": "npm --prefix packages/shared-contracts install && npm --prefix packages/core-security install && npm --prefix workers/erp-connect install && npm --prefix workers/api-gateway install && npm --prefix apps/desktop install",
-    "typecheck": "npm --prefix packages/shared-contracts run typecheck && npm --prefix packages/core-security run typecheck && npm --prefix workers/erp-connect run typecheck && npm --prefix workers/api-gateway run typecheck && npm --prefix apps/desktop run typecheck",
+    "install:all": "npm --prefix packages/shared-contracts install && npm --prefix packages/core-security install && npm --prefix workers/erp-connect install && npm --prefix workers/orders-hub install && npm --prefix workers/api-gateway install && npm --prefix apps/desktop install",
+    "typecheck": "npm --prefix packages/shared-contracts run typecheck && npm --prefix packages/core-security run typecheck && npm --prefix workers/erp-connect run typecheck && npm --prefix workers/orders-hub run typecheck && npm --prefix workers/api-gateway run typecheck && npm --prefix apps/desktop run typecheck",
     "dev:gateway": "npm --prefix workers/api-gateway run dev",
     "dev:desktop": "npm --prefix apps/desktop run dev",
     "start:desktop": "npm --prefix apps/desktop run start",

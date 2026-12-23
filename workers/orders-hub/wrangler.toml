@@ -1,0 +1,14 @@
+name = "omni-commerce-orders-hub"
+main = "src/index.ts"
+compatibility_date = "2025-03-01"
+
+[vars]
+ENVIRONMENT = "production"
+
+# Cloudflare Secret (wrangler secret put ENCRYPTION_KEY ile eklenir, api-gateway ve erp-connect ile ayni anahtar):
+# - ENCRYPTION_KEY
+
+[[d1_databases]]
+binding = "DB"
+database_name = "omni-commerce-core"
+database_id = "f7b05a77-ece8-4b78-ab81-47aed74ef573"

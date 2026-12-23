@@ -25,6 +25,10 @@ database_id = "f7b05a77-ece8-4b78-ab81-47aed74ef573"
 binding = "ERP_CONNECT"
 service = "omni-commerce-erp-connect"
 
+[[services]]
+binding = "ORDERS_HUB"
+service = "omni-commerce-orders-hub"
+
 # [[services]]
 # binding = "CHANNEL_TSOFT"
 # service = "omni-commerce-channel-tsoft"

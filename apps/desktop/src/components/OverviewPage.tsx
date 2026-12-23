@@ -1,3 +1,10 @@
+import { useEffect, useState } from "react";
+import type {
+  AllOrdersCounts,
+  ConnectOverviewStats,
+  OrderChannelConnectionSummary,
+  UnifiedOrderRow,
+} from "@omni-commerce/shared-contracts";
 import type {
   ChannelConnectionSummary,
   GatewayStatus,
@@ -5,7 +12,14 @@ import type {
   OrderRowView,
   ProductRowView,
 } from "../types/ui";
-import { formatMinorMoney, getOrderStatusBadgeClass, getOrderStatusLabel } from "../utils/format";
+import { apiConnectOverview, apiOrdersFetchAll, apiOrdersFetchReport, apiOrdersListChannels } from "../utils/api";
+import {
+  getCachedAllOrders,
+  getCachedOrderChannels,
+  setCachedAllOrders,
+  setCachedOrderChannels,
+  setCachedWarehouseReport,
+} from "../utils/ordersCache";
 import {
   IconArrowRight,
   IconChannels,
@@ -16,6 +30,9 @@ import {
 } from "./Icons";
 
 interface OverviewPageProps {
+  readonly gatewayUrl: string;
+  readonly sessionToken: string | null;
+  readonly isLiveMode: boolean;
   readonly channels: readonly ChannelConnectionSummary[];
   readonly orders: readonly OrderRowView[];
   readonly products: readonly ProductRowView[];
@@ -23,21 +40,92 @@ interface OverviewPageProps {
   readonly onNavigate: (section: NavSection) => void;
 }
 
+function getStatusTone(status: string, isCancelled: boolean): "success" | "warn" | "danger" | "info" {
+  const s = status.toLocaleLowerCase("tr-TR");
+  if (isCancelled || s.includes("iptal") || s.includes("iade")) return "danger";
+  if (s.includes("tamamlanmad") || s.includes("ödeme") || s.includes("beklen") || s.includes("onay")) return "warn";
+  if (s.includes("teslim") || s.includes("tamamland") || s.includes("kargoya verildi") || s.includes("kargoda")) {
+    return "success";
+  }
+  return "info";
+}
+
+function formatPrice(amount?: number, currency?: string): string {
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) return "—";
+  const cur = (currency || "TRY").toUpperCase();
+  const formatted = amount.toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (cur === "TRY" || cur === "TL") return `${formatted} TL`;
+  if (cur === "USD") return `$${formatted}`;
+  if (cur === "EUR") return `€${formatted}`;
+  return `${formatted} ${cur}`;
+}
+
 export function OverviewPage({
-  channels,
-  orders,
+  gatewayUrl,
+  sessionToken,
+  isLiveMode,
   products,
   gatewayStatus,
   onNavigate,
 }: OverviewPageProps) {
-  const connectedChannels = channels.filter((c) => c.status === "connected").length;
-  const lowStockCount = products.filter((p) => p.stockQuantity <= 5).length;
+  const cachedCh = getCachedOrderChannels();
+  const cachedOrd = getCachedAllOrders(30, "");
+  const [liveChannels, setLiveChannels] = useState<readonly OrderChannelConnectionSummary[]>(cachedCh?.data ?? []);
+  const [liveOrders, setLiveOrders] = useState<readonly UnifiedOrderRow[]>(cachedOrd?.data.rows ?? []);
+  const [orderCounts, setOrderCounts] = useState<AllOrdersCounts | null>(cachedOrd?.data.counts ?? null);
+  const [connectStats, setConnectStats] = useState<ConnectOverviewStats | null>(null);
+  const [loading, setLoading] = useState(!cachedOrd);
+
+  useEffect(() => {
+    if (!isLiveMode || !sessionToken) return;
+    let cancelled = false;
+    if (!getCachedAllOrders(30, "")) setLoading(true);
+
+    void Promise.all([
+      apiOrdersListChannels(gatewayUrl, sessionToken).catch(() => null),
+      apiOrdersFetchAll(gatewayUrl, sessionToken, 30).catch(() => null),
+      apiConnectOverview(gatewayUrl, sessionToken).catch(() => null),
+      // Pre-warm warehouse pending orders in background so Depo > Siparişler opens instantly
+      apiOrdersFetchReport(gatewayUrl, sessionToken, "pending", "").catch(() => null),
+    ]).then(([chRes, ordRes, connRes, repRes]) => {
+      if (cancelled) return;
+      if (chRes?.ok && chRes.data) {
+        setLiveChannels(chRes.data);
+        setCachedOrderChannels(chRes.data);
+      }
+      if (ordRes?.ok && ordRes.data) {
+        setLiveOrders(ordRes.data.rows);
+        setOrderCounts(ordRes.data.counts);
+        setCachedAllOrders(30, "", ordRes.data);
+      }
+      if (connRes?.ok && connRes.data) setConnectStats(connRes.data);
+      if (repRes?.ok && repRes.data) setCachedWarehouseReport("pending", "", repRes.data);
+      setLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [gatewayUrl, isLiveMode, sessionToken]);
+
+  const activeChannels = liveChannels.filter((c) => c.isEnabled).length;
+  const totalChannels = liveChannels.length;
   const isGatewayReady = gatewayStatus.state === "online";
-  const hasChannel = channels.length > 0;
+  const hasChannel = totalChannels > 0;
+
+  const totalSkus = connectStats ? connectStats.totalSkus : products.length;
+  const skuHint = connectStats
+    ? `${connectStats.inStockSkus.toLocaleString("tr-TR")} stokta · ${connectStats.outOfStockSkus.toLocaleString("tr-TR")} tükenen`
+    : "Stoklar dengeli";
+
+  const orderTotal = orderCounts ? orderCounts.total : liveOrders.length;
+  const orderHint = orderCounts
+    ? `${orderCounts.active} aktif · ${orderCounts.shipped} kargo/teslim · ${orderCounts.cancelled} iptal/iade`
+    : "Son 30 gün · tüm süreçler";
 
   return (
     <div>
-      {(!isGatewayReady || !hasChannel) && (
+      {(!isGatewayReady || (!hasChannel && !loading)) && (
         <div className="setup-grid">
           <button type="button" className="setup-step" onClick={() => onNavigate("settings")}>
             <div>
@@ -55,7 +143,7 @@ export function OverviewPage({
             <div>
               <p className="setup-step-title">2. İlk Kanalı Ekle</p>
               <p className="setup-step-desc">
-                {hasChannel ? `${channels.length} kanal tanımlı` : "T-Soft, Shopify veya pazaryeri seç"}
+                {hasChannel ? `${totalChannels} kanal tanımlı` : "T-Soft, Trendyol, Hepsiburada veya N11 bağla"}
               </p>
             </div>
             <span className={`badge ${hasChannel ? "badge-success" : "badge-neutral"}`}>
@@ -84,20 +172,22 @@ export function OverviewPage({
             </span>
           </div>
           <p className="kpi-value">
-            {connectedChannels} / {channels.length}
+            {loading && totalChannels === 0 ? "…" : `${activeChannels} / ${totalChannels}`}
           </p>
-          <p className="kpi-hint">E-ticaret, pazaryeri ve muhasebe</p>
+          <p className="kpi-hint">E-ticaret, pazaryeri ve kargo</p>
         </div>
 
         <div className="card">
           <div className="kpi-top">
-            <p className="kpi-label">Siparişler</p>
+            <p className="kpi-label">Siparişler (30 Gün)</p>
             <span className="kpi-icon">
               <IconOrders />
             </span>
           </div>
-          <p className="kpi-value">{orders.length}</p>
-          <p className="kpi-hint">Standart modelde senkron</p>
+          <p className="kpi-value">
+            {loading && !orderCounts ? "…" : orderTotal.toLocaleString("tr-TR")}
+          </p>
+          <p className="kpi-hint">{orderHint}</p>
         </div>
 
         <div className="card">
@@ -107,10 +197,10 @@ export function OverviewPage({
               <IconProducts />
             </span>
           </div>
-          <p className="kpi-value">{products.length}</p>
-          <p className="kpi-hint">
-            {lowStockCount > 0 ? `${lowStockCount} kritik stok` : "Stoklar dengeli"}
+          <p className="kpi-value">
+            {loading && !connectStats ? "…" : totalSkus.toLocaleString("tr-TR")}
           </p>
+          <p className="kpi-hint">{skuHint}</p>
         </div>
 
         <div className="card">
@@ -139,7 +229,9 @@ export function OverviewPage({
               Tümünü Gör
             </button>
           </div>
-          {orders.length === 0 ? (
+          {loading && liveOrders.length === 0 ? (
+            <div className="empty-state">Canlı siparişler yükleniyor...</div>
+          ) : liveOrders.length === 0 ? (
             <div className="empty-state">
               <span>Henüz aktarılmış sipariş yok. Kanal bağladığında siparişler otomatik düşer.</span>
               <button type="button" className="btn btn-primary" onClick={() => onNavigate("channels")}>
@@ -152,23 +244,41 @@ export function OverviewPage({
                 <tr>
                   <th>Sipariş No</th>
                   <th>Kanal</th>
-                  <th>Tutar</th>
-                  <th>Durum</th>
+                  <th style={{ textAlign: "right" }}>Tutar</th>
+                  <th>Süreç</th>
                 </tr>
               </thead>
               <tbody>
-                {orders.slice(0, 5).map((order) => (
-                  <tr key={order.id}>
-                    <td style={{ fontWeight: 600 }}>{order.orderNumber}</td>
-                    <td>{order.channelLabel}</td>
-                    <td>{formatMinorMoney(order.grandTotalMinor, order.currency)}</td>
-                    <td>
-                      <span className={getOrderStatusBadgeClass(order.status)}>
-                        {getOrderStatusLabel(order.status)}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
+                {liveOrders.slice(0, 6).map((order) => {
+                  const tone = getStatusTone(order.processStatus || "", order.isCancelled);
+                  return (
+                    <tr key={`${order.channelId}-${order.orderCode}`}>
+                      <td className="orders-code-highlight" style={{ fontWeight: 700 }}>
+                        {order.orderCode}
+                      </td>
+                      <td>
+                        <span
+                          className="orders-channel-pill"
+                          style={{
+                            borderColor: order.channelColor || "#10b981",
+                            color: order.channelColor || "#10b981",
+                            backgroundColor: `${order.channelColor || "#10b981"}22`,
+                          }}
+                        >
+                          {order.channelLabel}
+                        </span>
+                      </td>
+                      <td style={{ textAlign: "right", fontWeight: 600, whiteSpace: "nowrap" }}>
+                        {formatPrice(order.totalPrice, order.currency)}
+                      </td>
+                      <td>
+                        <span className={`sales-status-pill tone-${tone}`}>
+                          {order.processStatus || "—"}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}
@@ -176,39 +286,37 @@ export function OverviewPage({
 
         <section className="card">
           <div className="section-header">
-            <h2 className="section-title">Bağlı Worker Kanalları</h2>
+            <h2 className="section-title">Bağlı Kanallar</h2>
             <button type="button" className="btn" onClick={() => onNavigate("channels")}>
               Yönet
             </button>
           </div>
-          {channels.length === 0 ? (
+          {loading && liveChannels.length === 0 ? (
+            <div className="empty-state">Bağlı kanallar kontrol ediliyor...</div>
+          ) : liveChannels.length === 0 ? (
             <div className="empty-state">
-              <span>Henüz kanal eklenmedi. T-Soft, Shopify veya muhasebe worker bağlantısı ekle.</span>
+              <span>Henüz kanal eklenmedi. T-Soft, Trendyol, Hepsiburada veya N11 bağlantısı ekle.</span>
             </div>
           ) : (
             <div className="channel-list">
-              {channels.map((channel) => (
-                <div key={channel.id} className="channel-row">
+              {liveChannels.map((ch) => (
+                <div key={ch.id} className="channel-row">
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: "13px" }}>{channel.label}</div>
+                    <div style={{ fontWeight: 600, fontSize: "13px" }}>{ch.label}</div>
                     <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-                      {channel.providerCode} · {channel.lastSyncText}
+                      {ch.provider} · {ch.source === "storefront_auto" ? "Connect ERP (Otomatik)" : "Kanallar"}
                     </div>
                   </div>
                   <span
                     className={
-                      channel.status === "connected"
-                        ? "badge badge-success"
-                        : channel.status === "error"
-                          ? "badge badge-danger"
+                      ch.lastStatus === "error"
+                        ? "badge badge-danger"
+                        : ch.isEnabled
+                          ? "badge badge-success"
                           : "badge badge-warning"
                     }
                   >
-                    {channel.status === "connected"
-                      ? "Aktif"
-                      : channel.status === "error"
-                        ? "Hata"
-                        : "Hazır"}
+                    {ch.lastStatus === "error" ? "Hata" : ch.isEnabled ? "Aktif" : "Pasif"}
                   </span>
                 </div>
               ))}

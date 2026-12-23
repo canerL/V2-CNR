@@ -1,0 +1,987 @@
+import type { CargoQueryStep } from "@omni-commerce/shared-contracts";
+import type { AdapterOrderRecord, ResolvedChannelConfig } from "./adapters.js";
+
+export interface OfficialCarrierLabelResult {
+  readonly ok: boolean;
+  readonly carrier: "dhl" | "hepsijet";
+  readonly reference: string;
+  readonly barcode: string;
+  readonly shipmentId?: string;
+  readonly zpl?: string;
+  readonly zplSize: string;
+  readonly zplRotation: number;
+  readonly pendingBranch?: boolean;
+  readonly error?: string;
+}
+
+const DHL_API_BASE = "https://api.mngkargo.com.tr/mngapi/api";
+const DEFAULT_HEPSIJET_BASE = "https://integration.hepsijet.com";
+
+const DHL_CITY_ALIASES: Record<string, string> = {
+  AFYON: "AFYONKARAHISAR",
+  ICEL: "MERSIN",
+  KMARAS: "KAHRAMANMARAS",
+  "K MARAS": "KAHRAMANMARAS",
+  SURFA: "SANLIURFA",
+  "S URFA": "SANLIURFA",
+  GANTEP: "GAZIANTEP",
+  "G ANTEP": "GAZIANTEP",
+};
+
+const DHL_DISTRICT_ALIASES: Record<string, string> = {
+  EYUP: "EYUPSULTAN",
+  DOGUBEYAZIT: "DOGUBAYAZIT",
+  KAZAN: "KAHRAMANKAZAN",
+  KDZEREGLI: "EREGLI",
+  KARADENIZEREGLI: "EREGLI",
+  BCEKMECE: "BUYUKCEKMECE",
+  KCEKMECE: "KUCUKCEKMECE",
+  GOP: "GAZIOSMANPASA",
+  GOSMANPASA: "GAZIOSMANPASA",
+  "19MAYIS": "ONDOKUZMAYIS",
+  "12SUBAT": "ONIKISUBAT",
+  MKEMALPASA: "MUSTAFAKEMALPASA",
+  MKPASA: "MUSTAFAKEMALPASA",
+  SKOCHISAR: "SEREFLIKOCHISAR",
+  KKARABEKIR: "KAZIMKARABEKIR",
+};
+
+function cleanText(value: unknown, max = 200): string {
+  return String(value ?? "")
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
+}
+
+function normalizeTrPhone(value: unknown, fallback = ""): string {
+  const digits = String(value ?? "").replace(/\D+/g, "");
+  if (/^90(5\d{9})$/.test(digits)) return `0${digits.slice(2)}`;
+  if (/^(5\d{9})$/.test(digits)) return `0${digits}`;
+  if (/^(05\d{9})$/.test(digits)) return digits;
+  if (/^90([234]\d{9})$/.test(digits)) return `0${digits.slice(2)}`;
+  if (/^(0[234]\d{9})$/.test(digits)) return digits;
+  return fallback;
+}
+
+function encodeBasic(user: string, pass: string): string {
+  const bytes = new TextEncoder().encode(`${user}:${pass}`);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function dhlCbsNameKey(value: string): string {
+  return value
+    .trim()
+    .replace(/[ıI]/g, "I")
+    .replace(/[iİ]/g, "I")
+    .toLocaleUpperCase("tr-TR")
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .replace(/[.,'’`]/g, "")
+    .replace(/[-_/]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function dhlCbsCityKey(value: string, stripParens = false): string {
+  const source = stripParens ? value.replace(/\([^)]*\)/g, " ") : value;
+  const key = dhlCbsNameKey(source)
+    .replace(/[()]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^(?:\d+\s+)+|(?:\s+\d+)+$/g, "")
+    .replace(/\s+(?:ILI|IL)$/g, "")
+    .trim();
+  return DHL_CITY_ALIASES[key] || key;
+}
+
+function dhlCbsDistrictKey(value: string, cityKey = "", mode: "exact" | "canonical" = "exact"): string {
+  const source = mode === "exact" ? value : value.replace(/\([^)]*\)/g, " ");
+  let key = dhlCbsNameKey(source)
+    .replace(/[()]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/(?:\s+\d+)+$/g, "")
+    .replace(/\s+(?:ILCESI|ILCE)$/g, "")
+    .trim();
+  if (!key) return "";
+  if (cityKey && (key === `${cityKey} MERKEZ` || key === `MERKEZ ${cityKey}`)) {
+    key = "MERKEZ";
+  }
+  if (mode === "exact") return key;
+  const compact = key.replace(/\s+/g, "");
+  return DHL_DISTRICT_ALIASES[compact] || compact;
+}
+
+function parseDhlCreds(channel: ResolvedChannelConfig): {
+  clientId: string;
+  clientSecret: string;
+  customerNumber: string;
+  password: string;
+  fallbackPhone: string;
+} {
+  const creds = channel.credentials;
+  const clientId = (creds.clientId || creds.ibmClientId || "").trim();
+  const clientSecret = (creds.clientSecret || creds.ibmClientSecret || "").trim();
+  const customerNumber = (creds.customerNumber || creds.username || "").trim();
+  const password = (creds.password || "").trim();
+  const fallbackPhone = normalizeTrPhone(creds.fallbackPhone, "02120000000");
+  return { clientId, clientSecret, customerNumber, password, fallbackPhone };
+}
+
+function extractDhlError(data: unknown, status: number | null): string {
+  const item = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
+  const errObj = (item?.error && typeof item.error === "object" ? item.error : null) as Record<string, unknown> | null;
+  const msg = String(
+    errObj?.Description ||
+      errObj?.description ||
+      errObj?.Message ||
+      errObj?.message ||
+      item?.message ||
+      item?.title ||
+      "",
+  );
+  const code = String(errObj?.Code || errObj?.code || item?.code || "");
+  const combined = [code, msg].filter(Boolean).join(" — ").slice(0, 220);
+  return combined || `HTTP ${status ?? "baglanti_hatasi"}`;
+}
+
+function isRetryableDhlError(txt: string): boolean {
+  return /20011|S[Iİ]PAR[Iİ][SŞ]\s+B[Iİ]LG[Iİ]S[Iİ]\s+BULUNAMADI|VARI[SŞ]\s+[SŞ]UBES[Iİ]\s+BULUNAMADI|DAHA\s+SONRA\s+TEKRAR\s+DENEY|DOGRULANMASI\s+GEREKIYOR/i.test(
+    txt,
+  );
+}
+
+async function dhlRequest(
+  creds: { clientId: string; clientSecret: string },
+  path: string,
+  method: "GET" | "POST" | "PUT",
+  jwt: string | null,
+  body?: unknown,
+): Promise<{ status: number; data: unknown; rawText: string; durationMs: number }> {
+  const url = `${DHL_API_BASE}${path}`;
+  const t0 = Date.now();
+  try {
+    const res = await fetch(url, {
+      method,
+      headers: {
+        Accept: "application/json",
+        ...(body !== undefined && body !== null ? { "Content-Type": "application/json" } : {}),
+        "X-IBM-Client-Id": creds.clientId,
+        "X-IBM-Client-Secret": creds.clientSecret,
+        ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
+      },
+      ...(body !== undefined && body !== null ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(15000),
+    });
+    const rawText = await res.text().catch(() => "");
+    let data: unknown = null;
+    try {
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      data = null;
+    }
+    return { status: res.status, data, rawText, durationMs: Date.now() - t0 };
+  } catch (err) {
+    return {
+      status: 0,
+      data: null,
+      rawText: err instanceof Error ? err.message : String(err),
+      durationMs: Date.now() - t0,
+    };
+  }
+}
+
+async function dhlGetJwt(
+  creds: { clientId: string; clientSecret: string; customerNumber: string; password: string },
+  steps?: CargoQueryStep[],
+): Promise<{ jwt?: string; error?: string }> {
+  if (!creds.clientId || !creds.clientSecret || !creds.customerNumber || !creds.password) {
+    return { error: "DHL / MNG API bilgileri eksik (Client ID, Client Secret, Müşteri No ve Şifre gerekli)." };
+  }
+  const res = await dhlRequest(creds, "/token", "POST", null, {
+    customerNumber: creds.customerNumber,
+    password: creds.password,
+    identityType: 1,
+  });
+  const jwt =
+    res.data && typeof res.data === "object" && typeof (res.data as Record<string, unknown>).jwt === "string"
+      ? String((res.data as Record<string, unknown>).jwt)
+      : "";
+  steps?.push({
+    title: "DHL / MNG Token Al (POST /token)",
+    method: "POST",
+    url: `${DHL_API_BASE}/token`,
+    status: res.status,
+    ok: res.status === 200 && Boolean(jwt),
+    durationMs: res.durationMs,
+    requestPreview: `customerNumber=${creds.customerNumber}, identityType=1`,
+    responsePreview: jwt ? "JWT token alındı" : extractDhlError(res.data, res.status),
+  });
+  if (res.status !== 200 || !jwt) {
+    return { error: `DHL / MNG oturum açılamadı: ${extractDhlError(res.data, res.status)}` };
+  }
+  return { jwt };
+}
+
+async function dhlMatchCbsCodes(
+  creds: { clientId: string; clientSecret: string },
+  city: string,
+  town: string,
+): Promise<{ cityCode: number; districtCode: number } | null> {
+  if (!city || !town) return null;
+  const citiesRes = await dhlRequest(creds, "/cbsinfoapi/getcities", "GET", null);
+  if (citiesRes.status !== 200 || !Array.isArray(citiesRes.data)) return null;
+  const cities = citiesRes.data as Array<{ code?: string | number; name?: string }>;
+  const targetExact = dhlCbsCityKey(city, false);
+  let cityMatches = cities.filter((x) => typeof x.name === "string" && dhlCbsCityKey(x.name, false) === targetExact);
+  if (cityMatches.length === 0) {
+    const targetClean = dhlCbsCityKey(city, true);
+    cityMatches = cities.filter((x) => typeof x.name === "string" && dhlCbsCityKey(x.name, true) === targetClean);
+  }
+  if (cityMatches.length !== 1) return null;
+  const cityCodeNum = Number(cityMatches[0]?.code);
+  if (!Number.isSafeInteger(cityCodeNum) || cityCodeNum <= 0) return null;
+
+  const canonicalCity = dhlCbsCityKey(String(cityMatches[0]?.name || ""), true);
+  const distRes = await dhlRequest(creds, `/cbsinfoapi/getdistricts/${encodeURIComponent(String(cityCodeNum))}`, "GET", null);
+  if (distRes.status !== 200 || !Array.isArray(distRes.data)) return null;
+  const districts = distRes.data as Array<{ code?: string | number; name?: string }>;
+
+  const targetDistExact = dhlCbsDistrictKey(town, canonicalCity, "exact");
+  let distMatches = districts.filter(
+    (x) => typeof x.name === "string" && dhlCbsDistrictKey(x.name, canonicalCity, "exact") === targetDistExact,
+  );
+  if (distMatches.length === 0) {
+    const targetDistCanon = dhlCbsDistrictKey(town, canonicalCity, "canonical");
+    distMatches = districts.filter(
+      (x) => typeof x.name === "string" && dhlCbsDistrictKey(x.name, canonicalCity, "canonical") === targetDistCanon,
+    );
+    if (distMatches.length === 0 && targetDistCanon === "MERKEZ") {
+      const cityCompact = canonicalCity.replace(/\s+/g, "");
+      distMatches = districts.filter(
+        (x) => typeof x.name === "string" && dhlCbsDistrictKey(x.name, canonicalCity, "canonical") === cityCompact,
+      );
+    }
+  }
+  if (distMatches.length !== 1) return null;
+  const distCodeNum = Number(distMatches[0]?.code);
+  if (!Number.isSafeInteger(distCodeNum) || distCodeNum < 0) return null;
+  return { cityCode: cityCodeNum, districtCode: distCodeNum };
+}
+
+function resolveAddressParts(order: AdapterOrderRecord): {
+  city: string;
+  town: string;
+  district: string;
+  address: string;
+} {
+  let city = cleanText(order.city, 80);
+  let town = cleanText(order.town, 80);
+  const district = cleanText(order.district, 120);
+  let address = cleanText(order.streetAddress, 240);
+
+  if ((!city || !town) && order.cityDistrict) {
+    const parts = order.cityDistrict.split("/").map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      if (!town) town = parts[0] || "";
+      if (!city) city = parts[parts.length - 1] || "";
+    } else if (parts.length === 1 && !city) {
+      city = parts[0] || "";
+    }
+  }
+  if (!address && order.addressSummary) {
+    address = cleanText(order.addressSummary, 240);
+  }
+  return { city, town, district, address };
+}
+
+export async function testDhlMngConnection(
+  channel: ResolvedChannelConfig,
+): Promise<{ ok: boolean; message: string }> {
+  const creds = parseDhlCreds(channel);
+  const auth = await dhlGetJwt(creds);
+  if (!auth.jwt) {
+    return { ok: false, message: auth.error || "DHL / MNG bağlantısı doğrulanamadı." };
+  }
+  return { ok: true, message: `DHL / MNG Kargo bağlantısı doğrulandı (Müşteri No: ${creds.customerNumber}).` };
+}
+
+export async function fetchDhlMngOfficialLabel(
+  channel: ResolvedChannelConfig,
+  order: AdapterOrderRecord,
+  steps?: CargoQueryStep[],
+): Promise<OfficialCarrierLabelResult> {
+  const creds = parseDhlCreds(channel);
+  const mpShort = order.channelProvider === "n11" ? "N11" : "";
+  const mpSale =
+    order.channelProvider === "n11" && order.trackingNumber && /^[A-Za-z0-9_-]{4,20}$/.test(order.trackingNumber)
+      ? order.trackingNumber
+      : "";
+  const rawRef = mpSale || order.rawOrderCode || order.orderCode;
+  const reference = rawRef.toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 20);
+  if (!reference) {
+    return {
+      ok: false,
+      carrier: "dhl",
+      reference: "",
+      barcode: "",
+      zplSize: "4x4",
+      zplRotation: 270,
+      error: "Geçerli sipariş referans kodu oluşturulamadı.",
+    };
+  }
+
+  const addr = resolveAddressParts(order);
+  if (!addr.city || !addr.address) {
+    return {
+      ok: false,
+      carrier: "dhl",
+      reference,
+      barcode: reference,
+      zplSize: "4x4",
+      zplRotation: 270,
+      error: "DHL etiketi için alıcı il ve adres bilgisi eksik.",
+    };
+  }
+
+  const auth = await dhlGetJwt(creds, steps);
+  if (!auth.jwt) {
+    return {
+      ok: false,
+      carrier: "dhl",
+      reference,
+      barcode: reference,
+      zplSize: "4x4",
+      zplRotation: 270,
+      error: auth.error || "DHL oturum açılamadı.",
+    };
+  }
+  const jwt = auth.jwt;
+
+  let cityCode = 0;
+  let districtCode = 0;
+  let cityName = addr.city;
+  let districtName = addr.town || addr.district;
+  try {
+    const cbs = await dhlMatchCbsCodes(creds, addr.city, addr.town || addr.district);
+    if (cbs) {
+      cityCode = cbs.cityCode;
+      districtCode = cbs.districtCode;
+      cityName = "";
+      districtName = "";
+    }
+  } catch {
+    // CBS lookup optional; fall back to plain cityName / districtName
+  }
+
+  const rawDesi = Math.max(0, Math.min(500, Math.ceil(Number(order.desi) || 1)));
+  const packagingType = rawDesi <= 0 ? 1 : rawDesi === 1 ? 2 : 3;
+  const desi = rawDesi <= 0 ? 0 : rawDesi;
+  const kg = rawDesi <= 0 ? 0 : rawDesi;
+  const content = cleanText(order.items[0]?.productName || "Sipariş Ürünü", 120) || "Sipariş Ürünü";
+  const recipientName = cleanText(order.customerName, 100) || "Alıcı";
+  const phone = normalizeTrPhone(order.phone, creds.fallbackPhone);
+
+  const orderPayload = {
+    order: {
+      referenceId: reference,
+      barcode: reference,
+      billOfLandingId: order.rawOrderCode || order.orderCode,
+      isCOD: 0,
+      codAmount: 0,
+      shipmentServiceType: 1,
+      packagingType,
+      content,
+      smsPreference1: 0,
+      smsPreference2: 0,
+      smsPreference3: 0,
+      paymentType: 1,
+      deliveryType: 1,
+      description: `Depo ${order.rawOrderCode || order.orderCode}`.slice(0, 120),
+      marketPlaceShortCode: mpShort,
+      marketPlaceSaleCode: mpSale,
+      pudoId: "",
+    },
+    orderPieceList: [{ barcode: reference, desi, kg, content }],
+    recipient: {
+      cityCode,
+      cityName,
+      districtCode,
+      districtName,
+      address: addr.address.slice(0, 200),
+      fullName: recipientName,
+      mobilePhoneNumber: phone,
+    },
+  };
+
+  const createRes = await dhlRequest(creds, "/standardcmdapi/createOrder", "POST", jwt, orderPayload);
+  const createErrText = extractDhlError(createRes.data, createRes.status);
+  const alreadyExists = /\b3002\b|zaten\s+var|zaten\s+mevcut|duplicate|already\s+exists|daha\s+[oö]nce\s+kay[iı]tl[iı]/i.test(
+    createErrText,
+  );
+  steps?.push({
+    title: "DHL Sipariş Kaydı (POST /standardcmdapi/createOrder)",
+    method: "POST",
+    url: `${DHL_API_BASE}/standardcmdapi/createOrder`,
+    status: createRes.status,
+    ok: createRes.status === 200 || createRes.status === 201 || alreadyExists,
+    durationMs: createRes.durationMs,
+    requestPreview: `referenceId=${reference}, city=${cityCode || cityName}, desi=${desi}`,
+    responsePreview: createRes.rawText.slice(0, 600),
+  });
+
+  if (createRes.status !== 200 && createRes.status !== 201 && !alreadyExists) {
+    return {
+      ok: false,
+      carrier: "dhl",
+      reference,
+      barcode: reference,
+      zplSize: "4x4",
+      zplRotation: 270,
+      error: `DHL sipariş kaydı açılamadı: ${createErrText}`,
+    };
+  }
+
+  if (!alreadyExists && (createRes.status === 200 || createRes.status === 201)) {
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+
+  const barcodePayload = {
+    referenceId: reference,
+    billOfLandingId: order.rawOrderCode || order.orderCode,
+    isCOD: 0,
+    codAmount: 0,
+    packagingType,
+    printReferenceBarcodeOnError: 0,
+    message: "",
+    additionalContent1: order.rawOrderCode || order.orderCode,
+    additionalContent2: "",
+    additionalContent3: "",
+    additionalContent4: "",
+    orderPieceList: [{ barcode: reference, desi, kg, content }],
+  };
+
+  const parseBc = (res: { data: unknown }) => {
+    const it = (Array.isArray(res.data) ? res.data[0] : res.data) as Record<string, unknown> | null;
+    const bcs = Array.isArray(it?.barcodes) ? (it.barcodes as Array<Record<string, unknown>>) : [];
+    const zpl = bcs
+      .map((b) => (typeof b?.value === "string" ? b.value : ""))
+      .filter(Boolean)
+      .join("\n");
+    const barcode = String(bcs[0]?.barcode || it?.referenceId || reference).trim();
+    const shipmentId = String(it?.shipmentId || it?.invoiceId || "").trim();
+    return { zpl, barcode, shipmentId };
+  };
+
+  let bcRes = await dhlRequest(creds, "/barcodecmdapi/createbarcode", "POST", jwt, barcodePayload);
+  steps?.push({
+    title: "DHL Resmi ZPL Barkod (POST /barcodecmdapi/createbarcode)",
+    method: "POST",
+    url: `${DHL_API_BASE}/barcodecmdapi/createbarcode`,
+    status: bcRes.status,
+    ok: bcRes.status === 200 || bcRes.status === 201,
+    durationMs: bcRes.durationMs,
+    requestPreview: `referenceId=${reference}`,
+    responsePreview: bcRes.rawText.slice(0, 600),
+  });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const errCheck = extractDhlError(bcRes.data, bcRes.status);
+    if (bcRes.status === 200 || bcRes.status === 201 || !isRetryableDhlError(errCheck)) break;
+    await new Promise((r) => setTimeout(r, 2000));
+    bcRes = await dhlRequest(creds, "/barcodecmdapi/createbarcode", "POST", jwt, barcodePayload);
+    steps?.push({
+      title: `DHL Barkod Tekrar #${attempt + 1}`,
+      method: "POST",
+      url: `${DHL_API_BASE}/barcodecmdapi/createbarcode`,
+      status: bcRes.status,
+      ok: bcRes.status === 200 || bcRes.status === 201,
+      durationMs: bcRes.durationMs,
+      requestPreview: `referenceId=${reference}`,
+      responsePreview: bcRes.rawText.slice(0, 600),
+    });
+  }
+
+  let parsed = parseBc(bcRes);
+
+  // N11 order stuck with isVerifiedOnMarketPlace=-1 -> cancel and re-create once
+  if (
+    ((bcRes.status !== 200 && bcRes.status !== 201) || !parsed.zpl) &&
+    mpShort === "N11" &&
+    /20001|PLATFORM\s+SATI[SŞ]\s+KODU|UYGUN\s+STATUDE\s+DEGIL/i.test(extractDhlError(bcRes.data, bcRes.status))
+  ) {
+    const qRes = await dhlRequest(creds, `/standardqueryapi/getorder/${encodeURIComponent(reference)}`, "GET", jwt);
+    const qObj = (Array.isArray(qRes.data) ? qRes.data[0] : qRes.data) as Record<string, unknown> | null;
+    const ord = ((qObj?.order as Record<string, unknown>) || qObj) as Record<string, unknown> | null;
+    if (ord && Number(ord.isTransformedToShipment) === 0 && Number(ord.isVerifiedOnMarketPlace) === -1 && !ord.shipmentId) {
+      const cancelRes = await dhlRequest(creds, `/standardcmdapi/cancelorder/${encodeURIComponent(reference)}`, "PUT", jwt);
+      if (cancelRes.status === 200 || cancelRes.status === 201 || cancelRes.status === 204) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const reCreate = await dhlRequest(creds, "/standardcmdapi/createOrder", "POST", jwt, orderPayload);
+        if (reCreate.status === 200 || reCreate.status === 201) {
+          await new Promise((r) => setTimeout(r, 2000));
+          bcRes = await dhlRequest(creds, "/barcodecmdapi/createbarcode", "POST", jwt, barcodePayload);
+          parsed = parseBc(bcRes);
+        }
+      }
+    }
+  }
+
+  if ((bcRes.status !== 200 && bcRes.status !== 201) || !parsed.zpl) {
+    const bcErr = extractDhlError(bcRes.data, bcRes.status);
+    const pendingBranch = isRetryableDhlError(bcErr);
+    const qRes = await dhlRequest(creds, `/standardqueryapi/getorder/${encodeURIComponent(reference)}`, "GET", jwt);
+    const qObj = (Array.isArray(qRes.data) ? qRes.data[0] : qRes.data) as Record<string, unknown> | null;
+    const ord = ((qObj?.order as Record<string, unknown>) || qObj) as Record<string, unknown> | null;
+    const existingSh = String(ord?.shipmentId || "").trim();
+    const alreadyShipped = Boolean(ord && Number(ord.isTransformedToShipment) === 1 && existingSh);
+
+    steps?.push({
+      title: "DHL Sipariş Durum Sorgu (GET /standardqueryapi/getorder)",
+      method: "GET",
+      url: `${DHL_API_BASE}/standardqueryapi/getorder/${encodeURIComponent(reference)}`,
+      status: qRes.status,
+      ok: qRes.status === 200,
+      durationMs: qRes.durationMs,
+      requestPreview: `referenceId=${reference}`,
+      responsePreview: qRes.rawText.slice(0, 600),
+    });
+
+    const errText = alreadyShipped
+      ? `Bu gönderi DHL sisteminde zaten barkodlanmış (Gönderi No: ${existingSh}). DHL aynı gönderi için ikinci kez ZPL döndürmediğinden etiketi DHL Online Şube'den yazdırabilirsiniz.`
+      : `DHL resmi barkod alınamadı: ${bcErr}`;
+
+    return {
+      ok: false,
+      carrier: "dhl",
+      reference,
+      barcode: parsed.barcode || reference,
+      shipmentId: existingSh || parsed.shipmentId,
+      zplSize: "4x4",
+      zplRotation: 270,
+      pendingBranch: alreadyShipped ? false : pendingBranch,
+      error: errText,
+    };
+  }
+
+  return {
+    ok: true,
+    carrier: "dhl",
+    reference,
+    barcode: parsed.barcode || reference,
+    shipmentId: parsed.shipmentId,
+    zpl: parsed.zpl,
+    zplSize: "4x4",
+    zplRotation: 270,
+  };
+}
+
+// ---------- HEPSIJET OFFICIAL ZPL ----------
+
+function parseHepsijetCreds(channel: ResolvedChannelConfig) {
+  const c = channel.credentials;
+  const baseUrl = (c.apiBaseUrl || DEFAULT_HEPSIJET_BASE).trim().replace(/\/+$/, "");
+  return {
+    baseUrl: /^https?:\/\//i.test(baseUrl) ? baseUrl : `https://${baseUrl}`,
+    username: (c.username || "").trim(),
+    password: (c.password || "").trim(),
+    companyName: (c.companyName || "").trim(),
+    abbreviationCode: (c.abbreviationCode || "").trim(),
+    xdockCode: (c.xdockCode || "").trim(),
+    senderAddressId: (c.senderAddressId || "").trim(),
+    depotCity: (c.depotCity || "").trim(),
+    depotTown: (c.depotTown || "").trim(),
+    depotDistrict: (c.depotDistrict || "").trim(),
+    depotAddress: (c.depotAddress || "").trim(),
+  };
+}
+
+async function hepsijetGetToken(
+  creds: { baseUrl: string; username: string; password: string },
+  steps?: CargoQueryStep[],
+): Promise<{ token?: string; error?: string }> {
+  if (!creds.username || !creds.password) {
+    return { error: "HepsiJet API kullanıcı adı veya şifresi eksik." };
+  }
+  const url = `${creds.baseUrl}/auth/getToken`;
+  const t0 = Date.now();
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Basic ${encodeBasic(creds.username, creds.password)}`,
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    const text = await res.text().catch(() => "");
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+    } catch {
+      json = null;
+    }
+    const dataObj = (json?.data && typeof json.data === "object" ? json.data : null) as Record<string, unknown> | null;
+    const token =
+      typeof dataObj?.token === "string"
+        ? dataObj.token
+        : typeof json?.token === "string"
+          ? json.token
+          : "";
+    const ok = res.ok && Boolean(token) && (json?.status === "OK" || json?.success === true);
+    steps?.push({
+      title: "HepsiJet Token Al (GET /auth/getToken)",
+      method: "GET",
+      url,
+      status: res.status,
+      ok,
+      durationMs: Date.now() - t0,
+      requestPreview: `user=${creds.username}`,
+      responsePreview: ok ? "X-Auth-Token alındı" : text.slice(0, 400),
+    });
+    if (!ok) {
+      return { error: `HepsiJet oturum açılamadı (HTTP ${res.status}).` };
+    }
+    return { token };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    steps?.push({
+      title: "HepsiJet Token Al (GET /auth/getToken)",
+      method: "GET",
+      url,
+      status: 0,
+      ok: false,
+      durationMs: Date.now() - t0,
+      requestPreview: `user=${creds.username}`,
+      responsePreview: msg,
+    });
+    return { error: `HepsiJet bağlantı hatası: ${msg}` };
+  }
+}
+
+async function hepsijetFetchZpl(
+  baseUrl: string,
+  token: string,
+  deliveryNo: string,
+  steps?: CargoQueryStep[],
+  stepLabel?: string,
+): Promise<{ ok: boolean; zpl: string; status: number }> {
+  const url = `${baseUrl}/delivery/generateZplBarcode/${encodeURIComponent(deliveryNo)}/1`;
+  const t0 = Date.now();
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: { Accept: "application/json", "X-Auth-Token": token },
+      signal: AbortSignal.timeout(15000),
+    });
+    const text = await res.text().catch(() => "");
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+    } catch {
+      json = null;
+    }
+    const dataField = json?.data as Record<string, unknown> | unknown[] | undefined;
+    const list: unknown[] = Array.isArray(dataField)
+      ? dataField
+      : dataField && typeof dataField === "object" && Array.isArray(dataField.zplBarcodeDTOList)
+        ? dataField.zplBarcodeDTOList
+        : dataField
+          ? [dataField]
+          : json
+            ? [json]
+            : [];
+    const zpl = list
+      .map((x) => {
+        if (typeof x === "string") return x;
+        if (x && typeof x === "object") {
+          const rec = x as Record<string, unknown>;
+          if (typeof rec.zplBarcode === "string") return rec.zplBarcode;
+          if (typeof rec.value === "string") return rec.value;
+        }
+        return "";
+      })
+      .filter((s) => s.includes("^XA"))
+      .join("\n");
+
+    steps?.push({
+      title: stepLabel || `HepsiJet ZPL Çek (${deliveryNo})`,
+      method: "GET",
+      url,
+      status: res.status,
+      ok: Boolean(zpl),
+      durationMs: Date.now() - t0,
+      requestPreview: `deliveryNo=${deliveryNo}`,
+      responsePreview: zpl ? `ZPL alındı (${zpl.length} karakter)` : text.slice(0, 500),
+    });
+    return { ok: Boolean(zpl), zpl, status: res.status };
+  } catch (err) {
+    steps?.push({
+      title: stepLabel || `HepsiJet ZPL Çek (${deliveryNo})`,
+      method: "GET",
+      url,
+      status: 0,
+      ok: false,
+      durationMs: Date.now() - t0,
+      requestPreview: `deliveryNo=${deliveryNo}`,
+      responsePreview: err instanceof Error ? err.message : String(err),
+    });
+    return { ok: false, zpl: "", status: 0 };
+  }
+}
+
+function expandMahalle(value: string): string {
+  const t = cleanText(value, 120);
+  if (!t) return "";
+  return t.replace(/(?:\s+|^)(?:MAH\.?|MH\.?)$/i, (m) => m.replace(/(?:MAH\.?|MH\.?)$/i, "MAHALLESİ")).trim();
+}
+
+function stripMahalle(value: string): string {
+  const t = cleanText(value, 120);
+  if (!t) return "";
+  return t.replace(/(?:\s+)(?:MAHALLES[İI]|MAH\.?|MH\.?)$/iu, "").trim() || t;
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function testHepsijetConnection(
+  channel: ResolvedChannelConfig,
+): Promise<{ ok: boolean; message: string }> {
+  const creds = parseHepsijetCreds(channel);
+  const auth = await hepsijetGetToken(creds);
+  if (!auth.token) {
+    return { ok: false, message: auth.error || "HepsiJet bağlantısı doğrulanamadı." };
+  }
+  return { ok: true, message: `HepsiJet Kargo bağlantısı doğrulandı (${creds.username}).` };
+}
+
+export async function fetchHepsijetOfficialLabel(
+  channel: ResolvedChannelConfig,
+  order: AdapterOrderRecord,
+  steps?: CargoQueryStep[],
+): Promise<OfficialCarrierLabelResult> {
+  const creds = parseHepsijetCreds(channel);
+  const primaryRef = cleanText(order.trackingNumber || order.rawOrderCode || order.orderCode, 40);
+  const altRef = cleanText(order.rawOrderCode || order.orderCode, 40);
+  if (!primaryRef) {
+    return {
+      ok: false,
+      carrier: "hepsijet",
+      reference: "",
+      barcode: "",
+      zplSize: "4x3.1",
+      zplRotation: 270,
+      error: "Geçerli HepsiJet gönderi/sipariş numarası bulunamadı.",
+    };
+  }
+
+  const auth = await hepsijetGetToken(creds, steps);
+  if (!auth.token) {
+    return {
+      ok: false,
+      carrier: "hepsijet",
+      reference: primaryRef,
+      barcode: primaryRef,
+      zplSize: "4x3.1",
+      zplRotation: 270,
+      error: auth.error || "HepsiJet oturum açılamadı.",
+    };
+  }
+  const token = auth.token;
+
+  // 1. Existing shipment ZPL lookup by trackingNumber
+  const first = await hepsijetFetchZpl(creds.baseUrl, token, primaryRef, steps);
+  if (first.ok) {
+    return {
+      ok: true,
+      carrier: "hepsijet",
+      reference: primaryRef,
+      barcode: primaryRef,
+      zpl: first.zpl,
+      zplSize: "4x3.1",
+      zplRotation: 270,
+    };
+  }
+
+  // 1b. Try rawOrderCode if different from trackingNumber
+  if (altRef && altRef !== primaryRef) {
+    const second = await hepsijetFetchZpl(creds.baseUrl, token, altRef, steps, `HepsiJet ZPL Çek (Sipariş No: ${altRef})`);
+    if (second.ok) {
+      return {
+        ok: true,
+        carrier: "hepsijet",
+        reference: altRef,
+        barcode: altRef,
+        zpl: second.zpl,
+        zplSize: "4x3.1",
+        zplRotation: 270,
+      };
+    }
+  }
+
+  // 2. If sender depot config exists on channel, create shipment via sendDeliveryOrderEnhanced
+  const hasDepotConfig = Boolean(
+    creds.companyName &&
+      creds.abbreviationCode &&
+      creds.xdockCode &&
+      creds.senderAddressId &&
+      creds.depotCity &&
+      creds.depotTown &&
+      creds.depotDistrict &&
+      creds.depotAddress,
+  );
+  if (!hasDepotConfig) {
+    return {
+      ok: false,
+      carrier: "hepsijet",
+      reference: primaryRef,
+      barcode: primaryRef,
+      zplSize: "4x3.1",
+      zplRotation: 270,
+      error:
+        "HepsiJet sisteminde bu barkod için kayıtlı ZPL bulunamadı. Yeni gönderi açmak için Kanallar ekranında HepsiJet depo bilgilerini tanımlayın.",
+    };
+  }
+
+  const addr = resolveAddressParts(order);
+  const phone = normalizeTrPhone(order.phone, "");
+  const phone10 = phone.replace(/^0/, "");
+  if (!addr.city || !addr.town || !addr.address || !phone10) {
+    return {
+      ok: false,
+      carrier: "hepsijet",
+      reference: primaryRef,
+      barcode: primaryRef,
+      zplSize: "4x3.1",
+      zplRotation: 270,
+      error: "HepsiJet gönderisi açmak için alıcı il, ilçe, adres veya telefon bilgisi eksik.",
+    };
+  }
+
+  const fullName = cleanText(order.customerName, 100);
+  const nameParts = fullName.split(" ").filter(Boolean);
+  const firstName = nameParts.slice(0, -1).join(" ") || nameParts[0] || "Müşteri";
+  const lastName = nameParts.length > 1 ? nameParts[nameParts.length - 1] || "Alıcı" : "Alıcı";
+  const district = addr.district || addr.town;
+  const hashHex = await sha256Hex(JSON.stringify([primaryRef, addr.city, addr.town, district, addr.address]));
+  const customerAddressId = `${creds.abbreviationCode}_${hashHex.slice(0, 20)}`;
+  const desi = Math.max(1, Math.min(500, Math.ceil(Number(order.desi) || 1)));
+  const todayIso = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Istanbul",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+
+  const makeBody = (deliveryType: string, districtName: string) => ({
+    company: { name: creds.companyName, abbreviationCode: creds.abbreviationCode },
+    delivery: {
+      customerDeliveryNo: primaryRef,
+      customerOrderId: altRef || primaryRef,
+      totalParcels: "1",
+      desi,
+      deliverySlotOriginal: "0",
+      deliveryDateOriginal: todayIso,
+      deliveryType,
+      product: { productCode: "HX_STD" },
+      receiver: { companyCustomerId: customerAddressId, firstName, lastName, phone1: phone10 },
+      senderAddress: {
+        companyAddressId: creds.senderAddressId,
+        country: { name: "Türkiye" },
+        city: { name: creds.depotCity },
+        town: { name: creds.depotTown },
+        district: { name: creds.depotDistrict },
+        addressLine1: creds.depotAddress,
+      },
+      recipientAddress: {
+        companyAddressId: customerAddressId,
+        country: { name: "Türkiye" },
+        city: { name: addr.city },
+        town: { name: addr.town },
+        district: { name: districtName },
+        addressLine1: addr.address,
+      },
+      recipientPerson: fullName || `${firstName} ${lastName}`,
+      recipientPersonPhone1: phone10,
+    },
+    currentXDock: { abbreviationCode: creds.xdockCode },
+  });
+
+  const stripped = stripMahalle(district);
+  const expanded = expandMahalle(district);
+  const attempts: Array<[string, string]> = [];
+  const pushAttempt = (t: string, d: string) => {
+    if (!d) return;
+    if (!attempts.some((x) => x[0] === t && x[1] === d)) attempts.push([t, d]);
+  };
+  pushAttempt("RETAIL", stripped);
+  pushAttempt("RETAIL", district);
+  pushAttempt("RETAIL", expanded);
+  pushAttempt("MARKETPLACE", stripped || district);
+  pushAttempt("NORMAL", stripped || expanded || district);
+
+  let lastErr = "";
+  for (const [dType, dName] of attempts) {
+    const t0 = Date.now();
+    const sendUrl = `${creds.baseUrl}/delivery/sendDeliveryOrderEnhanced`;
+    try {
+      const r = await fetch(sendUrl, {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json", "X-Auth-Token": token },
+        body: JSON.stringify(makeBody(dType, dName)),
+        signal: AbortSignal.timeout(20000),
+      });
+      const text = await r.text().catch(() => "");
+      let data: Record<string, unknown> | null = null;
+      try {
+        data = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+      } catch {
+        data = null;
+      }
+      const ok = r.ok && (data?.status === "OK" || data?.success === true);
+      steps?.push({
+        title: `HepsiJet Gönderi Aç (${dType})`,
+        method: "POST",
+        url: sendUrl,
+        status: r.status,
+        ok,
+        durationMs: Date.now() - t0,
+        requestPreview: `deliveryNo=${primaryRef}, district=${dName}`,
+        responsePreview: text.slice(0, 500),
+      });
+      if (ok) break;
+      lastErr = String(data?.message || data?.detail || `HTTP ${r.status}`).slice(0, 180);
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  const after = await hepsijetFetchZpl(creds.baseUrl, token, primaryRef, steps, "HepsiJet ZPL Çek (Gönderi Sonrası)");
+  if (after.ok) {
+    return {
+      ok: true,
+      carrier: "hepsijet",
+      reference: primaryRef,
+      barcode: primaryRef,
+      zpl: after.zpl,
+      zplSize: "4x3.1",
+      zplRotation: 270,
+    };
+  }
+
+  return {
+    ok: false,
+    carrier: "hepsijet",
+    reference: primaryRef,
+    barcode: primaryRef,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    error: `HepsiJet resmi ZPL barkodu alınamadı${lastErr ? ` (${lastErr})` : ""}.`,
+  };
+}

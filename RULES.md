@@ -34,6 +34,7 @@ Bu dosya, projenin tüm modüllerinde, Cloudflare Worker'larında ve masaüstü 
 21. **Webhook İmza Doğrulama ve SSRF Koruması:** Shopify, T-Soft veya pazaryerlerinden gelen tüm webhook istekleri işlenmeden önce HMAC imzasıyla (timing-safe karşılaştırma) doğrulanacak. Dış API istekleri sadece izinli alan adlarına yapılacak; kullanıcıdan gelen doğrulanmamış URL'lere `fetch` atılmayacak.
 22. **Girdi Doğrulama, Zaman Aşımı ve Güvenli Hata Yanıtı:** Dışarıdan gelen her veri Zod ile doğrulanacak; tüm dış `fetch` çağrılarında `AbortSignal.timeout` kullanılacak. Dışarıya dönen hata mesajlarında ham stack trace, SQL detayı veya iç sistem bilgisi asla paylaşılmayacak.
 23. **XSS ve Sır (Secret) Sızıntısı Koruması:** Arayüzde ham HTML enjeksiyonu (`dangerouslySetInnerHTML`, `innerHTML`) kullanılmayacak; hiçbir API anahtarı, token veya şifre koda sabit (hardcode) yazılmayacak, sadece Cloudflare Secrets veya şifreli depodan okunacak.
+24. **KVKK ve Kişisel Veri Minimizasyonu (Sipariş, Depo, Muhasebe):** Sipariş, depo, kargo ve muhasebe modüllerinde açık teslimat adresi, TCKN/VKN, telefon, e-posta gibi kişisel veriler yalnızca işin yürütülmesi için zorunlu olan arka uç işlemlerinde (ör. resmi kargo etiketi üretimi veya e-fatura kesimi) sunucu içinde işlenecek; gereksiz yere listeleme/detay ekranlarına, istemci önbelleğine, loglara veya dışa aktarımlara taşınmayacak ve yetkisiz rollere gösterilmeyecek.
 
 ---
 
@@ -41,6 +42,6 @@ Bu dosya, projenin tüm modüllerinde, Cloudflare Worker'larında ve masaüstü 
 Başka bir sohbet penceresinde yeni bir departman/worker geliştirirken sohbeti şu şablonla başlat:
 
 > Bu projede sadece **`workers/<departman-adi>/`** klasöründen sorumlusun.
-> 1. Ekteki `RULES.md` dosyasındaki 23 kurala birebir uy.
+> 1. Ekteki `RULES.md` dosyasındaki 24 kurala birebir uy.
 > 2. Ekteki `packages/shared-contracts/src/` içindeki tip ve arayüzleri (`IChannelAdapter` / `IAccountingAdapter`, `CanonicalProduct`, `CanonicalOrder`, `QueueEvent`) kesinlikle değiştirmeden kullan.
 > 3. Diğer klasörlere dokunma; kendi worker'ın için `package.json`, `wrangler.toml`, mapper katmanı, adaptör implementasyonu ve mock testlerini oluştur.

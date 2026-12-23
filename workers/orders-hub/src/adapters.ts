@@ -1,0 +1,1511 @@
+import type {
+  CargoLabelFallbackData,
+  CargoQueryStep,
+  OrderChannelProvider,
+  OrderLineItemDetail,
+} from "@omni-commerce/shared-contracts";
+import { maskSecretValue, unsealSecret } from "./crypto.js";
+import { testDhlMngConnection, testHepsijetConnection } from "./carrierLabels.js";
+
+export interface ResolvedChannelConfig {
+  readonly id: string;
+  readonly provider: OrderChannelProvider;
+  readonly label: string;
+  readonly codePrefix: string;
+  readonly badgeColor: string;
+  readonly isEnabled: boolean;
+  readonly source: "orders_hub" | "storefront_auto";
+  readonly credentials: Record<string, string>;
+  readonly maskedHint: string;
+  readonly lastStatus: string | null;
+  readonly lastMessage: string | null;
+  readonly updatedAt: string;
+}
+
+export interface AdapterOrderLine {
+  readonly productName: string;
+  readonly barcode: string;
+  readonly sku: string;
+  readonly variant: string;
+  readonly qty: number;
+}
+
+export interface AdapterOrderRecord {
+  readonly orderCode: string;
+  readonly rawOrderCode: string;
+  readonly channelId: string;
+  readonly channelLabel: string;
+  readonly channelProvider: OrderChannelProvider;
+  readonly channelColor: string;
+  readonly dateStr: string;
+  readonly dateMs: number;
+  readonly processStatus: string;
+  readonly customerName: string;
+  readonly customerSub: string;
+  readonly addressSummary: string;
+  readonly cityDistrict: string;
+  readonly city?: string;
+  readonly town?: string;
+  readonly district?: string;
+  readonly streetAddress?: string;
+  readonly phone: string;
+  readonly desi: number;
+  readonly cargo: string;
+  readonly trackingNumber: string;
+  readonly shipmentPackageId: string;
+  readonly isBayi: boolean;
+  readonly isCancelled: boolean;
+  readonly canPrintLabel: boolean;
+  readonly labelBlockedReason: string;
+  readonly totalPrice?: number;
+  readonly currency?: string;
+  readonly items: readonly AdapterOrderLine[];
+}
+
+export interface FetchChannelOrdersOptions {
+  readonly includeAllStatuses?: boolean;
+  readonly daysBack?: number;
+  readonly forceRefresh?: boolean;
+}
+
+export interface FetchChannelOrdersResult {
+  readonly orders: readonly AdapterOrderRecord[];
+  readonly cancelled: readonly AdapterOrderRecord[];
+  readonly warning?: string;
+}
+
+const DEFAULT_BADGE_COLORS: Record<OrderChannelProvider, string> = {
+  tsoft_rest: "#10b981",
+  trendyol: "#f59e0b",
+  hepsiburada: "#ef4444",
+  n11: "#8b5cf6",
+  amazon: "#0ea5e9",
+  dhl_mng: "#eab308",
+  hepsijet: "#6366f1",
+};
+
+const DEFAULT_PREFIXES: Record<OrderChannelProvider, string> = {
+  tsoft_rest: "",
+  trendyol: "TY-",
+  hepsiburada: "HB-",
+  n11: "N11-",
+  amazon: "AMZ-",
+  dhl_mng: "",
+  hepsijet: "",
+};
+
+const DEFAULT_PROVIDER_HOSTS: Record<string, string> = {
+  trendyol: ["apigw", "trendyol", "com"].join("."),
+  hepsiburada: ["oms-external", "hepsiburada", "com"].join("."),
+  n11: ["api", "n11", "com"].join("."),
+  amazon: ["sellingpartnerapi-eu", "amazon", "com"].join("."),
+  amazon_lwa: ["api", "amazon", "com"].join("."),
+};
+
+function resolveProviderBaseUrl(provider: string, override?: string): string {
+  const raw = (override || "").trim().replace(/\/+$/, "");
+  if (raw) {
+    return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  }
+  const host = DEFAULT_PROVIDER_HOSTS[provider] || "";
+  return host ? `https://${host}` : "";
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function str(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return "";
+}
+
+function num(value: unknown, fallback = 0): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const parsed = Number(value.replace(",", ".").trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+export function formatIstanbulDate(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "-";
+  try {
+    const fmt = new Intl.DateTimeFormat("tr-TR", {
+      timeZone: "Europe/Istanbul",
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+    return fmt.format(new Date(ms)).replace(",", "");
+  } catch {
+    return new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+  }
+}
+
+function parseFlexibleDateMs(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value > 1e12 ? value : value * 1000;
+  }
+  const s = str(value);
+  if (!s) return 0;
+  if (/^\d{10,13}$/.test(s)) {
+    const n = Number(s);
+    return n > 1e12 ? n : n * 1000;
+  }
+  const normalized = s.includes("T") ? s : s.replace(" ", "T");
+  const parsed = Date.parse(normalized);
+  if (Number.isFinite(parsed)) return parsed;
+  const fallback = Date.parse(s);
+  return Number.isFinite(fallback) ? fallback : 0;
+}
+
+export function normalizeCarrierName(raw: string): string {
+  const up = raw.toLocaleUpperCase("tr-TR").trim();
+  if (!up) return "-";
+  if (up.includes("HEPSİJET") || up.includes("HEPSIJET") || up.includes("HJ")) return "HepsiJet";
+  if (up.includes("MNG") || up.includes("DHL")) return "DHL";
+  if (up.includes("YURTİÇİ") || up.includes("YURTICI")) return "Yurtiçi";
+  if (up.includes("ARAS")) return "Aras";
+  if (up.includes("SÜRAT") || up.includes("SURAT")) return "Sürat";
+  if (up.includes("PTT")) return "PTT";
+  if (up.includes("KOLAY GELSİN") || up.includes("KOLAYGELSIN")) return "Kolay Gelsin";
+  if (up.includes("TEX") || up.includes("TRENDYOL EXPRESS")) return "Trendyol Express";
+  if (up.includes("ADRESE TESLİM") || up.includes("ADRESE TESLIM")) return "Adrese Teslim";
+  return raw.trim();
+}
+
+function normalizeStoreBaseUrl(domain: string): string {
+  const clean = domain.trim().replace(/\/+$/, "");
+  if (!clean) return "";
+  return /^https?:\/\//i.test(clean) ? clean : `https://${clean}`;
+}
+
+function encodeBasicAuth(user: string, pass: string): string {
+  const bytes = new TextEncoder().encode(`${user}:${pass}`);
+  let binary = "";
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary);
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+export function buildMaskedHint(provider: OrderChannelProvider, creds: Record<string, string>): string {
+  switch (provider) {
+    case "trendyol":
+      return `Satıcı: ${creds.supplierId || "-"} / Key: ${maskSecretValue(creds.apiKey || "")}`;
+    case "hepsiburada":
+      return `Merchant: ${creds.merchantId || "-"}`;
+    case "n11":
+      return `AppKey: ${maskSecretValue(creds.appKey || "")}`;
+    case "amazon":
+      return `Marketplace: ${creds.marketplaceId || "A33AVAJ2PDY3EV"}`;
+    case "tsoft_rest":
+      return `${creds.storeDomain || "-"} (${maskSecretValue(creds.username || "")})`;
+    case "dhl_mng":
+      return `Müşteri: ${maskSecretValue(creds.customerNumber || creds.username || "")}`;
+    case "hepsijet":
+      return `Kullanıcı: ${maskSecretValue(creds.username || "")}`;
+  }
+}
+
+export async function loadTenantOrderChannels(
+  db: D1Database,
+  tenantId: string,
+  encryptionKey: string,
+): Promise<ResolvedChannelConfig[]> {
+  const result: ResolvedChannelConfig[] = [];
+
+  // 1) Auto-discover T-Soft storefronts configured in Connect ERP (read-only)
+  try {
+    const sfRows = await db
+      .prepare(
+        `SELECT id, label, store_domain, encrypted_credentials_json, is_enabled, last_sync_status, last_sync_message, updated_at
+         FROM storefront_connections
+         WHERE tenant_id = ? AND is_enabled = 1
+         ORDER BY created_at ASC`,
+      )
+      .bind(tenantId)
+      .all<{
+        id: string;
+        label: string;
+        store_domain: string;
+        encrypted_credentials_json: string;
+        is_enabled: number;
+        last_sync_status: string | null;
+        last_sync_message: string | null;
+        updated_at: string;
+      }>();
+
+    for (const row of sfRows.results) {
+      try {
+        const parsed = JSON.parse(await unsealSecret(row.encrypted_credentials_json, encryptionKey)) as {
+          restV1Username?: string;
+          restV1Password?: string;
+        };
+        if (parsed.restV1Username?.trim() && parsed.restV1Password?.trim()) {
+          const creds: Record<string, string> = {
+            storeDomain: row.store_domain,
+            username: parsed.restV1Username.trim(),
+            password: parsed.restV1Password.trim(),
+          };
+          result.push({
+            id: `sf_${row.id}`,
+            provider: "tsoft_rest",
+            label: row.label ? `T-Soft (${row.label})` : "T-Soft",
+            codePrefix: "",
+            badgeColor: DEFAULT_BADGE_COLORS.tsoft_rest,
+            isEnabled: row.is_enabled === 1,
+            source: "storefront_auto",
+            credentials: creds,
+            maskedHint: buildMaskedHint("tsoft_rest", creds),
+            lastStatus: row.last_sync_status,
+            lastMessage: row.last_sync_message,
+            updatedAt: row.updated_at,
+          });
+        }
+      } catch {
+        // Ignore decrypt error on unrelated storefront row
+      }
+    }
+  } catch {
+    // storefront_connections table may not exist yet on fresh tenant
+  }
+
+  // 2) Explicit Orders Hub connections (Trendyol, Hepsiburada, N11, Amazon, extra T-Soft, Carriers)
+  const chRows = await db
+    .prepare(
+      `SELECT id, provider, label, code_prefix, badge_color, encrypted_credentials_json, is_enabled, last_status, last_message, updated_at
+       FROM order_channel_connections
+       WHERE tenant_id = ?
+       ORDER BY created_at ASC`,
+    )
+    .bind(tenantId)
+    .all<{
+      id: string;
+      provider: OrderChannelProvider;
+      label: string;
+      code_prefix: string;
+      badge_color: string;
+      encrypted_credentials_json: string;
+      is_enabled: number;
+      last_status: string | null;
+      last_message: string | null;
+      updated_at: string;
+    }>();
+
+  for (const row of chRows.results) {
+    let creds: Record<string, string> = {};
+    try {
+      creds = JSON.parse(await unsealSecret(row.encrypted_credentials_json, encryptionKey)) as Record<string, string>;
+    } catch {
+      creds = {};
+    }
+    result.push({
+      id: row.id,
+      provider: row.provider,
+      label: row.label,
+      codePrefix: row.code_prefix || DEFAULT_PREFIXES[row.provider],
+      badgeColor: row.badge_color || DEFAULT_BADGE_COLORS[row.provider],
+      isEnabled: row.is_enabled === 1,
+      source: "orders_hub",
+      credentials: creds,
+      maskedHint: buildMaskedHint(row.provider, creds),
+      lastStatus: row.last_status,
+      lastMessage: row.last_message,
+      updatedAt: row.updated_at,
+    });
+  }
+
+  return result;
+}
+
+// ---------- T-SOFT REST V1 ADAPTER ----------
+
+const TSOFT_TOKEN_CACHE = new Map<string, { token: string; expiresAt: number }>();
+const TSOFT_TOKEN_TTL_MS = 20 * 60 * 1000;
+
+const CHANNEL_ORDERS_CACHE = new Map<string, { result: FetchChannelOrdersResult; expiresAt: number }>();
+const CHANNEL_ORDERS_TTL_MS = 30 * 1000;
+
+async function tsoftRestLogin(
+  baseUrl: string,
+  username: string,
+  password: string,
+  bypassCache = false,
+): Promise<string> {
+  const cacheKey = `${baseUrl}|${username}`;
+  if (!bypassCache) {
+    const cached = TSOFT_TOKEN_CACHE.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.token;
+    }
+  }
+  const form = new URLSearchParams();
+  form.set("pass", password);
+  const res = await fetch(`${baseUrl}/rest1/auth/login/${encodeURIComponent(username)}`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: form.toString(),
+    signal: AbortSignal.timeout(12000),
+  });
+  const json = asRecord(await res.json().catch(() => ({})));
+  const data = asArray(json.data);
+  const first = asRecord(data[0]);
+  const token = str(first.token);
+  if (!res.ok || !token) {
+    TSOFT_TOKEN_CACHE.delete(cacheKey);
+    throw new Error(`T-Soft REST v1 giriş hatası (HTTP ${res.status})`);
+  }
+  TSOFT_TOKEN_CACHE.set(cacheKey, { token, expiresAt: Date.now() + TSOFT_TOKEN_TTL_MS });
+  return token;
+}
+
+async function tsoftRestPost(
+  baseUrl: string,
+  path: string,
+  token: string,
+  params: Record<string, string>,
+): Promise<{ ok: boolean; data: unknown[]; message: string; status: number }> {
+  const form = new URLSearchParams();
+  form.set("token", token);
+  for (const [k, v] of Object.entries(params)) {
+    form.set(k, v);
+  }
+  const res = await fetch(`${baseUrl}/rest1/${path}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+    },
+    body: form.toString(),
+    signal: AbortSignal.timeout(12000),
+  });
+  const json = asRecord(await res.json().catch(() => ({})));
+  const rawMsg = json.message;
+  const msgArr = Array.isArray(rawMsg) ? rawMsg : rawMsg ? [rawMsg] : [];
+  const message = msgArr
+    .map((m) => {
+      const r = asRecord(m);
+      const code = str(r.code);
+      const txt = Array.isArray(r.text) ? r.text.map((x) => str(x)).filter(Boolean).join(" ") : str(r.text);
+      return [code, txt].filter(Boolean).join(": ");
+    })
+    .filter(Boolean)
+    .join(" | ");
+  const ok = res.ok && json.success !== false;
+  const data = Array.isArray(json.data) ? json.data : json.data ? [json.data] : [];
+  return { ok, data, message, status: res.status };
+}
+
+const TSOFT_STATUS_LABELS: Record<string, string> = {
+  "1": "Yeni Sipariş",
+  "2": "Onaylandı",
+  "3": "Ürün Hazırlanıyor",
+  "4": "İptal Edildi",
+  "5": "Kargo Hazır",
+  "6": "Kargoya Verildi",
+  "7": "Ödeme Yapıldı",
+  "8": "Teslim Edildi",
+  "9": "İptal Edildi",
+  "11": "Müşteri İptal",
+};
+
+function isTsoftPendingStatus(statusId: string, statusText: string): boolean {
+  if (statusId === "3" || statusId === "5" || statusId === "7" || statusId === "1" || statusId === "2") return true;
+  const low = statusText.toLocaleLowerCase("tr-TR");
+  return (
+    low.includes("hazırlan") ||
+    low.includes("hazirlan") ||
+    low.includes("kargo hazır") ||
+    low.includes("kargo hazir") ||
+    low.includes("ödeme yapıldı") ||
+    low.includes("odeme yapildi") ||
+    low.includes("yeni sipariş") ||
+    low.includes("onaylandı")
+  );
+}
+
+function isTsoftCancelledStatus(statusId: string, statusText: string): boolean {
+  if (statusId === "4" || statusId === "9" || statusId === "11") return true;
+  return statusText.toLocaleLowerCase("tr-TR").includes("iptal");
+}
+
+function formatTsoftSqlDate(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} 00:00:00`;
+}
+
+function mapTsoftOrder(
+  raw: Record<string, unknown>,
+  channel: ResolvedChannelConfig,
+  statusIdOverride: string,
+  isCancelled: boolean,
+): AdapterOrderRecord {
+  const statusId = str(raw.OrderStatusId) || statusIdOverride;
+  const rawCode = str(raw.OrderCode) || str(raw.OrderId);
+  const orderCode = channel.codePrefix ? `${channel.codePrefix}${rawCode}` : rawCode;
+  const dateMs = parseFlexibleDateMs(raw.OrderDateTimeStamp || raw.OrderDate || raw.UpdateDate);
+  const statusText = str(raw.OrderStatus) || TSOFT_STATUS_LABELS[statusId] || "Ürün Hazırlanıyor";
+
+  const delObj = asRecord(raw.DeliveryAddress);
+  const invObj = asRecord(raw.InvoiceAddress);
+  const custObj = asRecord(raw.Customer);
+
+  const deliveryName =
+    str(raw.DeliveryName) ||
+    str(delObj.Fullname) ||
+    str(delObj.Name) ||
+    `${str(delObj.FirstName)} ${str(delObj.LastName)}`.trim() ||
+    str(raw.CustomerName);
+  const customerName =
+    str(raw.CustomerName) ||
+    str(custObj.Name) ||
+    `${str(custObj.FirstName)} ${str(custObj.LastName)}`.trim();
+  const invoiceName =
+    str(raw.InvoicePersonName) ||
+    str(raw.InvoiceName) ||
+    str(invObj.Fullname) ||
+    str(invObj.Name) ||
+    `${str(invObj.FirstName)} ${str(invObj.LastName)}`.trim();
+  const companyName =
+    str(raw.InvoiceCompanyName) ||
+    str(raw.InvoiceCompany) ||
+    str(invObj.Company) ||
+    str(delObj.Company) ||
+    str(raw.Company);
+  const groupName = (str(raw.CustomerGroupName) || str(custObj.CustomerGroupName)).toLocaleUpperCase("tr-TR");
+  const isBayi =
+    groupName.includes("BAYİ") ||
+    groupName.includes("BAYI") ||
+    groupName.includes("TOPTAN") ||
+    str(raw.Cargo).toLocaleUpperCase("tr-TR").includes("ADRESE TESL");
+
+  const primaryName = isBayi && companyName ? companyName : deliveryName || customerName || invoiceName || "-";
+  let customerSub = "";
+  if (isBayi && customerName && customerName.toLowerCase() !== primaryName.toLowerCase()) {
+    customerSub = `Üye: ${customerName}`;
+  } else if (invoiceName && invoiceName.toLowerCase() !== primaryName.toLowerCase()) {
+    customerSub = `Fatura: ${invoiceName}`;
+  }
+
+  const city = str(raw.DeliveryCity) || str(delObj.City) || str(raw.InvoiceCity) || str(invObj.City);
+  const town = str(raw.DeliveryTown) || str(delObj.Town) || str(raw.InvoiceTown) || str(invObj.Town);
+  const district =
+    str(delObj.District) ||
+    str(delObj.Neighbourhood) ||
+    str(delObj.Neighborhood) ||
+    str(delObj.Quarter) ||
+    str(delObj.Mahalle) ||
+    str(raw.DeliveryDistrict) ||
+    str(raw.DeliveryNeighbourhood) ||
+    str(raw.DeliveryQuarter) ||
+    str(raw.DeliveryMahalle);
+  const address =
+    (typeof raw.DeliveryAddress === "string" ? str(raw.DeliveryAddress) : str(delObj.Address)) ||
+    (typeof raw.InvoiceAddress === "string" ? str(raw.InvoiceAddress) : str(invObj.Address));
+  const cityDistrict = [town, city].filter(Boolean).join(" / ");
+  const addressSummary = [address, cityDistrict].filter(Boolean).join(" - ");
+  const cargo = normalizeCarrierName(str(raw.Cargo) || str(raw.CargoService));
+  const trackingNumber =
+    str(raw.CargoTrackingNumber) ||
+    str(raw.CargoTrackingCode) ||
+    str(raw.CargoBarcode) ||
+    str(raw.CargoCode) ||
+    rawCode;
+
+  // Parse inline OrderDetails returned by rest1/order/get when FetchProductData=1
+  const rawDetails = asArray(raw.OrderDetails);
+  const items: AdapterOrderLine[] = rawDetails.map((entry) => {
+    const r = asRecord(entry);
+    const variantParts = [str(r.Property1), str(r.Property2)].filter(Boolean);
+    return {
+      productName: str(r.ProductName) || str(r.ProductCode) || "Ürün",
+      barcode: str(r.Barcode) || str(r.SubProductCode) || str(r.ProductCode),
+      sku: str(r.ProductCode) || str(r.SubProductCode),
+      variant: variantParts.join(" / "),
+      qty: Math.max(1, num(r.Quantity, 1)),
+    };
+  });
+
+  const totalQty = items.reduce((sum, i) => sum + i.qty, 0);
+  const desi = Math.max(1, num(raw.TotalDesi || raw.Desi, Math.max(1, totalQty)));
+  const isCargoReady = statusId === "5" || statusText.toLocaleLowerCase("tr-TR").includes("kargo hazır");
+  const canPrintLabel = !isBayi && !isCancelled && isCargoReady;
+
+  return {
+    orderCode,
+    rawOrderCode: rawCode,
+    channelId: channel.id,
+    channelLabel: channel.label,
+    channelProvider: channel.provider,
+    channelColor: channel.badgeColor,
+    dateStr: formatIstanbulDate(dateMs),
+    dateMs,
+    processStatus: statusText,
+    customerName: primaryName,
+    customerSub,
+    addressSummary,
+    cityDistrict,
+    city,
+    town,
+    district,
+    streetAddress: address,
+    phone:
+      str(delObj.Mobile) ||
+      str(delObj.Phone) ||
+      str(raw.DeliveryMobile) ||
+      str(raw.DeliveryTel) ||
+      str(raw.CustomerPhone) ||
+      str(invObj.Mobile) ||
+      str(invObj.Phone),
+    desi,
+    cargo,
+    trackingNumber,
+    shipmentPackageId: str(raw.OrderId),
+    isBayi,
+    isCancelled,
+    canPrintLabel,
+    labelBlockedReason: isBayi ? "BAYİ SİPARİŞİ" : !isCargoReady ? "Kargo Hazır bekleniyor" : "",
+    totalPrice: num(raw.OrderTotalPrice ?? raw.TotalPrice ?? raw.GeneralTotal, 0),
+    currency: str(raw.Currency) || "TRY",
+    items,
+  };
+}
+
+async function fetchTsoftOrders(
+  channel: ResolvedChannelConfig,
+  opts?: FetchChannelOrdersOptions,
+): Promise<FetchChannelOrdersResult> {
+  const baseUrl = normalizeStoreBaseUrl(channel.credentials.storeDomain || "");
+  const username = channel.credentials.username || "";
+  const password = channel.credentials.password || "";
+  if (!baseUrl || !username || !password) {
+    return { orders: [], cancelled: [], warning: `${channel.label}: T-Soft REST v1 bilgileri eksik.` };
+  }
+
+  const token = await tsoftRestLogin(baseUrl, username, password);
+  const includeAll = Boolean(opts?.includeAllStatuses);
+  const daysBack = Math.min(365, Math.max(1, opts?.daysBack ?? (includeAll ? 30 : 14)));
+  const startUnix = String(Math.floor((Date.now() - daysBack * 24 * 3600 * 1000) / 1000));
+
+  const baseParams: Record<string, string> = {
+    OrderDateTimeStart: startUnix,
+    FetchProductData: "1",
+    FetchCustomerData: "1",
+    FetchInvoiceAddress: "1",
+    FetchDeliveryAddress: "1",
+    FetchCargoDetail: "1",
+    limit: includeAll ? "500" : "300",
+    orderby: "OrderId DESC",
+  };
+
+  if (includeAll) {
+    // Official T-Soft REST v1 spec (V00182 p.91): default query returns statuses 2,3,4,5,6,7,8,11,12,13;
+    // status 1 (Onay Bekliyor), 9 (İptal Edildi) and 10 (İade Edildi) must be queried explicitly.
+    const [primary, status1, status9, status10] = await Promise.all([
+      tsoftRestPost(baseUrl, "order/get", token, baseParams),
+      tsoftRestPost(baseUrl, "order/get", token, { ...baseParams, OrderStatusId: "1" }).catch(() => ({ ok: false, data: [] as unknown[], message: "" })),
+      tsoftRestPost(baseUrl, "order/get", token, { ...baseParams, OrderStatusId: "9" }).catch(() => ({ ok: false, data: [] as unknown[], message: "" })),
+      tsoftRestPost(baseUrl, "order/get", token, { ...baseParams, OrderStatusId: "10" }).catch(() => ({ ok: false, data: [] as unknown[], message: "" })),
+    ]);
+
+    if (!primary.ok && primary.message) {
+      return {
+        orders: [],
+        cancelled: [],
+        warning: `${channel.label}: T-Soft sipariş çekimi hatası — ${primary.message}`,
+      };
+    }
+
+    const seen = new Set<string>();
+    const orders: AdapterOrderRecord[] = [];
+    const combined = [...primary.data, ...status1.data, ...status9.data, ...status10.data];
+
+    for (const item of combined) {
+      const raw = asRecord(item);
+      const statusId = str(raw.OrderStatusId);
+      const statusText = str(raw.OrderStatus);
+      const lower = statusText.toLocaleLowerCase("tr-TR");
+      const isCancelledOrReturned =
+        isTsoftCancelledStatus(statusId, statusText) || statusId === "10" || lower.includes("iade");
+      const rec = mapTsoftOrder(raw, channel, statusId || "3", isCancelledOrReturned);
+      if (rec.rawOrderCode && !seen.has(rec.orderCode)) {
+        seen.add(rec.orderCode);
+        orders.push(rec);
+      }
+    }
+
+    return { orders, cancelled: [] };
+  }
+
+  // Official T-Soft REST v1 endpoint: POST /rest1/order/get (V00182 p.70-76)
+  const primary = await tsoftRestPost(baseUrl, "order/get", token, baseParams);
+
+  if (!primary.ok && primary.message) {
+    return {
+      orders: [],
+      cancelled: [],
+      warning: `${channel.label}: T-Soft sipariş çekimi hatası — ${primary.message}`,
+    };
+  }
+
+  const seen = new Set<string>();
+  const orders: AdapterOrderRecord[] = [];
+  const cancelled: AdapterOrderRecord[] = [];
+
+  for (const item of primary.data) {
+    const raw = asRecord(item);
+    const statusId = str(raw.OrderStatusId);
+    const statusText = str(raw.OrderStatus);
+    if (isTsoftCancelledStatus(statusId, statusText)) {
+      const rec = mapTsoftOrder(raw, channel, statusId || "4", true);
+      if (rec.rawOrderCode && !seen.has(`c:${rec.orderCode}`)) {
+        seen.add(`c:${rec.orderCode}`);
+        cancelled.push(rec);
+      }
+      continue;
+    }
+    if (isTsoftPendingStatus(statusId, statusText)) {
+      const rec = mapTsoftOrder(raw, channel, statusId || "3", false);
+      if (rec.rawOrderCode && !seen.has(rec.orderCode)) {
+        seen.add(rec.orderCode);
+        orders.push(rec);
+      }
+    }
+  }
+
+  return { orders, cancelled };
+}
+
+export async function fetchTsoftOrderLines(
+  channel: ResolvedChannelConfig,
+  rawOrderCode: string,
+): Promise<AdapterOrderLine[]> {
+  const baseUrl = normalizeStoreBaseUrl(channel.credentials.storeDomain || "");
+  const username = channel.credentials.username || "";
+  const password = channel.credentials.password || "";
+  if (!baseUrl || !username || !password || !rawOrderCode) return [];
+  const token = await tsoftRestLogin(baseUrl, username, password);
+  const res = await tsoftRestPost(baseUrl, "order/get", token, {
+    OrderCode: rawOrderCode,
+    FetchProductData: "1",
+    limit: "5",
+  });
+  const targetNorm = rawOrderCode.trim().toUpperCase();
+  const matched = res.data
+    .map(asRecord)
+    .find((row) => {
+      const code = str(row.OrderCode).toUpperCase();
+      const id = str(row.OrderId).toUpperCase();
+      return (code && code === targetNorm) || (id && id === targetNorm);
+    });
+  if (!matched) return [];
+  const details = asArray(matched.OrderDetails);
+  const lines: AdapterOrderLine[] = [];
+  for (const entry of details) {
+    const r = asRecord(entry);
+    const qty = num(r.Quantity, 1);
+    if (qty <= 0) continue;
+    const variantParts = [str(r.Property1), str(r.Property2)].filter(Boolean);
+    lines.push({
+      productName: str(r.ProductName) || str(r.ProductCode) || "Ürün",
+      barcode: str(r.Barcode) || str(r.SubProductCode) || str(r.ProductCode),
+      sku: str(r.ProductCode) || str(r.SubProductCode),
+      variant: variantParts.join(" / "),
+      qty,
+    });
+  }
+  return lines;
+}
+
+// ---------- TRENDYOL ADAPTER ----------
+
+const TRENDYOL_STATUS_MAP: Record<string, string> = {
+  Created: "Yeni Sipariş",
+  Picking: "Hazırlanıyor",
+  Invoiced: "Faturalandı",
+  Shipped: "Kargoda",
+  Delivered: "Teslim Edildi",
+  UnDelivered: "Teslim Edilemedi",
+  Returned: "İade Edildi",
+  Cancelled: "İptal Edildi",
+};
+
+function mapTrendyolPackage(
+  raw: Record<string, unknown>,
+  channel: ResolvedChannelConfig,
+  isCancelled: boolean,
+): AdapterOrderRecord {
+  const orderNumber = str(raw.orderNumber) || str(raw.id);
+  const prefix = channel.codePrefix || "TY-";
+  const orderCode = `${prefix}${orderNumber}`;
+  const dateMs = parseFlexibleDateMs(raw.orderDate);
+  const ship = asRecord(raw.shipmentAddress);
+  const inv = asRecord(raw.invoiceAddress);
+  const shipFull = str(ship.fullName) || `${str(ship.firstName)} ${str(ship.lastName)}`.trim();
+  const invFull = str(inv.fullName) || `${str(inv.firstName)} ${str(inv.lastName)}`.trim();
+  const customerName = shipFull || `${str(raw.customerFirstName)} ${str(raw.customerLastName)}`.trim() || "-";
+  const customerSub = invFull && invFull.toLowerCase() !== customerName.toLowerCase() ? `Fatura: ${invFull}` : "";
+  const cityDistrict = [str(ship.district), str(ship.city)].filter(Boolean).join(" / ");
+  const addressSummary = [str(ship.fullAddress || ship.address1), cityDistrict].filter(Boolean).join(" - ");
+  const cargo = normalizeCarrierName(str(raw.cargoProviderName));
+  const trackingNumber = str(raw.cargoTrackingNumber) || orderNumber;
+  const rawStatus = str(raw.status);
+
+  const lines = asArray(raw.lines).map((line): AdapterOrderLine => {
+    const l = asRecord(line);
+    const variant = [str(l.productColor), str(l.productSize)].filter(Boolean).join(" / ");
+    return {
+      productName: str(l.productName) || str(l.merchantSku) || "Ürün",
+      barcode: str(l.barcode) || str(l.merchantSku),
+      sku: str(l.merchantSku) || str(l.sku),
+      variant,
+      qty: Math.max(1, num(l.quantity, 1)),
+    };
+  });
+
+  const totalQty = lines.reduce((sum, l) => sum + l.qty, 0);
+  const desi = Math.max(1, num(raw.cargoDeci, Math.max(1, totalQty)));
+
+  return {
+    orderCode,
+    rawOrderCode: orderNumber,
+    channelId: channel.id,
+    channelLabel: channel.label,
+    channelProvider: channel.provider,
+    channelColor: channel.badgeColor,
+    dateStr: formatIstanbulDate(dateMs),
+    dateMs,
+    processStatus: TRENDYOL_STATUS_MAP[rawStatus] || rawStatus || "Yeni Sipariş",
+    customerName,
+    customerSub,
+    addressSummary,
+    cityDistrict,
+    phone: str(ship.phone),
+    desi,
+    cargo,
+    trackingNumber,
+    shipmentPackageId: str(raw.id),
+    isBayi: false,
+    isCancelled,
+    canPrintLabel: !isCancelled && Boolean(trackingNumber),
+    labelBlockedReason: !trackingNumber ? "Takip no bekleniyor" : "",
+    totalPrice: num(raw.totalPrice ?? raw.grossAmount, 0),
+    currency: str(raw.currencyCode) || "TRY",
+    items: lines,
+  };
+}
+
+async function fetchTrendyolOrders(
+  channel: ResolvedChannelConfig,
+  opts?: FetchChannelOrdersOptions,
+): Promise<FetchChannelOrdersResult> {
+  const supplierId = (channel.credentials.supplierId || "").trim();
+  const apiKey = (channel.credentials.apiKey || "").trim();
+  const apiSecret = (channel.credentials.apiSecret || "").trim();
+  const apiBase = resolveProviderBaseUrl("trendyol", channel.credentials.apiBaseUrl);
+  if (!supplierId || !apiKey || !apiSecret) {
+    return { orders: [], cancelled: [], warning: `${channel.label}: Trendyol API bilgileri eksik.` };
+  }
+
+  const headers = {
+    Authorization: `Basic ${encodeBasicAuth(apiKey, apiSecret)}`,
+    "User-Agent": `${supplierId} - SelfIntegration`,
+    Accept: "application/json",
+  };
+  const now = Date.now();
+  const daysBack = Math.min(14, Math.max(1, opts?.daysBack ?? 14));
+  const startDate = now - daysBack * 24 * 3600 * 1000;
+
+  if (opts?.includeAllStatuses) {
+    const allUrl = `${apiBase}/integration/order/sellers/${encodeURIComponent(supplierId)}/orders?startDate=${startDate}&endDate=${now}&size=200&orderByField=PackageLastModifiedDate&orderByDirection=DESC`;
+    const res = await fetch(allUrl, { headers, signal: AbortSignal.timeout(12000) });
+    if (!res.ok) {
+      return {
+        orders: [],
+        cancelled: [],
+        warning: `${channel.label}: Trendyol sipariş çekimi başarısız (HTTP ${res.status}).`,
+      };
+    }
+    const json = asRecord(await res.json().catch(() => ({})));
+    const orders = asArray(json.content).map((item) => {
+      const raw = asRecord(item);
+      const st = str(raw.status);
+      const isCanc = st === "Cancelled" || st === "Returned";
+      return mapTrendyolPackage(raw, channel, isCanc);
+    });
+    return { orders, cancelled: [] };
+  }
+
+  const activeUrl = `${apiBase}/integration/order/sellers/${encodeURIComponent(supplierId)}/orders?status=Created,Picking,Invoiced&size=100&orderByField=PackageLastModifiedDate&orderByDirection=DESC`;
+  const cancelUrl = `${apiBase}/integration/order/sellers/${encodeURIComponent(supplierId)}/orders?status=Cancelled&startDate=${startDate}&endDate=${now}&size=50`;
+
+  const [activeRes, cancelRes] = await Promise.all([
+    fetch(activeUrl, { headers, signal: AbortSignal.timeout(12000) }),
+    fetch(cancelUrl, { headers, signal: AbortSignal.timeout(12000) }).catch(() => null),
+  ]);
+
+  if (!activeRes.ok) {
+    return {
+      orders: [],
+      cancelled: [],
+      warning: `${channel.label}: Trendyol sipariş çekimi başarısız (HTTP ${activeRes.status}).`,
+    };
+  }
+
+  const activeJson = asRecord(await activeRes.json().catch(() => ({})));
+  const orders = asArray(activeJson.content).map((item) => mapTrendyolPackage(asRecord(item), channel, false));
+
+  let cancelled: AdapterOrderRecord[] = [];
+  if (cancelRes && cancelRes.ok) {
+    const cancelJson = asRecord(await cancelRes.json().catch(() => ({})));
+    cancelled = asArray(cancelJson.content).map((item) => mapTrendyolPackage(asRecord(item), channel, true));
+  }
+
+  return { orders, cancelled };
+}
+
+export async function fetchTrendyolCommonLabel(
+  channel: ResolvedChannelConfig,
+  trackingNumber: string,
+  steps?: CargoQueryStep[],
+): Promise<{ zpl?: string; error?: string }> {
+  const supplierId = (channel.credentials.supplierId || "").trim();
+  const apiKey = (channel.credentials.apiKey || "").trim();
+  const apiSecret = (channel.credentials.apiSecret || "").trim();
+  const apiBase = resolveProviderBaseUrl("trendyol", channel.credentials.apiBaseUrl);
+  if (!supplierId || !apiKey || !apiSecret || !trackingNumber) {
+    return { error: "Trendyol kimlik veya takip numarası eksik." };
+  }
+
+  const headers = {
+    Authorization: `Basic ${encodeBasicAuth(apiKey, apiSecret)}`,
+    "User-Agent": `${supplierId} - SelfIntegration`,
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  };
+  const baseUrl = `${apiBase}/integration/sellers/${encodeURIComponent(supplierId)}/common-label/${encodeURIComponent(trackingNumber)}`;
+
+  const t0 = Date.now();
+  const getRes = await fetch(`${baseUrl}?format=ZPL`, { headers, signal: AbortSignal.timeout(12000) });
+  const getText = await getRes.text();
+  steps?.push({
+    title: "Trendyol Common Label (GET)",
+    method: "GET",
+    url: `${baseUrl}?format=ZPL`,
+    status: getRes.status,
+    ok: getRes.ok,
+    durationMs: Date.now() - t0,
+    requestPreview: `trackingNumber=${trackingNumber}`,
+    responsePreview: getText.slice(0, 600),
+  });
+
+  const extractZpl = (rawText: string): string => {
+    try {
+      const parsed = asRecord(JSON.parse(rawText));
+      const dataArr = asArray(parsed.data);
+      const first = asRecord(dataArr[0]);
+      return str(first.label) || str(parsed.label) || "";
+    } catch {
+      return rawText.includes("^XA") ? rawText : "";
+    }
+  };
+
+  if (getRes.ok) {
+    const zpl = extractZpl(getText);
+    if (zpl) return { zpl };
+  }
+
+  const t1 = Date.now();
+  const postBody = JSON.stringify({ format: "ZPL", boxQuantity: 1, volumetricHeight: 0 });
+  const postRes = await fetch(baseUrl, {
+    method: "POST",
+    headers,
+    body: postBody,
+    signal: AbortSignal.timeout(12000),
+  });
+  const postText = await postRes.text();
+  steps?.push({
+    title: "Trendyol Common Label Oluştur (POST)",
+    method: "POST",
+    url: baseUrl,
+    status: postRes.status,
+    ok: postRes.ok,
+    durationMs: Date.now() - t1,
+    requestPreview: postBody,
+    responsePreview: postText.slice(0, 600),
+  });
+
+  if (postRes.ok) {
+    const zplImmediate = extractZpl(postText);
+    if (zplImmediate) return { zpl: zplImmediate };
+    const t2 = Date.now();
+    const retryRes = await fetch(`${baseUrl}?format=ZPL`, { headers, signal: AbortSignal.timeout(12000) });
+    const retryText = await retryRes.text();
+    steps?.push({
+      title: "Trendyol Common Label Tekrar Oku (GET)",
+      method: "GET",
+      url: `${baseUrl}?format=ZPL`,
+      status: retryRes.status,
+      ok: retryRes.ok,
+      durationMs: Date.now() - t2,
+      requestPreview: `trackingNumber=${trackingNumber}`,
+      responsePreview: retryText.slice(0, 600),
+    });
+    const zpl = extractZpl(retryText);
+    if (zpl) return { zpl };
+  }
+
+  return { error: `Trendyol ortak barkod alınamadı (HTTP ${getRes.status})` };
+}
+
+// ---------- HEPSIBURADA ADAPTER ----------
+
+function mapHepsiburadaPackage(
+  raw: Record<string, unknown>,
+  channel: ResolvedChannelConfig,
+  isCancelled: boolean,
+): AdapterOrderRecord {
+  const pkgNo = str(raw.packageNumber) || str(raw.orderNumber) || str(raw.id);
+  const firstOrderNum = str(raw.orderNumber) || str(asRecord(asArray(raw.items)[0]).orderNumber) || pkgNo;
+  const prefix = channel.codePrefix || "HB-";
+  const orderCode = `${prefix}${firstOrderNum}`;
+  const dateMs = parseFlexibleDateMs(raw.issueDate || raw.orderDate || raw.createdDate);
+  const recipient = str(raw.recipientName) || str(raw.customerName) || "-";
+  const billingName = str(asRecord(raw.billingAddress).name) || str(raw.billingName);
+  const customerSub =
+    billingName && billingName.toLowerCase() !== recipient.toLowerCase() ? `Fatura: ${billingName}` : "";
+  const ship = asRecord(raw.shippingAddress);
+  const cityDistrict = [str(ship.town || raw.shippingTown), str(ship.city || raw.shippingCity)]
+    .filter(Boolean)
+    .join(" / ");
+  const addressSummary = [str(ship.address || raw.shippingAddressDetail), cityDistrict].filter(Boolean).join(" - ");
+  const cargo = normalizeCarrierName(str(raw.cargoCompany) || "HepsiJet");
+  const trackingNumber = str(raw.barcode) || pkgNo;
+
+  const lines = asArray(raw.items).map((item): AdapterOrderLine => {
+    const it = asRecord(item);
+    return {
+      productName: str(it.productName) || str(it.merchantSku) || "Ürün",
+      barcode: str(it.productBarcode) || str(it.merchantSku) || str(it.sku),
+      sku: str(it.merchantSku) || str(it.sku),
+      variant: str(it.properties || it.variant),
+      qty: Math.max(1, num(it.quantity, 1)),
+    };
+  });
+
+  const totalQty = lines.reduce((sum, l) => sum + l.qty, 0);
+  const desi = Math.max(1, num(raw.totalDeci || raw.deci, Math.max(1, totalQty)));
+
+  return {
+    orderCode,
+    rawOrderCode: firstOrderNum,
+    channelId: channel.id,
+    channelLabel: channel.label,
+    channelProvider: channel.provider,
+    channelColor: channel.badgeColor,
+    dateStr: formatIstanbulDate(dateMs),
+    dateMs,
+    processStatus: isCancelled ? "İptal Edildi" : str(raw.status) === "Open" ? "Açık" : str(raw.status) || "Açık",
+    customerName: recipient,
+    customerSub,
+    addressSummary,
+    cityDistrict,
+    phone: str(ship.phoneNumber || raw.phoneNumber),
+    desi,
+    cargo,
+    trackingNumber,
+    shipmentPackageId: pkgNo,
+    isBayi: false,
+    isCancelled,
+    canPrintLabel: !isCancelled && Boolean(pkgNo),
+    labelBlockedReason: !pkgNo ? "Paket no bekleniyor" : "",
+    totalPrice: num(asRecord(raw.totalPrice).amount ?? raw.totalPrice, 0),
+    currency: str(asRecord(raw.totalPrice).currency) || "TRY",
+    items: lines,
+  };
+}
+
+async function fetchHepsiburadaOrders(
+  channel: ResolvedChannelConfig,
+  opts?: FetchChannelOrdersOptions,
+): Promise<FetchChannelOrdersResult> {
+  const merchantId = (channel.credentials.merchantId || "").trim();
+  const username = (channel.credentials.username || merchantId).trim();
+  const password = (channel.credentials.password || channel.credentials.secretKey || "").trim();
+  const userAgent = (channel.credentials.userAgent || "OmniCommerce_dev").trim();
+  const apiBase = resolveProviderBaseUrl("hepsiburada", channel.credentials.apiBaseUrl);
+  if (!merchantId || !password) {
+    return { orders: [], cancelled: [], warning: `${channel.label}: Hepsiburada API bilgileri eksik.` };
+  }
+
+  const headers = {
+    Authorization: `Basic ${encodeBasicAuth(username, password)}`,
+    "User-Agent": userAgent,
+    Accept: "application/json",
+  };
+
+  const activeUrl = `${apiBase}/packages/merchantid/${encodeURIComponent(merchantId)}?offset=0&limit=100&timespan=336`;
+  const cancelUrl = `${apiBase}/orders/merchantid/${encodeURIComponent(merchantId)}/cancelled?offset=0&limit=50&timespan=336`;
+
+  const [activeRes, cancelRes] = await Promise.all([
+    fetch(activeUrl, { headers, signal: AbortSignal.timeout(12000) }),
+    fetch(cancelUrl, { headers, signal: AbortSignal.timeout(12000) }).catch(() => null),
+  ]);
+
+  if (!activeRes.ok) {
+    return {
+      orders: [],
+      cancelled: [],
+      warning: `${channel.label}: Hepsiburada sipariş çekimi başarısız (HTTP ${activeRes.status}).`,
+    };
+  }
+
+  const activeJson = await activeRes.json().catch(() => []);
+  const rawList = Array.isArray(activeJson) ? activeJson : asArray(asRecord(activeJson).items);
+  const orders = rawList.map((item) => mapHepsiburadaPackage(asRecord(item), channel, false));
+
+  let cancelled: AdapterOrderRecord[] = [];
+  if (cancelRes && cancelRes.ok) {
+    const cancelJson = await cancelRes.json().catch(() => []);
+    const cancelList = Array.isArray(cancelJson) ? cancelJson : asArray(asRecord(cancelJson).items);
+    cancelled = cancelList.map((item) => mapHepsiburadaPackage(asRecord(item), channel, true));
+  }
+
+  if (opts?.includeAllStatuses) {
+    return { orders: [...orders, ...cancelled], cancelled: [] };
+  }
+
+  return { orders, cancelled };
+}
+
+export async function fetchHepsiburadaCommonLabel(
+  channel: ResolvedChannelConfig,
+  packageNumber: string,
+  steps?: CargoQueryStep[],
+): Promise<{ imageDataUrl?: string; zpl?: string; error?: string }> {
+  const merchantId = (channel.credentials.merchantId || "").trim();
+  const username = (channel.credentials.username || merchantId).trim();
+  const password = (channel.credentials.password || channel.credentials.secretKey || "").trim();
+  const userAgent = (channel.credentials.userAgent || "OmniCommerce_dev").trim();
+  const apiBase = resolveProviderBaseUrl("hepsiburada", channel.credentials.apiBaseUrl);
+  if (!merchantId || !password || !packageNumber) {
+    return { error: "Hepsiburada kimlik veya paket numarası eksik." };
+  }
+
+  const headers = {
+    Authorization: `Basic ${encodeBasicAuth(username, password)}`,
+    "User-Agent": userAgent,
+  };
+  const pngUrl = `${apiBase}/packages/merchantid/${encodeURIComponent(merchantId)}/packagenumber/${encodeURIComponent(packageNumber)}/labels?format=png`;
+  const t0 = Date.now();
+  const pngRes = await fetch(pngUrl, { headers, signal: AbortSignal.timeout(12000) });
+  const ct = pngRes.headers.get("content-type") || "";
+  if (pngRes.ok && ct.includes("image/")) {
+    const buf = await pngRes.arrayBuffer();
+    const b64 = arrayBufferToBase64(buf);
+    steps?.push({
+      title: "Hepsiburada Ortak Barkod (PNG)",
+      method: "GET",
+      url: pngUrl,
+      status: pngRes.status,
+      ok: true,
+      durationMs: Date.now() - t0,
+      requestPreview: `packageNumber=${packageNumber}`,
+      responsePreview: `image/png (${buf.byteLength} byte)`,
+    });
+    return { imageDataUrl: `data:image/png;base64,${b64}` };
+  }
+
+  const errText = await pngRes.text().catch(() => "");
+  steps?.push({
+    title: "Hepsiburada Ortak Barkod (PNG)",
+    method: "GET",
+    url: pngUrl,
+    status: pngRes.status,
+    ok: false,
+    durationMs: Date.now() - t0,
+    requestPreview: `packageNumber=${packageNumber}`,
+    responsePreview: errText.slice(0, 500),
+  });
+
+  const zplUrl = `${apiBase}/packages/merchantid/${encodeURIComponent(merchantId)}/packagenumber/${encodeURIComponent(packageNumber)}/labels?format=zpl`;
+  const t1 = Date.now();
+  const zplRes = await fetch(zplUrl, { headers, signal: AbortSignal.timeout(12000) });
+  const zplText = await zplRes.text().catch(() => "");
+  steps?.push({
+    title: "Hepsiburada Ortak Barkod (ZPL)",
+    method: "GET",
+    url: zplUrl,
+    status: zplRes.status,
+    ok: zplRes.ok,
+    durationMs: Date.now() - t1,
+    requestPreview: `packageNumber=${packageNumber}`,
+    responsePreview: zplText.slice(0, 500),
+  });
+  if (zplRes.ok && zplText.includes("^XA")) {
+    return { zpl: zplText };
+  }
+  return { error: `Hepsiburada ortak barkod alınamadı (HTTP ${pngRes.status})` };
+}
+
+// ---------- N11 ADAPTER ----------
+
+async function fetchN11Orders(
+  channel: ResolvedChannelConfig,
+  opts?: FetchChannelOrdersOptions,
+): Promise<FetchChannelOrdersResult> {
+  const appKey = (channel.credentials.appKey || "").trim();
+  const appSecret = (channel.credentials.appSecret || "").trim();
+  const apiBase = resolveProviderBaseUrl("n11", channel.credentials.apiBaseUrl);
+  if (!appKey || !appSecret) {
+    return { orders: [], cancelled: [], warning: `${channel.label}: N11 API bilgileri eksik.` };
+  }
+
+  const headers = { appKey, appSecret, Accept: "application/json" };
+  const [createdRes, pickingRes, cancelRes, shippedRes, deliveredRes] = await Promise.all([
+    fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Created&size=100`, {
+      headers,
+      signal: AbortSignal.timeout(12000),
+    }),
+    fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Picking&size=100`, {
+      headers,
+      signal: AbortSignal.timeout(12000),
+    }).catch(() => null),
+    fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Cancelled&size=50`, {
+      headers,
+      signal: AbortSignal.timeout(12000),
+    }).catch(() => null),
+    opts?.includeAllStatuses
+      ? fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Shipped&size=100`, {
+          headers,
+          signal: AbortSignal.timeout(12000),
+        }).catch(() => null)
+      : Promise.resolve(null),
+    opts?.includeAllStatuses
+      ? fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Delivered&size=100`, {
+          headers,
+          signal: AbortSignal.timeout(12000),
+        }).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  if (!createdRes.ok) {
+    return {
+      orders: [],
+      cancelled: [],
+      warning: `${channel.label}: N11 sipariş çekimi başarısız (HTTP ${createdRes.status}).`,
+    };
+  }
+
+  const mapN11 = (raw: Record<string, unknown>, isCancelled: boolean): AdapterOrderRecord => {
+    const orderNumber = str(raw.orderNumber) || str(raw.id);
+    const prefix = channel.codePrefix || "N11-";
+    const ship = asRecord(raw.shippingAddress);
+    const inv = asRecord(raw.billingAddress);
+    const customerName = str(ship.fullName) || str(raw.customerfullName) || "-";
+    const invName = str(inv.fullName);
+    const dateMs = parseFlexibleDateMs(raw.lastModifiedDate || raw.createDate);
+    const lines = asArray(raw.lines).map((line): AdapterOrderLine => {
+      const l = asRecord(line);
+      return {
+        productName: str(l.productName) || str(l.stockCode) || "Ürün",
+        barcode: str(l.barcode) || str(l.stockCode),
+        sku: str(l.stockCode),
+        variant: str(l.variantAttributes),
+        qty: Math.max(1, num(l.quantity, 1)),
+      };
+    });
+    const trackingNumber = str(raw.cargoTrackingNumber) || str(raw.cargoSenderNumber) || orderNumber;
+    return {
+      orderCode: `${prefix}${orderNumber}`,
+      rawOrderCode: orderNumber,
+      channelId: channel.id,
+      channelLabel: channel.label,
+      channelProvider: channel.provider,
+      channelColor: channel.badgeColor,
+      dateStr: formatIstanbulDate(dateMs),
+      dateMs,
+      processStatus: isCancelled ? "İptal Edildi" : str(raw.shipmentPackageStatus) || "Yeni Sipariş",
+      customerName,
+      customerSub: invName && invName.toLowerCase() !== customerName.toLowerCase() ? `Fatura: ${invName}` : "",
+      addressSummary: [str(ship.address), str(ship.district), str(ship.city)].filter(Boolean).join(" - "),
+      cityDistrict: [str(ship.district), str(ship.city)].filter(Boolean).join(" / "),
+      phone: str(ship.gsm),
+      desi: Math.max(1, lines.reduce((s, l) => s + l.qty, 0)),
+      cargo: normalizeCarrierName(str(raw.cargoProviderName)),
+      trackingNumber,
+      shipmentPackageId: str(raw.id),
+      isBayi: false,
+      isCancelled,
+      canPrintLabel: !isCancelled && Boolean(trackingNumber),
+      labelBlockedReason: "",
+      totalPrice: num(raw.totalAmount, 0),
+      currency: "TRY",
+      items: lines,
+    };
+  };
+
+  const createdJson = asRecord(await createdRes.json().catch(() => ({})));
+  const pickingJson = pickingRes && pickingRes.ok ? asRecord(await pickingRes.json().catch(() => ({}))) : {};
+  const cancelJson = cancelRes && cancelRes.ok ? asRecord(await cancelRes.json().catch(() => ({}))) : {};
+  const shippedJson = shippedRes && shippedRes.ok ? asRecord(await shippedRes.json().catch(() => ({}))) : {};
+  const deliveredJson = deliveredRes && deliveredRes.ok ? asRecord(await deliveredRes.json().catch(() => ({}))) : {};
+
+  const orders = [
+    ...asArray(createdJson.content),
+    ...asArray(pickingJson.content),
+    ...asArray(shippedJson.content),
+    ...asArray(deliveredJson.content),
+  ].map((item) => mapN11(asRecord(item), false));
+  const cancelled = asArray(cancelJson.content).map((item) => mapN11(asRecord(item), true));
+
+  if (opts?.includeAllStatuses) {
+    return { orders: [...orders, ...cancelled], cancelled: [] };
+  }
+
+  return { orders, cancelled };
+}
+
+// ---------- AMAZON SP-API ADAPTER ----------
+
+async function fetchAmazonOrders(
+  channel: ResolvedChannelConfig,
+  opts?: FetchChannelOrdersOptions,
+): Promise<FetchChannelOrdersResult> {
+  const clientId = (channel.credentials.clientId || "").trim();
+  const clientSecret = (channel.credentials.clientSecret || "").trim();
+  const refreshToken = (channel.credentials.refreshToken || "").trim();
+  const marketplaceId = (channel.credentials.marketplaceId || "A33AVAJ2PDY3EV").trim();
+  const endpoint = resolveProviderBaseUrl("amazon", channel.credentials.endpoint || channel.credentials.apiBaseUrl);
+  const lwaBase = resolveProviderBaseUrl("amazon_lwa", channel.credentials.tokenBaseUrl);
+
+  if (!clientId || !clientSecret || !refreshToken) {
+    return { orders: [], cancelled: [], warning: `${channel.label}: Amazon SP-API bilgileri eksik.` };
+  }
+
+  const tokenForm = new URLSearchParams();
+  tokenForm.set("grant_type", "refresh_token");
+  tokenForm.set("refresh_token", refreshToken);
+  tokenForm.set("client_id", clientId);
+  tokenForm.set("client_secret", clientSecret);
+
+  const tokenRes = await fetch(`${lwaBase}/auth/o2/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: tokenForm.toString(),
+    signal: AbortSignal.timeout(12000),
+  });
+  const tokenJson = asRecord(await tokenRes.json().catch(() => ({})));
+  const accessToken = str(tokenJson.access_token);
+  if (!tokenRes.ok || !accessToken) {
+    return {
+      orders: [],
+      cancelled: [],
+      warning: `${channel.label}: Amazon LWA token alınamadı (HTTP ${tokenRes.status}).`,
+    };
+  }
+
+  const daysBack = Math.min(365, Math.max(1, opts?.daysBack ?? 14));
+  const createdAfter = new Date(Date.now() - daysBack * 24 * 3600 * 1000).toISOString();
+  const statuses = opts?.includeAllStatuses
+    ? "Pending,Unshipped,PartiallyShipped,Shipped,Canceled"
+    : "Unshipped,PartiallyShipped";
+  const url = `${endpoint}/orders/v0/orders?MarketplaceIds=${encodeURIComponent(marketplaceId)}&OrderStatuses=${statuses}&FulfillmentChannels=MFN&CreatedAfter=${encodeURIComponent(createdAfter)}`;
+  const ordRes = await fetch(url, {
+    headers: { "x-amz-access-token": accessToken, Accept: "application/json" },
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!ordRes.ok) {
+    return {
+      orders: [],
+      cancelled: [],
+      warning: `${channel.label}: Amazon sipariş çekimi başarısız (HTTP ${ordRes.status}).`,
+    };
+  }
+
+  const ordJson = asRecord(await ordRes.json().catch(() => ({})));
+  const payload = asRecord(ordJson.payload);
+  const prefix = channel.codePrefix || "AMZ-";
+
+  const orders = asArray(payload.Orders).map((item): AdapterOrderRecord => {
+    const o = asRecord(item);
+    const id = str(o.AmazonOrderId);
+    const ship = asRecord(o.ShippingAddress);
+    const dateMs = parseFlexibleDateMs(o.PurchaseDate);
+    const rawStatus = str(o.OrderStatus);
+    const isCancelled = rawStatus === "Canceled";
+    const orderTotal = asRecord(o.OrderTotal);
+    return {
+      orderCode: `${prefix}${id}`,
+      rawOrderCode: id,
+      channelId: channel.id,
+      channelLabel: channel.label,
+      channelProvider: channel.provider,
+      channelColor: channel.badgeColor,
+      dateStr: formatIstanbulDate(dateMs),
+      dateMs,
+      processStatus:
+        rawStatus === "Unshipped"
+          ? "Yeni Sipariş"
+          : rawStatus === "Shipped"
+            ? "Kargoya Verildi"
+            : rawStatus === "Canceled"
+              ? "İptal Edildi"
+              : rawStatus || "Açık",
+      customerName: str(ship.Name) || str(asRecord(o.BuyerInfo).BuyerName) || "Amazon Müşteri",
+      customerSub: "",
+      addressSummary: [str(ship.AddressLine1), str(ship.City)].filter(Boolean).join(" - "),
+      cityDistrict: [str(ship.District || ship.StateOrRegion), str(ship.City)].filter(Boolean).join(" / "),
+      phone: str(ship.Phone),
+      desi: Math.max(1, num(o.NumberOfItemsUnshipped ?? o.NumberOfItemsShipped, 1)),
+      cargo: "Amazon MFN",
+      trackingNumber: id,
+      shipmentPackageId: id,
+      isBayi: false,
+      isCancelled,
+      canPrintLabel: !isCancelled,
+      labelBlockedReason: "",
+      totalPrice: num(orderTotal.Amount, 0),
+      currency: str(orderTotal.CurrencyCode) || "TRY",
+      items: [],
+    };
+  });
+
+  return { orders, cancelled: [] };
+}
+
+// ---------- DISPATCHER ----------
+
+export async function fetchOrdersForChannel(
+  channel: ResolvedChannelConfig,
+  opts?: FetchChannelOrdersOptions,
+): Promise<FetchChannelOrdersResult> {
+  if (!channel.isEnabled) return { orders: [], cancelled: [] };
+  const cacheKey = `${channel.id}|${opts?.includeAllStatuses ? "all" : "ops"}|${opts?.daysBack ?? 0}`;
+  if (!opts?.forceRefresh) {
+    const cached = CHANNEL_ORDERS_CACHE.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.result;
+    }
+  }
+  try {
+    let result: FetchChannelOrdersResult;
+    switch (channel.provider) {
+      case "tsoft_rest":
+        result = await fetchTsoftOrders(channel, opts);
+        break;
+      case "trendyol":
+        result = await fetchTrendyolOrders(channel, opts);
+        break;
+      case "hepsiburada":
+        result = await fetchHepsiburadaOrders(channel, opts);
+        break;
+      case "n11":
+        result = await fetchN11Orders(channel, opts);
+        break;
+      case "amazon":
+        result = await fetchAmazonOrders(channel, opts);
+        break;
+      case "dhl_mng":
+      case "hepsijet":
+        return { orders: [], cancelled: [] };
+    }
+    if (!result.warning) {
+      CHANNEL_ORDERS_CACHE.set(cacheKey, { result, expiresAt: Date.now() + CHANNEL_ORDERS_TTL_MS });
+    }
+    return result;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { orders: [], cancelled: [], warning: `${channel.label}: ${msg}` };
+  }
+}
+
+export async function testOrderChannelConnection(
+  channel: ResolvedChannelConfig,
+): Promise<{ ok: boolean; message: string }> {
+  try {
+    switch (channel.provider) {
+      case "tsoft_rest": {
+        const res = await fetchTsoftOrders(channel);
+        if (res.warning) return { ok: false, message: res.warning };
+        return { ok: true, message: `T-Soft REST v1 doğrulandı (${res.orders.length} bekleyen sipariş).` };
+      }
+      case "trendyol": {
+        const res = await fetchTrendyolOrders(channel);
+        if (res.warning) return { ok: false, message: res.warning };
+        return { ok: true, message: `Trendyol bağlantısı başarılı (${res.orders.length} aktif sipariş).` };
+      }
+      case "hepsiburada": {
+        const res = await fetchHepsiburadaOrders(channel);
+        if (res.warning) return { ok: false, message: res.warning };
+        return { ok: true, message: `Hepsiburada bağlantısı başarılı (${res.orders.length} aktif paket).` };
+      }
+      case "n11": {
+        const res = await fetchN11Orders(channel);
+        if (res.warning) return { ok: false, message: res.warning };
+        return { ok: true, message: `N11 bağlantısı başarılı (${res.orders.length} aktif paket).` };
+      }
+      case "amazon": {
+        const res = await fetchAmazonOrders(channel);
+        if (res.warning) return { ok: false, message: res.warning };
+        return { ok: true, message: `Amazon SP-API bağlantısı başarılı (${res.orders.length} aktif sipariş).` };
+      }
+      case "dhl_mng":
+        return await testDhlMngConnection(channel);
+      case "hepsijet":
+        return await testHepsijetConnection(channel);
+    }
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export function buildFallbackLabelData(order: AdapterOrderRecord): CargoLabelFallbackData {
+  return {
+    orderCode: order.orderCode,
+    trackingNumber: order.trackingNumber || order.rawOrderCode,
+    cargo: order.cargo,
+    channelLabel: order.channelLabel,
+    customerName: order.customerName,
+    customerSub: order.customerSub,
+    addressSummary: order.addressSummary,
+    phone: order.phone,
+    desi: order.desi,
+    items: order.items.map((i) => ({ name: i.productName, variant: i.variant, qty: i.qty })),
+  };
+}
+
+export function toOrderLineDetails(items: readonly AdapterOrderLine[]): OrderLineItemDetail[] {
+  return items.map((i) => ({
+    productName: i.productName,
+    barcode: i.barcode,
+    sku: i.sku,
+    variant: i.variant,
+    qty: i.qty,
+    scannedQty: 0,
+    scannedAt: null,
+  }));
+}

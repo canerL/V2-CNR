@@ -31,6 +31,15 @@ import type {
   StorefrontPushModelResult,
   StorefrontRelatedProduct,
   VariantLastMovementInfo,
+  AllOrdersResponse,
+  CargoLabelResponse,
+  CargoQueryTraceResponse,
+  OrderBoardTab,
+  OrderChannelConnectionSummary,
+  OrderDetailResponse,
+  OrdersReportResponse,
+  PicklistResponse,
+  SaveOrderChannelConnectionInput,
 } from "@omni-commerce/shared-contracts";
 import type { ChannelConnectionSummary, ManagedUser } from "../types/ui";
 
@@ -861,5 +870,244 @@ export async function apiPlatformUpdateTenant(
       body: JSON.stringify(payload),
     },
     20000,
+  );
+}
+
+// ---------- ORDERS HUB API ----------
+
+export async function apiOrdersListChannels(
+  gatewayUrl: string,
+  token: string,
+): Promise<ApiCallResult<readonly OrderChannelConnectionSummary[]>> {
+  return requestGateway<readonly OrderChannelConnectionSummary[]>(gatewayUrl, token, "/api/v1/orders/channels");
+}
+
+export async function apiOrdersSaveChannel(
+  gatewayUrl: string,
+  token: string,
+  payload: SaveOrderChannelConnectionInput,
+): Promise<ApiCallResult<{ readonly id: string }>> {
+  return requestGateway<{ readonly id: string }>(
+    gatewayUrl,
+    token,
+    "/api/v1/orders/channels",
+    { method: "POST", body: JSON.stringify(payload) },
+    20000,
+  );
+}
+
+export async function apiOrdersDeleteChannel(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+): Promise<ApiCallResult<{ readonly deleted: boolean }>> {
+  return requestGateway<{ readonly deleted: boolean }>(
+    gatewayUrl,
+    token,
+    `/api/v1/orders/channels/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+    15000,
+  );
+}
+
+export async function apiOrdersTestChannel(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+): Promise<ApiCallResult<{ readonly ok: boolean; readonly message: string }>> {
+  return requestGateway<{ readonly ok: boolean; readonly message: string }>(
+    gatewayUrl,
+    token,
+    `/api/v1/orders/channels/${encodeURIComponent(id)}/test`,
+    { method: "POST" },
+    25000,
+  );
+}
+
+export async function apiOrdersFetchReport(
+  gatewayUrl: string,
+  token: string,
+  tab: OrderBoardTab,
+  q = "",
+  refresh = false,
+): Promise<ApiCallResult<OrdersReportResponse>> {
+  const params = new URLSearchParams({ tab });
+  if (q.trim()) params.set("q", q.trim());
+  if (refresh) params.set("refresh", "1");
+  return requestGateway<OrdersReportResponse>(
+    gatewayUrl,
+    token,
+    `/api/v1/orders/report?${params.toString()}`,
+    { method: "GET" },
+    30000,
+  );
+}
+
+export async function apiOrdersFetchAll(
+  gatewayUrl: string,
+  token: string,
+  days = 30,
+  q = "",
+  refresh = false,
+): Promise<ApiCallResult<AllOrdersResponse>> {
+  const params = new URLSearchParams({ days: String(days) });
+  if (q.trim()) params.set("q", q.trim());
+  if (refresh) params.set("refresh", "1");
+  return requestGateway<AllOrdersResponse>(
+    gatewayUrl,
+    token,
+    `/api/v1/orders/all-orders?${params.toString()}`,
+    { method: "GET" },
+    45000,
+  );
+}
+
+export async function apiOrdersFetchDetail(
+  gatewayUrl: string,
+  token: string,
+  orderCode: string,
+): Promise<ApiCallResult<OrderDetailResponse>> {
+  return requestGateway<OrderDetailResponse>(
+    gatewayUrl,
+    token,
+    `/api/v1/orders/detail?order=${encodeURIComponent(orderCode)}`,
+    { method: "GET" },
+    20000,
+  );
+}
+
+export async function apiOrdersFetchCargoLabel(
+  gatewayUrl: string,
+  token: string,
+  orderCode: string,
+  refresh = false,
+): Promise<ApiCallResult<CargoLabelResponse>> {
+  return requestGateway<CargoLabelResponse>(
+    gatewayUrl,
+    token,
+    `/api/v1/orders/cargo-label?order=${encodeURIComponent(orderCode)}${refresh ? "&refresh=1" : ""}`,
+    { method: "GET" },
+    25000,
+  );
+}
+
+export async function apiOrdersMarkLabelPrinted(
+  gatewayUrl: string,
+  token: string,
+  orderCode: string,
+): Promise<ApiCallResult<{ readonly orderCode: string; readonly printed: boolean }>> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    "/api/v1/orders/cargo-label/mark-printed",
+    { method: "POST", body: JSON.stringify({ orderCode }) },
+    15000,
+  );
+}
+
+export async function apiOrdersUnmarkLabelPrinted(
+  gatewayUrl: string,
+  token: string,
+  orderCode: string,
+): Promise<ApiCallResult<{ readonly orderCode: string; readonly printed: boolean }>> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/orders/cargo-label/mark-printed?order=${encodeURIComponent(orderCode)}`,
+    { method: "DELETE" },
+    15000,
+  );
+}
+
+export async function apiOrdersSaveLabelMargin(
+  gatewayUrl: string,
+  token: string,
+  payload: { readonly carrierKey: string; readonly offsetXMm: number; readonly offsetYMm: number; readonly scalePct: number },
+): Promise<ApiCallResult<{ readonly carrierKey: string; readonly offsetXMm: number; readonly offsetYMm: number; readonly scalePct: number }>> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    "/api/v1/orders/cargo-label/margin",
+    { method: "PUT", body: JSON.stringify(payload) },
+    15000,
+  );
+}
+
+export async function apiOrdersCargoQuery(
+  gatewayUrl: string,
+  token: string,
+  orderCode: string,
+): Promise<ApiCallResult<CargoQueryTraceResponse>> {
+  return requestGateway<CargoQueryTraceResponse>(
+    gatewayUrl,
+    token,
+    `/api/v1/orders/cargo-query?order=${encodeURIComponent(orderCode)}`,
+    { method: "GET" },
+    25000,
+  );
+}
+
+export async function apiOrdersFetchPicklist(
+  gatewayUrl: string,
+  token: string,
+  scope: "normal" | "bayi",
+  includeAll = false,
+): Promise<ApiCallResult<PicklistResponse>> {
+  return requestGateway<PicklistResponse>(
+    gatewayUrl,
+    token,
+    `/api/v1/orders/picklist?scope=${scope}&all=${includeAll ? "1" : "0"}`,
+    { method: "GET" },
+    30000,
+  );
+}
+
+export async function apiOrdersMarkPicklistPrinted(
+  gatewayUrl: string,
+  token: string,
+  orderCodes: readonly string[],
+  scope: "normal" | "bayi",
+): Promise<ApiCallResult<{ readonly markedCount: number }>> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    "/api/v1/orders/picklist/mark-printed",
+    { method: "POST", body: JSON.stringify({ orderCodes, scope }) },
+    15000,
+  );
+}
+
+export async function apiOrdersRecalcPicklist(
+  gatewayUrl: string,
+  token: string,
+): Promise<ApiCallResult<{ readonly resetCount: number }>> {
+  return requestGateway(gatewayUrl, token, "/api/v1/orders/picklist/recalc", { method: "POST" }, 15000);
+}
+
+export async function apiOrdersAckCancellation(
+  gatewayUrl: string,
+  token: string,
+  orderCode: string,
+): Promise<ApiCallResult<{ readonly orderCode: string; readonly acknowledged: boolean }>> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    "/api/v1/orders/cancellations/ack",
+    { method: "POST", body: JSON.stringify({ orderCode }) },
+    15000,
+  );
+}
+
+export async function apiOrdersDeleteCancellation(
+  gatewayUrl: string,
+  token: string,
+  payload: { readonly orderCode?: string; readonly all?: boolean },
+): Promise<ApiCallResult<{ readonly deleted?: boolean; readonly deletedAll?: boolean }>> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    "/api/v1/orders/cancellations/delete",
+    { method: "POST", body: JSON.stringify(payload) },
+    15000,
   );
 }

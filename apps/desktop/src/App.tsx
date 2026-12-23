@@ -45,6 +45,22 @@ declare global {
       getVersion(): Promise<string>;
       checkForUpdates(): Promise<{ readonly ok: boolean }>;
       installUpdate(): Promise<{ readonly ok: boolean }>;
+      printLabelHtml?(html: string): Promise<{
+        readonly ok: boolean;
+        readonly cancelled?: boolean;
+        readonly silent?: boolean;
+        readonly printer?: string;
+        readonly error?: string;
+      }>;
+      renderZplPng?(
+        zpl: string,
+        size?: string,
+        rotation?: number,
+      ): Promise<{
+        readonly ok: boolean;
+        readonly dataUrl?: string;
+        readonly error?: string;
+      }>;
       onUpdateStatus(cb: (payload: UpdateState) => void): () => void;
     };
   }
@@ -53,10 +69,10 @@ declare global {
 const SECTION_META: Record<NavSection, { readonly title: string; readonly subtitle: string }> = {
   overview: { title: "Genel Bakış", subtitle: "Tüm kanallar, siparişler ve Cloudflare Worker durumu" },
   connect: { title: "Connect ERP", subtitle: "Çoklu cari / ERP ürün, stok ve fiyat çekim motoru" },
-  channels: { title: "Kanallar & Entegrasyonlar", subtitle: "T-Soft, Shopify, pazaryeri ve muhasebe bağlantıları" },
-  orders: { title: "Siparişler", subtitle: "Standart veri modelinde birleşik sipariş akışı" },
+  channels: { title: "Kanallar & Entegrasyonlar", subtitle: "T-Soft, pazaryeri ve kargo bağlantıları" },
+  orders: { title: "Siparişler", subtitle: "Çoklu kanal sipariş akışı, kargo barkodu ve toplama listeleri" },
   products: { title: "Ürün & Stok", subtitle: "Kuruş hassasiyetli fiyat ve merkezi stok kontrolü" },
-  warehouse: { title: "Depo Yönetimi", subtitle: "Merkezi SKU, raf, mal kabul ve barkodlu sipariş toplama" },
+  warehouse: { title: "Depo Yönetimi", subtitle: "Merkezi SKU, raf, mal kabul ve stok hareketleri" },
   accounting: { title: "Muhasebe & e-Fatura", subtitle: "Otomatik fatura kesimi ve ERP cari senkronizasyonu" },
   users: { title: "Kullanıcılar & Departman Yetkileri", subtitle: "Yalnızca tam yetkili yönetici kullanıcı ekleyebilir" },
   platform_tenants: { title: "Firmalar & Lisans Yönetimi", subtitle: "Platform yöneticisi — yeni firma açma, paket, modül ve kullanıcı limiti" },
@@ -76,9 +92,10 @@ const INITIAL_TENANTS: readonly TenantProfile[] = [
  * User personal data (emails, phones, password hashes) and JWT tokens are NEVER persisted to localStorage.
  */
 const STORAGE_KEYS = {
-  theme: "commerce_hub_theme",
+  theme: "commerce_hub_theme_v2",
   gatewayUrl: "commerce_hub_gateway_url",
   tenants: "commerce_hub_tenants",
+  sidebarCollapsed: "commerce_hub_sidebar_collapsed",
 } as const;
 
 const LEGACY_KEYS = ["commerce_hub_users", "commerce_hub_users_v2", "commerce_hub_channels"] as const;
@@ -95,7 +112,10 @@ function readStorageJson<T>(key: string, fallback: T): T {
 export function App() {
   const [activeSection, setActiveSection] = useState<NavSection>("overview");
   const [theme, setTheme] = useState<"light" | "dark">(() =>
-    window.localStorage.getItem(STORAGE_KEYS.theme) === "dark" ? "dark" : "light",
+    window.localStorage.getItem(STORAGE_KEYS.theme) === "light" ? "light" : "dark",
+  );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+    window.localStorage.getItem(STORAGE_KEYS.sidebarCollapsed) === "1",
   );
   const [version, setVersion] = useState<string>("0.1.0");
   const [tenants, setTenants] = useState<readonly TenantProfile[]>(() =>
@@ -489,8 +509,20 @@ export function App() {
 
   const currentMeta = SECTION_META[effectiveSection];
 
+  function handleToggleSidebar(): void {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(STORAGE_KEYS.sidebarCollapsed, next ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
       <Sidebar
         activeSection={effectiveSection}
         allowedDepartments={allowedDepartments}
@@ -504,6 +536,8 @@ export function App() {
         updateState={updateState}
         onCheckUpdates={() => void window.desktopBridge?.checkForUpdates()}
         onInstallUpdate={() => void window.desktopBridge?.installUpdate()}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={handleToggleSidebar}
       />
 
       <div className="main-area">
@@ -564,6 +598,9 @@ export function App() {
         <main className="content">
           {effectiveSection === "overview" && (
             <OverviewPage
+              gatewayUrl={gatewayUrl}
+              sessionToken={sessionToken}
+              isLiveMode={isLiveMode}
               channels={tenantChannels}
               orders={tenantOrders}
               products={tenantProducts}
@@ -581,22 +618,29 @@ export function App() {
           )}
           {effectiveSection === "channels" && (
             <ChannelsPage
-              channels={tenantChannels}
+              gatewayUrl={gatewayUrl}
+              sessionToken={sessionToken}
               isLiveMode={isLiveMode}
-              loading={channelsLoading}
-              onCreateChannel={handleCreateChannel}
-              onRemoveChannel={handleRemoveChannel}
-              onRefresh={refreshLiveChannels}
             />
           )}
-          {effectiveSection === "orders" && <OrdersPage orders={tenantOrders} />}
+          {effectiveSection === "orders" && (
+            <OrdersPage
+              gatewayUrl={gatewayUrl}
+              sessionToken={sessionToken}
+              isLiveMode={isLiveMode}
+              isSuperAdmin={currentUser.role === "super_admin"}
+              currentUserName={currentUser.fullName}
+              fallbackOrders={tenantOrders}
+              onOpenChannels={() => setActiveSection("channels")}
+            />
+          )}
           {effectiveSection === "products" && <ProductsPage products={tenantProducts} />}
           {effectiveSection === "warehouse" && (
             <section className="card">
               <div className="empty-state">
-                <strong>Depo Departmanı Hazır</strong>
+                <strong>Depo Yönetimi Hazır</strong>
                 <span>
-                  <code>workers/warehouse-core</code> bağlandığında raf, barkodlu mal kabul ve sipariş toplama akışı bu ekranda çalışacaktır.
+                  Raf, mal kabul ve depo içi stok hareketleri modülleri bu ekranda yer alacaktır.
                 </span>
               </div>
             </section>
