@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type {
   ConnectOverviewStats,
   ErpConnectionSummary,
@@ -195,10 +195,24 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
   const [productQuery, setProductQuery] = useState<string>("");
   const [debouncedQuery, setDebouncedQuery] = useState<string>("");
   const [searchPending, setSearchPending] = useState<boolean>(false);
-  const [onlyInStock, setOnlyInStock] = useState<boolean>(true);
+  const [stockFilter, setStockFilter] = useState<"all" | "in_stock" | "out_of_stock">("in_stock");
+  const onlyInStock = stockFilter === "in_stock";
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "passive">("all");
   const [hasImageFilter, setHasImageFilter] = useState<"all" | "yes" | "no">("all");
   const [dealerFilter, setDealerFilter] = useState<"all" | "active" | "passive">("all");
+  type ProductSortKey =
+    | "default"
+    | "code"
+    | "image"
+    | "color"
+    | "stock"
+    | "sitePrice"
+    | "marketplacePrice"
+    | "dealerPrice"
+    | "status"
+    | "dealer";
+  const [sortBy, setSortBy] = useState<ProductSortKey>("default");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [editingModel, setEditingModel] = useState<ErpGroupedModelRow | null>(null);
   const [barcodeInput, setBarcodeInput] = useState<string>("");
   const [barcodeMatches, setBarcodeMatches] = useState<readonly ErpSkuStateRow[] | null>(null);
@@ -382,6 +396,219 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
     sessionToken,
     refreshActiveTabData,
   ]);
+
+  const isStockedNoImageActive =
+    activeTab === "products" &&
+    productViewMode === "grouped" &&
+    stockFilter === "in_stock" &&
+    hasImageFilter === "no";
+
+  function handleToggleStockedNoImage(): void {
+    if (isStockedNoImageActive) {
+      setHasImageFilter("all");
+      setStockFilter("all");
+    } else {
+      setActiveTab("products");
+      setProductViewMode("grouped");
+      setStockFilter("in_stock");
+      setHasImageFilter("no");
+    }
+  }
+
+  function handleSortColumn(col: ProductSortKey): void {
+    if (sortBy === col) {
+      setSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
+      return;
+    }
+    setSortBy(col);
+    const descFirst: readonly ProductSortKey[] = [
+      "stock",
+      "sitePrice",
+      "marketplacePrice",
+      "dealerPrice",
+      "image",
+      "status",
+      "dealer",
+    ];
+    setSortDir(descFirst.includes(col) ? "desc" : "asc");
+  }
+
+  function getSortIcon(col: ProductSortKey): string {
+    if (sortBy !== col) return "↕";
+    return sortDir === "asc" ? "↑" : "↓";
+  }
+
+  const sortSelectValue = sortBy === "default" ? "default:asc" : `${sortBy}:${sortDir}`;
+
+  function handleSortSelectChange(val: string): void {
+    const [key, dir] = val.split(":");
+    setSortBy((key as ProductSortKey) || "default");
+    setSortDir(dir === "desc" ? "desc" : "asc");
+  }
+
+  const sortedModels = useMemo(() => {
+    const filtered =
+      stockFilter === "out_of_stock" ? models.filter((m) => m.totalStock <= 0) : [...models];
+    if (sortBy === "default") return filtered;
+    const mul = sortDir === "asc" ? 1 : -1;
+    return filtered.sort((a, b) => {
+      switch (sortBy) {
+        case "code":
+          return formatModelDisplayCode(a).localeCompare(formatModelDisplayCode(b), "tr") * mul;
+        case "image": {
+          const diff = (a.imageCount - b.imageCount) || ((a.hasImages ? 1 : 0) - (b.hasImages ? 1 : 0));
+          return diff * mul;
+        }
+        case "color":
+          return (a.colorName || a.colorCode || "").localeCompare(b.colorName || b.colorCode || "", "tr") * mul;
+        case "stock":
+          return (a.totalStock - b.totalStock) * mul;
+        case "sitePrice":
+          return ((a.siteSaleMinor || a.siteListMinor) - (b.siteSaleMinor || b.siteListMinor)) * mul;
+        case "marketplacePrice":
+          return (
+            ((a.marketplaceSaleMinor || a.marketplaceListMinor) -
+              (b.marketplaceSaleMinor || b.marketplaceListMinor)) *
+            mul
+          );
+        case "dealerPrice":
+          return (a.dealerMinor - b.dealerMinor) * mul;
+        case "status":
+          return ((a.isPublished ? 1 : 0) - (b.isPublished ? 1 : 0)) * mul;
+        case "dealer":
+          return ((a.dealerActive ? 1 : 0) - (b.dealerActive ? 1 : 0)) * mul;
+        default:
+          return 0;
+      }
+    });
+  }, [models, sortBy, sortDir, stockFilter]);
+
+  const sortedProducts = useMemo(() => {
+    const filtered =
+      stockFilter === "out_of_stock" ? products.filter((p) => p.stockQuantity <= 0) : [...products];
+    if (sortBy === "default") return filtered;
+    const mul = sortDir === "asc" ? 1 : -1;
+    return filtered.sort((a, b) => {
+      switch (sortBy) {
+        case "code":
+          return a.barcode.localeCompare(b.barcode, "tr") * mul;
+        case "color":
+          return (
+            `${a.colorName || a.colorCode} ${a.sizeName || a.sizeCode}`.localeCompare(
+              `${b.colorName || b.colorCode} ${b.sizeName || b.sizeCode}`,
+              "tr",
+            ) * mul
+          );
+        case "stock":
+          return (a.stockQuantity - b.stockQuantity) * mul;
+        case "sitePrice":
+          return ((a.siteSaleMinor || a.siteListMinor) - (b.siteSaleMinor || b.siteListMinor)) * mul;
+        case "marketplacePrice":
+          return (
+            ((a.marketplaceSaleMinor || a.marketplaceListMinor) -
+              (b.marketplaceSaleMinor || b.marketplaceListMinor)) *
+            mul
+          );
+        case "dealerPrice":
+          return (a.dealerMinor - b.dealerMinor) * mul;
+        default:
+          return 0;
+      }
+    });
+  }, [products, sortBy, sortDir, stockFilter]);
+
+  function handleExportExcel(): void {
+    const esc = (v: unknown): string => {
+      const s = String(v ?? "").replace(/"/g, '""');
+      return `"${s}"`;
+    };
+    const fmtPrice = (minor: number): string => (minor / 100).toFixed(2).replace(".", ",");
+    let lines: string[];
+    if (productViewMode === "grouped") {
+      const header = [
+        "Model Kodu",
+        "Ürün Adı",
+        "Renk",
+        "Görsel",
+        "Stok",
+        "Site Liste",
+        "Site Satış",
+        "Pazaryeri Liste",
+        "Pazaryeri Satış",
+        "Bayi Fiyatı",
+        "Durum",
+        "Bayi Durumu",
+        "Ana Kategori",
+      ];
+      lines = [
+        header.map(esc).join(";"),
+        ...sortedModels.map((m) =>
+          [
+            formatModelDisplayCode(m),
+            m.customTitle || m.productName || "",
+            m.colorName || m.colorCode || "",
+            m.hasImages ? `Var (${m.imageCount})` : "Yok",
+            m.totalStock,
+            fmtPrice(m.siteListMinor),
+            fmtPrice(m.siteSaleMinor),
+            fmtPrice(m.marketplaceListMinor),
+            fmtPrice(m.marketplaceSaleMinor),
+            fmtPrice(m.dealerMinor),
+            m.isPublished ? "Aktif" : "Pasif",
+            m.dealerActive ? "Bayi Aktif" : "Bayi Pasif",
+            m.primaryCategoryName || "",
+          ]
+            .map(esc)
+            .join(";"),
+        ),
+      ];
+    } else {
+      const header = [
+        "Barkod",
+        "Ürün Kodu",
+        "Ürün Adı",
+        "Renk",
+        "Beden",
+        "Stok",
+        "Site Liste",
+        "Site Satış",
+        "Pazaryeri Liste",
+        "Pazaryeri Satış",
+        "Bayi Fiyatı",
+      ];
+      lines = [
+        header.map(esc).join(";"),
+        ...sortedProducts.map((p) =>
+          [
+            p.barcode,
+            formatModelDisplayCode(p),
+            p.productName || "",
+            p.colorName || p.colorCode || "",
+            p.sizeName || p.sizeCode || "",
+            p.stockQuantity,
+            fmtPrice(p.siteListMinor),
+            fmtPrice(p.siteSaleMinor),
+            fmtPrice(p.marketplaceListMinor),
+            fmtPrice(p.marketplaceSaleMinor),
+            fmtPrice(p.dealerMinor),
+          ]
+            .map(esc)
+            .join(";"),
+        ),
+      ];
+    }
+    const csv = `\uFEFF${lines.join("\r\n")}`;
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `urun-listesi-${stamp}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
 
   async function handleToggleAutoSync(conn: ErpConnectionSummary): Promise<void> {
     if (!sessionToken) return;
@@ -871,14 +1098,24 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
               </select>
             )}
             {selectedConnId && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={syncing}
-                onClick={() => void handleRunSync(selectedConnId)}
-              >
-                {syncing ? "ERP'den Çekiliyor..." : "Şimdi ERP'den Çek"}
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={syncing}
+                  onClick={() => void handleRunSync(selectedConnId)}
+                >
+                  {syncing ? "ERP'den Çekiliyor..." : "Şimdi ERP'den Çek"}
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${isStockedNoImageActive ? "btn-primary" : "btn-accent-soft"}`}
+                  title="ERP stoğu 0'dan büyük olup henüz ana görseli olmayan ürünleri filtreler"
+                  onClick={handleToggleStockedNoImage}
+                >
+                  Stoklu & Görselsiz
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -1471,68 +1708,136 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
               </button>
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
-              <div style={{ display: "inline-flex", gap: "4px" }}>
-                <button
-                  type="button"
-                  className={`btn ${productViewMode === "grouped" ? "btn-primary" : "btn-secondary"}`}
-                  onClick={() => setProductViewMode("grouped")}
-                >
-                  Model Bazlı
-                </button>
-                <button
-                  type="button"
-                  className={`btn ${productViewMode === "flat" ? "btn-primary" : "btn-secondary"}`}
-                  onClick={() => setProductViewMode("flat")}
-                >
-                  Düz Barkod
-                </button>
+            <div className="filter-toolbar-box">
+              <div className="filter-toolbar-group">
+                <div style={{ display: "inline-flex", gap: "4px" }}>
+                  <button
+                    type="button"
+                    className={`btn ${productViewMode === "grouped" ? "btn-primary" : "btn-secondary"}`}
+                    style={{ padding: "6px 11px", fontSize: "12px" }}
+                    onClick={() => setProductViewMode("grouped")}
+                  >
+                    Model Bazlı
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn ${productViewMode === "flat" ? "btn-primary" : "btn-secondary"}`}
+                    style={{ padding: "6px 11px", fontSize: "12px" }}
+                    onClick={() => setProductViewMode("flat")}
+                  >
+                    Düz Barkod
+                  </button>
+                </div>
+
+                {productViewMode === "grouped" && (
+                  <>
+                    <label className="filter-inline-field">
+                      <span>Durum:</span>
+                      <select
+                        className="input"
+                        style={{ width: "auto", minWidth: "96px", padding: "6px 10px", fontSize: "12px" }}
+                        aria-label="Durum filtresi"
+                        value={statusFilter}
+                        onChange={(e) => setStatusFilter(e.target.value as "all" | "active" | "passive")}
+                      >
+                        <option value="all">Tümü</option>
+                        <option value="active">Aktif</option>
+                        <option value="passive">Pasif</option>
+                      </select>
+                    </label>
+                    <label className="filter-inline-field">
+                      <span>Görsel:</span>
+                      <select
+                        className="input"
+                        style={{ width: "auto", minWidth: "92px", padding: "6px 10px", fontSize: "12px" }}
+                        aria-label="Görsel filtresi"
+                        value={hasImageFilter}
+                        onChange={(e) => setHasImageFilter(e.target.value as "all" | "yes" | "no")}
+                      >
+                        <option value="all">Tümü</option>
+                        <option value="yes">Var</option>
+                        <option value="no">Yok</option>
+                      </select>
+                    </label>
+                  </>
+                )}
+
+                <label className="filter-inline-field">
+                  <span>Stok:</span>
+                  <select
+                    className="input"
+                    style={{ width: "auto", minWidth: "108px", padding: "6px 10px", fontSize: "12px" }}
+                    aria-label="Stok filtresi"
+                    value={stockFilter}
+                    onChange={(e) => setStockFilter(e.target.value as "all" | "in_stock" | "out_of_stock")}
+                  >
+                    <option value="all">Tümü</option>
+                    <option value="in_stock">Stoklu (&gt;0)</option>
+                    <option value="out_of_stock">Stoksuz (0)</option>
+                  </select>
+                </label>
+
+                {productViewMode === "grouped" && (
+                  <label className="filter-inline-field">
+                    <span>Bayi:</span>
+                    <select
+                      className="input"
+                      style={{ width: "auto", minWidth: "92px", padding: "6px 10px", fontSize: "12px" }}
+                      aria-label="Bayi filtresi"
+                      value={dealerFilter}
+                      onChange={(e) => setDealerFilter(e.target.value as "all" | "active" | "passive")}
+                    >
+                      <option value="all">Tümü</option>
+                      <option value="active">Aktif</option>
+                      <option value="passive">Pasif</option>
+                    </select>
+                  </label>
+                )}
+
+                <label className="filter-inline-field">
+                  <span>Sıralama:</span>
+                  <select
+                    className="input"
+                    style={{ width: "auto", minWidth: "175px", padding: "6px 10px", fontSize: "12px" }}
+                    aria-label="Sıralama"
+                    value={sortSelectValue}
+                    onChange={(e) => handleSortSelectChange(e.target.value)}
+                  >
+                    <option value="default:asc">Varsayılan (Kod A→Z)</option>
+                    <option value="stock:desc">Stok: Çoktan Aza</option>
+                    <option value="stock:asc">Stok: Azdan Çoğa</option>
+                    <option value="sitePrice:desc">Site Fiyatı: Yüksekten Düşüğe</option>
+                    <option value="sitePrice:asc">Site Fiyatı: Düşükten Yükseğe</option>
+                    <option value="marketplacePrice:desc">Pazaryeri: Yüksekten Düşüğe</option>
+                    <option value="dealerPrice:desc">Bayi Fiyatı: Yüksekten Düşüğe</option>
+                    {productViewMode === "grouped" && (
+                      <>
+                        <option value="image:desc">Görsel: Var Önce</option>
+                        <option value="image:asc">Görsel: Yok Önce</option>
+                        <option value="status:desc">Durum: Aktif Önce</option>
+                        <option value="dealer:desc">Bayi: Aktif Önce</option>
+                      </>
+                    )}
+                    <option value="code:asc">Ürün Kodu: A→Z</option>
+                    <option value="code:desc">Ürün Kodu: Z→A</option>
+                  </select>
+                </label>
               </div>
-              {productViewMode === "grouped" && (
-                <>
-                  <select
-                    className="input"
-                    style={{ width: "auto", minWidth: "118px", padding: "7px 10px", fontSize: "13px" }}
-                    aria-label="Durum filtresi"
-                    value={statusFilter}
-                    onChange={(e) => setStatusFilter(e.target.value as "all" | "active" | "passive")}
-                  >
-                    <option value="all">Durum: Tümü</option>
-                    <option value="active">Durum: Aktif</option>
-                    <option value="passive">Durum: Pasif</option>
-                  </select>
-                  <select
-                    className="input"
-                    style={{ width: "auto", minWidth: "118px", padding: "7px 10px", fontSize: "13px" }}
-                    aria-label="Görsel filtresi"
-                    value={hasImageFilter}
-                    onChange={(e) => setHasImageFilter(e.target.value as "all" | "yes" | "no")}
-                  >
-                    <option value="all">Görsel: Tümü</option>
-                    <option value="yes">Görsel: Var</option>
-                    <option value="no">Görsel: Yok</option>
-                  </select>
-                  <select
-                    className="input"
-                    style={{ width: "auto", minWidth: "124px", padding: "7px 10px", fontSize: "13px" }}
-                    aria-label="Bayi filtresi"
-                    value={dealerFilter}
-                    onChange={(e) => setDealerFilter(e.target.value as "all" | "active" | "passive")}
-                  >
-                    <option value="all">Bayi: Tümü</option>
-                    <option value="active">Bayi: Aktif</option>
-                    <option value="passive">Bayi: Pasif</option>
-                  </select>
-                </>
-              )}
-              <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "13px" }}>
-                <input
-                  type="checkbox"
-                  checked={onlyInStock}
-                  onChange={(e) => setOnlyInStock(e.target.checked)}
-                />
-                Sadece Stoklular
-              </label>
+
+              <button
+                type="button"
+                className="btn btn-accent-soft"
+                style={{ padding: "6px 12px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: "6px" }}
+                disabled={productViewMode === "grouped" ? sortedModels.length === 0 : sortedProducts.length === 0}
+                onClick={handleExportExcel}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+                Excel İndir
+              </button>
             </div>
           </div>
 
@@ -1550,10 +1855,10 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
               </span>
             </div>
           ) : productViewMode === "grouped" ? (
-            models.length === 0 ? (
+            sortedModels.length === 0 ? (
               <div className="empty-state">
                 <strong>Gösterilecek model kaydı bulunamadı</strong>
-                <span>Bağlantıyı seçip "Şimdi ERP'den Çek" butonuna bastığınızda modeller burada listelenir.</span>
+                <span>Filtreleri değiştirin veya "Şimdi ERP'den Çek" butonuna basarak listeyi güncelleyin.</span>
               </div>
             ) : (
               <div className="table-wrap">
@@ -1561,20 +1866,74 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                   <thead>
                     <tr>
                       <th style={{ width: "32px" }} />
-                      <th>Model Kodu / Adı</th>
-                      <th>Görsel</th>
-                      <th>Renk</th>
-                      <th>Stok</th>
-                      <th>Site (Liste / Satış)</th>
-                      <th>Pazaryeri (Liste / Satış)</th>
-                      <th>Bayi Fiyatı</th>
-                      <th>Durum</th>
-                      <th>Bayi</th>
+                      <th
+                        className={`th-sortable${sortBy === "code" ? " active" : ""}`}
+                        onClick={() => handleSortColumn("code")}
+                      >
+                        Model Kodu / Adı
+                        <span className="th-sort-icon">{getSortIcon("code")}</span>
+                      </th>
+                      <th
+                        className={`th-sortable${sortBy === "image" ? " active" : ""}`}
+                        onClick={() => handleSortColumn("image")}
+                      >
+                        Görsel
+                        <span className="th-sort-icon">{getSortIcon("image")}</span>
+                      </th>
+                      <th
+                        className={`th-sortable${sortBy === "color" ? " active" : ""}`}
+                        onClick={() => handleSortColumn("color")}
+                      >
+                        Renk
+                        <span className="th-sort-icon">{getSortIcon("color")}</span>
+                      </th>
+                      <th
+                        className={`th-sortable${sortBy === "stock" ? " active" : ""}`}
+                        onClick={() => handleSortColumn("stock")}
+                      >
+                        Stok
+                        <span className="th-sort-icon">{getSortIcon("stock")}</span>
+                      </th>
+                      <th
+                        className={`th-sortable${sortBy === "sitePrice" ? " active" : ""}`}
+                        onClick={() => handleSortColumn("sitePrice")}
+                      >
+                        Site (Liste / Satış)
+                        <span className="th-sort-icon">{getSortIcon("sitePrice")}</span>
+                      </th>
+                      <th
+                        className={`th-sortable${sortBy === "marketplacePrice" ? " active" : ""}`}
+                        onClick={() => handleSortColumn("marketplacePrice")}
+                      >
+                        Pazaryeri (Liste / Satış)
+                        <span className="th-sort-icon">{getSortIcon("marketplacePrice")}</span>
+                      </th>
+                      <th
+                        className={`th-sortable${sortBy === "dealerPrice" ? " active" : ""}`}
+                        onClick={() => handleSortColumn("dealerPrice")}
+                      >
+                        Bayi Fiyatı
+                        <span className="th-sort-icon">{getSortIcon("dealerPrice")}</span>
+                      </th>
+                      <th
+                        className={`th-sortable${sortBy === "status" ? " active" : ""}`}
+                        onClick={() => handleSortColumn("status")}
+                      >
+                        Durum
+                        <span className="th-sort-icon">{getSortIcon("status")}</span>
+                      </th>
+                      <th
+                        className={`th-sortable${sortBy === "dealer" ? " active" : ""}`}
+                        onClick={() => handleSortColumn("dealer")}
+                      >
+                        Bayi
+                        <span className="th-sort-icon">{getSortIcon("dealer")}</span>
+                      </th>
                       <th>İşlem</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {models.map((model) => {
+                    {sortedModels.map((model) => {
                       const isOpen = Boolean(expandedModels[model.groupKey]);
                       const displayTitle = model.customTitle || model.productName || "-";
                       return (
@@ -1803,27 +2162,63 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                 </table>
               </div>
             )
-          ) : products.length === 0 ? (
+          ) : sortedProducts.length === 0 ? (
             <div className="empty-state">
               <strong>Gösterilecek ürün kaydı bulunamadı</strong>
-              <span>Bağlantıyı seçip "Şimdi ERP'den Çek" butonuna bastığınızda ürünler burada listelenir.</span>
+              <span>Filtreleri değiştirin veya "Şimdi ERP'den Çek" butonuna basarak listeyi güncelleyin.</span>
             </div>
           ) : (
             <div className="table-wrap">
               <table className="table">
                 <thead>
                   <tr>
-                    <th>Barkod</th>
+                    <th
+                      className={`th-sortable${sortBy === "code" ? " active" : ""}`}
+                      onClick={() => handleSortColumn("code")}
+                    >
+                      Barkod
+                      <span className="th-sort-icon">{getSortIcon("code")}</span>
+                    </th>
                     <th>Ürün Kodu / Adı</th>
-                    <th>Renk / Beden</th>
-                    <th>Stok</th>
-                    <th>Site (Liste / Satış)</th>
-                    <th>Pazaryeri (Liste / Satış)</th>
-                    <th>Bayi</th>
+                    <th
+                      className={`th-sortable${sortBy === "color" ? " active" : ""}`}
+                      onClick={() => handleSortColumn("color")}
+                    >
+                      Renk / Beden
+                      <span className="th-sort-icon">{getSortIcon("color")}</span>
+                    </th>
+                    <th
+                      className={`th-sortable${sortBy === "stock" ? " active" : ""}`}
+                      onClick={() => handleSortColumn("stock")}
+                    >
+                      Stok
+                      <span className="th-sort-icon">{getSortIcon("stock")}</span>
+                    </th>
+                    <th
+                      className={`th-sortable${sortBy === "sitePrice" ? " active" : ""}`}
+                      onClick={() => handleSortColumn("sitePrice")}
+                    >
+                      Site (Liste / Satış)
+                      <span className="th-sort-icon">{getSortIcon("sitePrice")}</span>
+                    </th>
+                    <th
+                      className={`th-sortable${sortBy === "marketplacePrice" ? " active" : ""}`}
+                      onClick={() => handleSortColumn("marketplacePrice")}
+                    >
+                      Pazaryeri (Liste / Satış)
+                      <span className="th-sort-icon">{getSortIcon("marketplacePrice")}</span>
+                    </th>
+                    <th
+                      className={`th-sortable${sortBy === "dealerPrice" ? " active" : ""}`}
+                      onClick={() => handleSortColumn("dealerPrice")}
+                    >
+                      Bayi
+                      <span className="th-sort-icon">{getSortIcon("dealerPrice")}</span>
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
-                  {products.map((item) => (
+                  {sortedProducts.map((item) => (
                     <tr key={item.barcode}>
                       <td>
                         <code>{item.barcode}</code>

@@ -985,6 +985,7 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
     }
 
     let currentPage = startPage;
+    let lastPageProcessed = startPage;
     let totalPages = startPage;
     let totalStoreProducts = 0;
     let fetchedProducts = 0;
@@ -995,6 +996,7 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
 
     for (let step = 0; step < maxPages; step += 1) {
       const pageRes = await tsoftFetchProductsPage(row.store_domain, row.api_version, token, currentPage, 50);
+      lastPageProcessed = currentPage;
       totalPages = pageRes.lastPage;
       totalStoreProducts = pageRes.total;
       fetchedProducts += pageRes.products.length;
@@ -1036,20 +1038,7 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
           }
         }
 
-        // Preserve 0-stock storefront products in catalog_models even when ERP StockMevcut does not return them
-        if (!matched) {
-          const rawCode = prod.productCode.trim() || prod.catalogCode.trim() || prod.id.trim();
-          if (!rawCode) continue;
-          const lastDash = rawCode.lastIndexOf("-");
-          const fallbackProductCode = lastDash > 0 ? rawCode.slice(0, lastDash).trim() : rawCode;
-          const fallbackColorCode = lastDash > 0 ? rawCode.slice(lastDash + 1).trim() || "STD" : "STD";
-          matched = {
-            groupKey: `${fallbackProductCode}::${fallbackColorCode}`,
-            productCode: fallbackProductCode,
-            colorCode: fallbackColorCode,
-            colorNorm: "",
-          };
-        }
+        if (!matched) continue;
         matchedModels += 1;
 
         const catIds = prod.categoryId ? [prod.categoryId] : [];
@@ -1117,8 +1106,8 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
       await c.env.DB.batch(pendingStatements.slice(i, i + batchChunk));
     }
 
-    const hasMore = currentPage < totalPages;
-    const message = `Sayfa ${startPage}-${currentPage}/${totalPages}: ${fetchedProducts} T-Soft ürünü okundu, ${matchedModels} ERP modeli eşleşip güncellendi.`;
+    const hasMore = lastPageProcessed < totalPages;
+    const message = `Sayfa ${startPage}-${lastPageProcessed}/${totalPages}: ${fetchedProducts} T-Soft ürünü okundu, ${matchedModels} ERP modeli eşleşip güncellendi.`;
     await c.env.DB.prepare(
       `UPDATE storefront_connections SET last_sync_at = ?, last_sync_status = 'ok', last_sync_message = ?, updated_at = ?
        WHERE tenant_id = ? AND id = ?`,
@@ -1128,14 +1117,14 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
 
     const data: StorefrontPullProductsResult = {
       startPage,
-      lastPageProcessed: currentPage,
+      lastPageProcessed,
       totalPages,
       totalStoreProducts,
       fetchedProducts,
       matchedModels,
       updatedModels,
       hasMore,
-      nextPage: currentPage + 1,
+      nextPage: lastPageProcessed + 1,
       message,
     };
     return c.json({ ok: true, data });

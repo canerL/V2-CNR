@@ -999,6 +999,75 @@ body,
   color: var(--accent);
 }
 
+.filter-toolbar-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--bg-app);
+}
+
+.filter-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.filter-inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.btn-accent-soft {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid rgba(79, 70, 229, 0.25);
+  font-weight: 600;
+}
+
+.btn-accent-soft:hover:not(:disabled) {
+  background: rgba(79, 70, 229, 0.14);
+  border-color: var(--accent);
+}
+
+.th-sortable {
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.th-sortable:hover {
+  background: var(--bg-subtle);
+  color: var(--accent);
+}
+
+.th-sortable.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.th-sort-icon {
+  display: inline-block;
+  margin-left: 4px;
+  font-size: 11px;
+  opacity: 0.45;
+}
+
+.th-sortable.active .th-sort-icon,
+.th-sortable:hover .th-sort-icon {
+  opacity: 1;
+}
+
 .cat-tree-row {
   display: flex;
   align-items: center;

@@ -892,61 +892,6 @@ app.get("/internal/models", async (c) => {
       };
     });
 
-    if (!onlyInStock) {
-      const qLower = q.toLocaleLowerCase("tr");
-      for (const ovRow of overrideRows.results) {
-        if (matchedCatalogKeys.has(ovRow.group_key)) continue;
-        const ov = catalogMap.get(ovRow.group_key);
-        if (!ov) continue;
-        const pCode = (ovRow.product_code ?? "").trim() || ovRow.group_key.split("::")[0] || ovRow.group_key;
-        const cCode = (ovRow.color_code ?? "").trim() || ovRow.group_key.split("::")[1] || "STD";
-        const extCode = ov.externalProductCode || (cCode && cCode !== "STD" ? `${pCode}-${cCode}` : pCode);
-        if (qLower) {
-          const haystack = `${pCode} ${cCode} ${extCode} ${ov.customTitle} ${ovRow.group_key}`.toLocaleLowerCase("tr");
-          if (!haystack.includes(qLower)) continue;
-        }
-        const coverImg = ov.images.find((img) => img.isCover) ?? ov.images[0];
-        const primaryCatName = ov.primaryCategoryId ? categoryNameMap.get(ov.primaryCategoryId) : undefined;
-        const dealerMinor = Number(ovRow.dealer_price_minor ?? 0);
-        erpModels.push({
-          groupKey: ovRow.group_key,
-          connectionId,
-          productCode: pCode,
-          productName: ov.customTitle || extCode,
-          colorCode: cCode,
-          colorName: "",
-          totalStock: 0,
-          variantCount: 0,
-          inStockVariantCount: 0,
-          siteListMinor: 0,
-          siteSaleMinor: 0,
-          marketplaceListMinor: 0,
-          marketplaceSaleMinor: 0,
-          dealerMinor,
-          vatRateBps: 0,
-          currency: "TRY",
-          lastSyncedAt: ovRow.updated_at ?? "",
-          variants: [],
-          ...(ov.customTitle ? { customTitle: ov.customTitle } : {}),
-          hasImages: ov.images.length > 0,
-          imageCount: ov.images.length,
-          ...(coverImg?.url ? { coverImageUrl: coverImg.url } : {}),
-          isPublished: ov.isPublished,
-          dealerActive: dealerMinor > 0 ? ov.dealerActive : false,
-          ...(primaryCatName ? { primaryCategoryName: primaryCatName } : {}),
-          categoryCount: ov.categoryIds.length,
-          ...(ov.externalProductId ? { externalProductId: ov.externalProductId } : {}),
-          ...(ov.externalProductCode ? { externalProductCode: ov.externalProductCode } : {}),
-          ...(ov.seoSlug ? { seoSlug: ov.seoSlug } : {}),
-        });
-      }
-      erpModels.sort((a, b) => {
-        const pCmp = a.productCode.localeCompare(b.productCode, "tr");
-        if (pCmp !== 0) return pCmp;
-        return a.colorCode.localeCompare(b.colorCode, "tr");
-      });
-    }
-
     allModels = erpModels;
   } catch {
     // Migration 0005 not yet applied; proceed with ERP-only defaults
