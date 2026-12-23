@@ -380,7 +380,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   };
 
   const handleResetPrintTick = async (orderCode: string) => {
-    if (!sessionToken || !isSuperAdmin) return;
+    if (!sessionToken) return;
     const ok = window.confirm(`${orderCode} siparişinin barkod yazdırıldı işaretini sıfırlamak istiyor musunuz?`);
     if (!ok) return;
     const res = await apiOrdersUnmarkLabelPrinted(gatewayUrl, sessionToken, orderCode);
@@ -444,7 +444,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   };
 
   const handleUnmarkSingleBayiPrinted = async (orderCode: string) => {
-    if (!sessionToken || !isSuperAdmin) return;
+    if (!sessionToken) return;
     const ok = window.confirm(`${orderCode} bayi siparişinin yazdırıldı işaretini kaldırmak istiyor musunuz?`);
     if (!ok) return;
     const res = await apiOrdersUnmarkPicklistPrinted(gatewayUrl, sessionToken, orderCode);
@@ -1028,7 +1028,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                                     <button
                                       type="button"
                                       className="orders-printed-pill"
-                                      title={`Siparişler yazdırıldı\nTarih / Saat: ${formatPrintDateTime(row.picklistPrintedAt)}\nKullanıcı: ${row.picklistPrintedBy || "-"}${isSuperAdmin ? "\n(Kaldırmak için tıklayın)" : ""}`}
+                                      title={`Siparişler yazdırıldı\nTarih / Saat: ${formatPrintDateTime(row.picklistPrintedAt)}\nKullanıcı: ${row.picklistPrintedBy || "-"}\n(Kaldırmak için tıklayın)`}
                                       onClick={() => void handleUnmarkSingleBayiPrinted(row.orderCode)}
                                     >
                                       ✓ Siparişler Yazdırıldı
@@ -1037,7 +1037,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                                       <strong>Siparişler Yazdırıldı</strong>
                                       <span>Tarih: {formatPrintDateTime(row.picklistPrintedAt)}</span>
                                       <span>Kullanıcı: {row.picklistPrintedBy || "-"}</span>
-                                      {isSuperAdmin && <em>Kaldırmak için tıklayın</em>}
+                                      <em>Kaldırmak için tıklayın</em>
                                     </span>
                                   </span>
                                 ) : (
@@ -1078,7 +1078,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                                       type="button"
                                       className="orders-printed-tick"
                                       aria-label={`Barkod yazdırıldı: ${formatPrintDateTime(row.labelPrintedAt)} · ${row.labelPrintedBy || "-"}`}
-                                      title={`Barkod yazdırıldı\nTarih / Saat: ${formatPrintDateTime(row.labelPrintedAt)}\nKullanıcı: ${row.labelPrintedBy || "-"}${isSuperAdmin ? "\n(Sıfırlamak için tıklayın)" : ""}`}
+                                      title={`Barkod yazdırıldı\nTarih / Saat: ${formatPrintDateTime(row.labelPrintedAt)}\nKullanıcı: ${row.labelPrintedBy || "-"}\n(Sıfırlamak için tıklayın)`}
                                       onClick={() => void handleResetPrintTick(row.orderCode)}
                                     >
                                       ✓
@@ -1087,7 +1087,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                                       <strong>Barkod Yazdırıldı</strong>
                                       <span>Tarih: {formatPrintDateTime(row.labelPrintedAt)}</span>
                                       <span>Kullanıcı: {row.labelPrintedBy || "-"}</span>
-                                      {isSuperAdmin && <em>Sıfırlamak için tıklayın</em>}
+                                      <em>Sıfırlamak için tıklayın</em>
                                     </span>
                                   </span>
                                 )}

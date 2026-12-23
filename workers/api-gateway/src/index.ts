@@ -1516,8 +1516,6 @@ app.all(
   const isAdminOnlyOrdersAction =
     (method === "POST" && /^\/channels\/?$/.test(subPath)) ||
     (method === "DELETE" && /^\/channels\/[^/]+\/?$/.test(subPath)) ||
-    (method === "DELETE" && /^\/cargo-label\/mark-printed\/?$/.test(subPath)) ||
-    (method === "DELETE" && /^\/picklist\/mark-printed\/?$/.test(subPath)) ||
     (method === "POST" && /^\/cancellations\/delete\/?$/.test(subPath));
 
   if (isAdminOnlyOrdersAction && session.role !== "super_admin") {
