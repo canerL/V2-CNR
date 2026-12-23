@@ -252,50 +252,25 @@ export function Sidebar({
       ) : (
         <>
       <div
-        style={{
-          margin: "10px 0 8px",
-          padding: "10px 11px",
-          borderRadius: "11px",
-          border: hasNewUpdate
-            ? "1px solid rgba(79, 70, 229, 0.35)"
-            : isError
-              ? "1px solid rgba(239, 68, 68, 0.3)"
-              : "1px solid var(--border-color)",
-          background: isDownloaded
-            ? "linear-gradient(135deg, rgba(79, 70, 229, 0.12), rgba(16, 185, 129, 0.12))"
+        className={`sidebar-update-card${
+          isDownloaded
+            ? " is-ready"
             : isAvailable
-              ? "rgba(79, 70, 229, 0.08)"
+              ? " is-downloading"
               : isError
-                ? "rgba(239, 68, 68, 0.06)"
-                : "var(--bg-subtle, rgba(148, 163, 184, 0.06))",
-          display: "flex",
-          flexDirection: "column",
-          gap: "8px",
-        }}
+                ? " is-error"
+                : ""
+        }`}
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "9px", minWidth: 0 }}>
             <span
-              style={{
-                width: "26px",
-                height: "26px",
-                borderRadius: "8px",
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
-                background: isDownloaded
-                  ? "linear-gradient(135deg, #4f46e5, #10b981)"
-                  : isAvailable
-                    ? "rgba(79, 70, 229, 0.16)"
-                    : isError
-                      ? "rgba(239, 68, 68, 0.14)"
-                      : "rgba(99, 102, 241, 0.12)",
-                color: isDownloaded ? "#ffffff" : isError ? "#dc2626" : "var(--accent)",
-              }}
+              className={`sidebar-update-icon${
+                isDownloaded ? " is-ready" : isAvailable ? " is-downloading" : isError ? " is-error" : ""
+              }`}
             >
               {isDownloaded || isAvailable ? (
-                <IconUpdate width={15} height={15} />
+                <IconUpdate width={16} height={16} />
               ) : isChecking ? (
                 <IconConnect width={14} height={14} />
               ) : (
@@ -303,16 +278,7 @@ export function Sidebar({
               )}
             </span>
             <div style={{ minWidth: 0 }}>
-              <div
-                style={{
-                  fontSize: "12px",
-                  fontWeight: 600,
-                  color: "var(--text-primary)",
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "5px",
-                }}
-              >
+              <div className="sidebar-update-title">
                 <span>
                   {isDownloaded
                     ? "Yeni Sürüm Hazır"
@@ -326,24 +292,12 @@ export function Sidebar({
                 </span>
                 {hasNewUpdate && (
                   <span
-                    style={{
-                      width: "7px",
-                      height: "7px",
-                      borderRadius: "999px",
-                      background: isDownloaded ? "#10b981" : "#4f46e5",
-                      flexShrink: 0,
-                    }}
+                    className={`sidebar-update-dot${isDownloaded ? " is-ready" : " is-downloading"}`}
                   />
                 )}
               </div>
               <div
-                style={{
-                  fontSize: "11px",
-                  color: "var(--text-muted)",
-                  whiteSpace: "nowrap",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                }}
+                className="sidebar-update-detail"
                 title={updateState.detail ?? `Sürüm v${version}`}
               >
                 {updateState.detail ?? `Sürüm v${version}`}
@@ -352,11 +306,16 @@ export function Sidebar({
           </div>
         </div>
 
+        {isAvailable && (
+          <div className="sidebar-update-progress" aria-hidden="true">
+            <div className="sidebar-update-progress-bar" />
+          </div>
+        )}
+
         {isDownloaded ? (
           <button
             type="button"
-            className="btn btn-primary"
-            style={{ width: "100%", padding: "6px 10px", fontSize: "12px", justifyContent: "center" }}
+            className="btn btn-success sidebar-update-btn"
             onClick={onInstallUpdate}
           >
             <IconUpdate width={14} height={14} />
@@ -365,8 +324,7 @@ export function Sidebar({
         ) : (
           <button
             type="button"
-            className="btn"
-            style={{ width: "100%", padding: "5px 8px", fontSize: "11.5px", justifyContent: "center" }}
+            className={`btn sidebar-update-btn${isAvailable ? " is-downloading" : ""}`}
             disabled={isChecking || isAvailable}
             onClick={onCheckUpdates}
           >

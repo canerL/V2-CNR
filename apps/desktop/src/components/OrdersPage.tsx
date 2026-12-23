@@ -27,6 +27,7 @@ import {
   apiOrdersSaveLabelMargin,
   apiOrdersTestChannel,
   apiOrdersUnmarkLabelPrinted,
+  apiOrdersUnmarkPicklistPrinted,
 } from "../utils/api";
 import {
   getCachedWarehouseReport,
@@ -409,13 +410,50 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     }
     printPicklistA5(res.data);
     await apiOrdersMarkPicklistPrinted(gatewayUrl, sessionToken, res.data.orderCodes, scope);
-    void loadReport();
+    void loadReport(undefined, undefined, true, true);
   };
+
+  const updateRowPicklistPrintState = useCallback(
+    (orderCode: string, printed: boolean, printedAt: string | null, printedBy: string | null) => {
+      setReport((prev) => {
+        if (!prev) return prev;
+        const nextRows = prev.rows.map((r) =>
+          r.orderCode === orderCode
+            ? { ...r, picklistPrinted: printed, picklistPrintedAt: printedAt, picklistPrintedBy: printedBy }
+            : r,
+        );
+        const nextReport: OrdersReportResponse = { ...prev, rows: nextRows };
+        const targetTab: OrderBoardTab = viewMode === "cargo_query" ? "pending" : viewMode;
+        setCachedWarehouseReport(targetTab, appliedSearch, nextReport);
+        return nextReport;
+      });
+    },
+    [appliedSearch, viewMode],
+  );
 
   const handleMarkSingleBayiPrinted = async (orderCode: string) => {
     if (!sessionToken) return;
-    await apiOrdersMarkPicklistPrinted(gatewayUrl, sessionToken, [orderCode], "bayi");
-    void loadReport();
+    const nowIso = new Date().toISOString();
+    const actorLabel = (currentUserName || "").trim() || "-";
+    updateRowPicklistPrintState(orderCode, true, nowIso, actorLabel);
+    const res = await apiOrdersMarkPicklistPrinted(gatewayUrl, sessionToken, [orderCode], "bayi");
+    if (!res.ok) {
+      setBannerError(res.errorMessage || "Yazdırıldı bilgisi kaydedilemedi.");
+    }
+    void loadReport(undefined, undefined, true, true);
+  };
+
+  const handleUnmarkSingleBayiPrinted = async (orderCode: string) => {
+    if (!sessionToken || !isSuperAdmin) return;
+    const ok = window.confirm(`${orderCode} bayi siparişinin yazdırıldı işaretini kaldırmak istiyor musunuz?`);
+    if (!ok) return;
+    const res = await apiOrdersUnmarkPicklistPrinted(gatewayUrl, sessionToken, orderCode);
+    if (res.ok) {
+      updateRowPicklistPrintState(orderCode, false, null, null);
+      void loadReport(undefined, undefined, true, true);
+    } else {
+      setBannerError(res.errorMessage || "Yazdırıldı işareti kaldırılamadı.");
+    }
   };
 
   const handleRecalcPicklist = async () => {
@@ -986,11 +1024,26 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                               <div className="orders-barcode-cell">
                                 <span className="orders-bayi-badge">BAYİ SİPARİŞİ</span>
                                 {row.picklistPrinted ? (
-                                  <span className="orders-printed-pill">Siparişler Yazdırıldı</span>
+                                  <span className="orders-printed-tick-wrap">
+                                    <button
+                                      type="button"
+                                      className="orders-printed-pill"
+                                      title={`Siparişler yazdırıldı\nTarih / Saat: ${formatPrintDateTime(row.picklistPrintedAt)}\nKullanıcı: ${row.picklistPrintedBy || "-"}${isSuperAdmin ? "\n(Kaldırmak için tıklayın)" : ""}`}
+                                      onClick={() => void handleUnmarkSingleBayiPrinted(row.orderCode)}
+                                    >
+                                      ✓ Siparişler Yazdırıldı
+                                    </button>
+                                    <span className="orders-printed-tooltip" role="tooltip">
+                                      <strong>Siparişler Yazdırıldı</strong>
+                                      <span>Tarih: {formatPrintDateTime(row.picklistPrintedAt)}</span>
+                                      <span>Kullanıcı: {row.picklistPrintedBy || "-"}</span>
+                                      {isSuperAdmin && <em>Kaldırmak için tıklayın</em>}
+                                    </span>
+                                  </span>
                                 ) : (
                                   <button
                                     type="button"
-                                    className="orders-mini-btn"
+                                    className="orders-bayi-mark-btn"
                                     onClick={() => void handleMarkSingleBayiPrinted(row.orderCode)}
                                   >
                                     Yazdırıldı İşaretle

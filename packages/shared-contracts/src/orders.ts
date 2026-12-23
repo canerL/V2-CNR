@@ -65,6 +65,7 @@ export interface UnifiedOrderRow {
   readonly labelPrintedBy: string | null;
   readonly picklistPrinted: boolean;
   readonly picklistPrintedAt: string | null;
+  readonly picklistPrintedBy?: string | null | undefined;
   readonly actor: string | null;
   readonly packedAt: string | null;
   readonly itemCount: number;

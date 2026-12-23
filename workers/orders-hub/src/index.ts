@@ -278,9 +278,9 @@ app.get("/internal/report", async (c) => {
       .bind(tenantId)
       .all<{ order_code: string; printed_by: string; printed_at: string }>(),
     db
-      .prepare(`SELECT order_code, scope, printed_at FROM orders_picklist_prints WHERE tenant_id = ?`)
+      .prepare(`SELECT order_code, scope, printed_by, printed_at FROM orders_picklist_prints WHERE tenant_id = ?`)
       .bind(tenantId)
-      .all<{ order_code: string; scope: string; printed_at: string }>(),
+      .all<{ order_code: string; scope: string; printed_by: string; printed_at: string }>(),
     db
       .prepare(
         `SELECT order_code, channel_label, customer_name, cancel_stage, detected_at, acknowledged_at, acknowledged_by, deleted_at
@@ -366,6 +366,7 @@ app.get("/internal/report", async (c) => {
         labelPrintedBy: lp?.printed_by ?? null,
         picklistPrinted: Boolean(pl),
         picklistPrintedAt: pl?.printed_at ?? null,
+        picklistPrintedBy: pl?.printed_by ?? null,
         actor: null,
         packedAt: null,
         itemCount: o.items.reduce((s, i) => s + i.qty, 0),
@@ -1230,6 +1231,21 @@ app.post("/internal/picklist/mark-printed", async (c) => {
     );
   }
   return c.json({ ok: true, data: { markedCount: codes.length } });
+});
+
+app.delete("/internal/picklist/mark-printed", async (c) => {
+  const { db } = requireEnv(c);
+  await ensureOrdersHubSchema(db);
+  const tenantId = c.get("tenantId");
+  const orderCode = (c.req.query("order") || "").trim();
+  if (!orderCode) {
+    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu gerekli." } }, 400);
+  }
+  await db
+    .prepare(`DELETE FROM orders_picklist_prints WHERE tenant_id = ? AND order_code = ?`)
+    .bind(tenantId, orderCode)
+    .run();
+  return c.json({ ok: true, data: { orderCode, printed: false } });
 });
 
 app.post("/internal/picklist/recalc", async (c) => {

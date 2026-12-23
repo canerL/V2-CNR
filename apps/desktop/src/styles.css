@@ -2106,21 +2106,222 @@ textarea {
   background: #059669;
 }
 
+.sidebar-update-card {
+  margin: 10px 0 8px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+}
+
+.sidebar-update-card.is-downloading {
+  border: 1.5px solid #38bdf8;
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.22), rgba(99, 102, 241, 0.28));
+  box-shadow: 0 0 18px rgba(56, 189, 248, 0.28);
+}
+
+.sidebar-update-card.is-ready {
+  border: 1.5px solid #4ade80;
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.24), rgba(34, 197, 94, 0.3));
+  box-shadow: 0 0 20px rgba(34, 197, 94, 0.34);
+}
+
+.sidebar-update-card.is-error {
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.sidebar-update-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: rgba(99, 102, 241, 0.14);
+  color: var(--accent);
+}
+
+.sidebar-update-icon.is-downloading {
+  background: linear-gradient(135deg, #0ea5e9, #6366f1);
+  color: #ffffff;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.5);
+}
+
+.sidebar-update-icon.is-ready {
+  background: linear-gradient(135deg, #10b981, #22c55e);
+  color: #ffffff;
+  box-shadow: 0 0 10px rgba(34, 197, 94, 0.5);
+}
+
+.sidebar-update-icon.is-error {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+}
+
+.sidebar-update-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sidebar-update-detail {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sidebar-update-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  animation: sidebar-update-pulse 1.4s ease-in-out infinite;
+}
+
+.sidebar-update-dot.is-downloading {
+  background: #38bdf8;
+  box-shadow: 0 0 8px #38bdf8;
+}
+
+.sidebar-update-dot.is-ready {
+  background: #4ade80;
+  box-shadow: 0 0 8px #4ade80;
+}
+
+.sidebar-update-progress {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.45);
+  overflow: hidden;
+  position: relative;
+}
+
+.sidebar-update-progress-bar {
+  width: 45%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #818cf8, #38bdf8);
+  animation: sidebar-update-slide 1.3s ease-in-out infinite;
+}
+
+.sidebar-update-btn {
+  width: 100%;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  justify-content: center;
+}
+
+.sidebar-update-btn.is-downloading {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
+  opacity: 1;
+}
+
+@keyframes sidebar-update-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+@keyframes sidebar-update-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(250%);
+  }
+}
+
 .orders-bayi-badge {
   font-size: 12px;
   font-weight: 800;
-  color: #d97706;
-  letter-spacing: 0.3px;
+  color: #f59e0b;
+  letter-spacing: 0.35px;
 }
 
 .orders-printed-pill {
-  padding: 4px 9px;
-  border-radius: 7px;
-  background: rgba(16, 185, 129, 0.14);
-  border: 1px solid rgba(16, 185, 129, 0.35);
+  padding: 5px 12px;
+  border-radius: 9px;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.48);
   color: #059669;
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: all 0.14s ease;
+}
+
+.orders-printed-pill:hover {
+  background: rgba(16, 185, 129, 0.26);
+  border-color: #10b981;
+}
+
+[data-theme="dark"] .orders-printed-pill {
+  background: rgba(34, 197, 94, 0.22);
+  border: 1px solid #4ade80;
+  color: #bbf7d0;
+  box-shadow: 0 0 12px rgba(34, 197, 94, 0.26);
+}
+
+[data-theme="dark"] .orders-printed-pill:hover {
+  background: rgba(34, 197, 94, 0.34);
+  border-color: #86efac;
+  color: #ffffff;
+  box-shadow: 0 0 16px rgba(34, 197, 94, 0.42);
+}
+
+.orders-bayi-mark-btn {
+  padding: 5px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.orders-bayi-mark-btn:hover {
+  background: #f59e0b;
+  color: #ffffff;
+  border-color: #f59e0b;
+}
+
+[data-theme="dark"] .orders-bayi-mark-btn {
+  background: rgba(251, 191, 36, 0.18);
+  border: 1px solid #fbbf24;
+  color: #fef3c7;
+  box-shadow: 0 0 10px rgba(251, 191, 36, 0.2);
+}
+
+[data-theme="dark"] .orders-bayi-mark-btn:hover {
+  background: rgba(251, 191, 36, 0.32);
+  border-color: #fde68a;
+  color: #ffffff;
+  box-shadow: 0 0 14px rgba(251, 191, 36, 0.36);
 }
 
 .orders-muted-status {

@@ -1077,6 +1077,20 @@ export async function apiOrdersMarkPicklistPrinted(
   );
 }
 
+export async function apiOrdersUnmarkPicklistPrinted(
+  gatewayUrl: string,
+  token: string,
+  orderCode: string,
+): Promise<ApiCallResult<{ readonly orderCode: string; readonly printed: boolean }>> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/orders/picklist/mark-printed?order=${encodeURIComponent(orderCode)}`,
+    { method: "DELETE" },
+    15000,
+  );
+}
+
 export async function apiOrdersRecalcPicklist(
   gatewayUrl: string,
   token: string,
