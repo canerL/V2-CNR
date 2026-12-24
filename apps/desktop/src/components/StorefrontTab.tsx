@@ -141,12 +141,12 @@ export function StorefrontTab({
     let safetyGuard = 0;
 
     try {
-      while (safetyGuard < 60) {
+      while (safetyGuard < 120) {
         safetyGuard += 1;
         setPullProgress(
           `Ürün & görseller çekiliyor... Sayfa ${nextPage}${totalPages > 1 ? ` / ${totalPages}` : ""} · Okunan: ${totalFetched} · Eşleşen model: ${totalMatched}`,
         );
-        const res = await apiConnectPullStorefrontProducts(gatewayUrl, sessionToken, sf.id, nextPage, 8);
+        const res = await apiConnectPullStorefrontProducts(gatewayUrl, sessionToken, sf.id, nextPage, 4);
         if (!res.ok || !res.data) {
           onError(res.errorMessage ?? "T-Soft ürünleri çekilirken hata oluştu.");
           return;

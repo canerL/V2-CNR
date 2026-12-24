@@ -1,4 +1,5 @@
 import type { CargoLabelResponse, PicklistResponse } from "@omni-commerce/shared-contracts";
+import { loadPrinterPreferences, type PicklistPaperMode } from "./printerPrefs";
 import { buildCode128Svg, renderZplToDataUrlAsync } from "./zplRenderer";
 
 function esc(value: string): string {
@@ -171,95 +172,360 @@ export async function printCargoLabel100x150(
 </html>`;
 
   if (window.desktopBridge?.printLabelHtml) {
-    return await window.desktopBridge.printLabelHtml(html);
+    const prefs = loadPrinterPreferences();
+    return await window.desktopBridge.printLabelHtml(html, prefs.labelPrinter || undefined);
   }
   openPrintWindow(html, `Kargo Barkodu - ${label.orderCode}`);
   return { ok: true, silent: false };
 }
 
-export function printPicklistA5(picklist: PicklistResponse): void {
-  const isBayi = picklist.scope === "bayi";
-  let contentHtml = "";
+export interface PicklistCategoryBucket {
+  readonly categoryLabel: string;
+  readonly items: readonly PicklistResponse["sections"][number]["items"][number][];
+}
 
-  if (isBayi) {
-    contentHtml = picklist.bayiGroups
-      .map(
-        (grp) => `
-        <div class="group-box">
-          <div class="group-head">
-            <div><strong>${esc(grp.dealerName)}</strong> <span class="muted">(${esc(grp.cityDistrict)})</span></div>
-            <div class="qty-pill">${grp.totalQty} Adet</div>
-          </div>
-          <div class="order-tags">Siparişler: ${esc(grp.orderCodes.join(", "))}</div>
-          <table>
-            <thead><tr><th>Ürün</th><th>Varyant</th><th>Barkod</th><th style="text-align:right">Adet</th></tr></thead>
-            <tbody>
-              ${grp.items
-                .map(
-                  (it) =>
-                    `<tr><td>${esc(it.productName)}</td><td>${esc(it.variant || "-")}</td><td class="mono">${esc(it.barcode || "-")}</td><td style="text-align:right;font-weight:700">${it.qty}</td></tr>`,
-                )
-                .join("")}
-            </tbody>
-          </table>
-        </div>`,
-      )
-      .join("");
-  } else {
-    contentHtml = picklist.sections
-      .map(
-        (sec) => `
-        <div class="group-box">
-          <div class="group-head">
-            <div><strong>${esc(sec.title)}</strong></div>
-            <div class="qty-pill">${sec.totalQty} Adet</div>
-          </div>
-          <table>
-            <thead><tr><th>Ürün</th><th>Varyant</th><th>Barkod</th><th style="text-align:right">Adet</th></tr></thead>
-            <tbody>
-              ${sec.items
-                .map(
-                  (it) =>
-                    `<tr><td>${esc(it.productName)}</td><td>${esc(it.variant || "-")}</td><td class="mono">${esc(it.barcode || "-")}</td><td style="text-align:right;font-weight:700">${it.qty}</td></tr>`,
-                )
-                .join("")}
-            </tbody>
-          </table>
-        </div>`,
-      )
-      .join("");
+const PICKLIST_CAT_LABELS = [
+  "AYAKKABILAR",
+  "BOTLAR",
+  "SANDALETLER",
+  "TERLİKLER",
+  "ÇANTA & AKSESUAR",
+] as const;
+
+function classifyPicklistCategoryIndex(productName: string): number {
+  const up = productName.toLocaleUpperCase("tr-TR");
+  if (
+    up.includes("ÇANTA") ||
+    up.includes("CANTA") ||
+    up.includes("CÜZDAN") ||
+    up.includes("CUZDAN") ||
+    up.includes("KEMER") ||
+    up.includes("TABANLIK") ||
+    up.includes("BAKIM") ||
+    up.includes("SPREY") ||
+    up.includes("ÇORAP") ||
+    up.includes("CORAP")
+  ) {
+    return 4;
+  }
+  if (up.includes("TERLİK") || up.includes("TERLIK") || up.includes("SABO") || up.includes("MULE")) {
+    return 3;
+  }
+  if (up.includes("SANDALET")) {
+    return 2;
+  }
+  if (up.includes("BOT") || up.includes("ÇİZME") || up.includes("CIZME") || up.includes("POSTAL")) {
+    return 1;
+  }
+  return 0;
+}
+
+export function formatPicklistSectionTitle(rawTitle: string): string {
+  const norm = rawTitle.trim().toLocaleLowerCase("tr-TR");
+  if (norm === "kadın" || norm === "kadin") return "KADIN ÜRÜNLERİ";
+  if (norm === "erkek") return "ERKEK ÜRÜNLERİ";
+  if (norm === "diğer" || norm === "diger") return "DİĞER ÜRÜNLER";
+  if (norm.includes("çanta") || norm.includes("canta")) return "ÇANTA & AKSESUAR";
+  return rawTitle.toLocaleUpperCase("tr-TR");
+}
+
+function hasFootwearOrApparelHint(items: readonly PicklistResponse["sections"][number]["items"][number][]): boolean {
+  return items.some((it) =>
+    /AYAKKABI|BOT|ÇİZME|CIZME|POSTAL|SANDALET|TERLİK|TERLIK|SABO|MULE|SNEAKER|LOAFER|BABET|ÇANTA|CANTA|CÜZDAN|CUZDAN|KEMER|TABANLIK|ÇORAP|CORAP/i.test(
+      it.productName,
+    ),
+  );
+}
+
+export function groupPicklistSectionItems(
+  section: PicklistResponse["sections"][number],
+): readonly PicklistCategoryBucket[] {
+  const formattedTitle = formatPicklistSectionTitle(section.title);
+  const showSubCategories = formattedTitle !== "ÇANTA & AKSESUAR";
+
+  if (!showSubCategories) {
+    const sorted = [...section.items].sort(
+      (a, b) =>
+        a.productName.localeCompare(b.productName, "tr") ||
+        (a.variant || "").localeCompare(b.variant || "", "tr"),
+    );
+    return [{ categoryLabel: "", items: sorted }];
   }
 
-  const html = `<!doctype html>
+  // White-label fallback: non-footwear tenants get a clean generic "ÜRÜNLER" header
+  if (!hasFootwearOrApparelHint(section.items)) {
+    const sorted = [...section.items].sort(
+      (a, b) =>
+        a.productName.localeCompare(b.productName, "tr") ||
+        (a.variant || "").localeCompare(b.variant || "", "tr"),
+    );
+    return [{ categoryLabel: "ÜRÜNLER", items: sorted }];
+  }
+
+  const byCat = new Map<number, Array<PicklistResponse["sections"][number]["items"][number]>>();
+  for (const item of section.items) {
+    const idx = classifyPicklistCategoryIndex(item.productName);
+    const list = byCat.get(idx);
+    if (list) list.push(item);
+    else byCat.set(idx, [item]);
+  }
+
+  return Array.from(byCat.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([idx, list]) => ({
+      categoryLabel: PICKLIST_CAT_LABELS[idx] ?? "AYAKKABILAR",
+      items: list.sort(
+        (a, b) =>
+          a.productName.localeCompare(b.productName, "tr") ||
+          (a.variant || "").localeCompare(b.variant || "", "tr"),
+      ),
+    }));
+}
+
+interface PrintablePicklistSection {
+  readonly title: string;
+  readonly subTitle?: string;
+  readonly totalQty: number;
+  readonly rows: ReadonlyArray<
+    | { readonly kind: "cat"; readonly label: string }
+    | { readonly kind: "item"; readonly productName: string; readonly variant: string; readonly qty: number; readonly categoryLabel: string }
+  >;
+}
+
+interface PrintablePageBlock {
+  readonly title: string;
+  readonly subTitle?: string;
+  readonly totalQty: number;
+  readonly isContinuation: boolean;
+  readonly rowsHtml: string[];
+}
+
+export function buildPicklistA5Html(
+  picklist: PicklistResponse,
+  paperMode: PicklistPaperMode = "a5_a4_tray_center",
+): string {
+  const isBayi = picklist.scope === "bayi";
+  const sourceSections: PrintablePicklistSection[] = [];
+
+  if (isBayi) {
+    for (const grp of picklist.bayiGroups) {
+      sourceSections.push({
+        title: grp.dealerName,
+        subTitle: `${grp.cityDistrict || "-"} · Siparişler: ${grp.orderCodes.join(", ")}`,
+        totalQty: grp.totalQty,
+        rows: grp.items.map((it) => ({
+          kind: "item" as const,
+          productName: it.productName,
+          variant: it.variant || "—",
+          qty: it.qty,
+          categoryLabel: "",
+        })),
+      });
+    }
+  } else {
+    for (const sec of picklist.sections) {
+      const heading = formatPicklistSectionTitle(sec.title);
+      const buckets = groupPicklistSectionItems(sec);
+      const flatRows: Array<
+        | { readonly kind: "cat"; readonly label: string }
+        | { readonly kind: "item"; readonly productName: string; readonly variant: string; readonly qty: number; readonly categoryLabel: string }
+      > = [];
+      for (const bucket of buckets) {
+        if (bucket.categoryLabel) {
+          flatRows.push({ kind: "cat", label: bucket.categoryLabel });
+        }
+        for (const it of bucket.items) {
+          flatRows.push({
+            kind: "item",
+            productName: it.productName,
+            variant: it.variant || "—",
+            qty: it.qty,
+            categoryLabel: bucket.categoryLabel,
+          });
+        }
+      }
+      sourceSections.push({
+        title: heading,
+        totalQty: sec.totalQty,
+        rows: flatRows,
+      });
+    }
+  }
+
+  // Paginate strictly into target paper height (~195mm for A5, ~275mm for A4)
+  const MAX_UNITS_PER_A5_PAGE = paperMode === "a4_full" ? 44 : 30;
+  const pages: PrintablePageBlock[][] = [];
+  let currentPage: PrintablePageBlock[] = [];
+  let usedUnits = 0;
+
+  const pushPage = () => {
+    if (currentPage.length > 0) {
+      pages.push(currentPage);
+      currentPage = [];
+      usedUnits = 0;
+    }
+  };
+
+  const renderItemRow = (productName: string, variant: string, qty: number): string =>
+    `<tr><td class="chk-col"><span class="chk-box"></span></td><td class="name-col">${esc(productName)}</td><td class="var-col">${esc(variant || "—")}</td><td class="qty-col">${qty}</td></tr>`;
+
+  const renderCatRow = (label: string): string =>
+    `<tr class="cat-row"><td colspan="4">${esc(label)}</td></tr>`;
+
+  for (const sec of sourceSections) {
+    if (sec.rows.length === 0) continue;
+    const headerUnits = sec.subTitle ? 3.0 : 2.3;
+    const minNeededForSection = headerUnits + 2.5;
+    if (currentPage.length > 0 && usedUnits + minNeededForSection > MAX_UNITS_PER_A5_PAGE) {
+      pushPage();
+    }
+
+    let activeBlock: PrintablePageBlock = {
+      title: sec.title,
+      ...(sec.subTitle ? { subTitle: sec.subTitle } : {}),
+      totalQty: sec.totalQty,
+      isContinuation: false,
+      rowsHtml: [],
+    };
+    currentPage.push(activeBlock);
+    usedUnits += headerUnits + (currentPage.length > 1 ? 0.9 : 0);
+
+    for (let i = 0; i < sec.rows.length; i++) {
+      const row = sec.rows[i];
+      if (!row) continue;
+
+      if (row.kind === "cat") {
+        // Avoid orphaned category header at the bottom of an A5 page
+        const nextRow = sec.rows[i + 1];
+        const nextItemUnits =
+          nextRow && nextRow.kind === "item" && nextRow.productName.length > 42 ? 1.65 : 1.0;
+        if (usedUnits + 1.3 + nextItemUnits > MAX_UNITS_PER_A5_PAGE && activeBlock.rowsHtml.length > 0) {
+          pushPage();
+          activeBlock = {
+            title: sec.title,
+            ...(sec.subTitle ? { subTitle: sec.subTitle } : {}),
+            totalQty: sec.totalQty,
+            isContinuation: true,
+            rowsHtml: [],
+          };
+          currentPage.push(activeBlock);
+          usedUnits += headerUnits;
+        }
+        activeBlock.rowsHtml.push(renderCatRow(row.label));
+        usedUnits += 1.3;
+      } else {
+        const itemUnits = row.productName.length > 42 ? 1.65 : 1.0;
+        if (usedUnits + itemUnits > MAX_UNITS_PER_A5_PAGE && activeBlock.rowsHtml.length > 0) {
+          pushPage();
+          activeBlock = {
+            title: sec.title,
+            ...(sec.subTitle ? { subTitle: sec.subTitle } : {}),
+            totalQty: sec.totalQty,
+            isContinuation: true,
+            rowsHtml: [],
+          };
+          currentPage.push(activeBlock);
+          usedUnits += headerUnits;
+          if (row.categoryLabel) {
+            activeBlock.rowsHtml.push(renderCatRow(row.categoryLabel));
+            usedUnits += 1.3;
+          }
+        }
+        activeBlock.rowsHtml.push(renderItemRow(row.productName, row.variant, row.qty));
+        usedUnits += itemUnits;
+      }
+    }
+  }
+  pushPage();
+
+  const totalPages = pages.length;
+  const pagesHtml = pages
+    .map((blocks, pageIdx) => {
+      const pageBadge = totalPages > 1 ? ` · Sayfa ${pageIdx + 1}/${totalPages}` : "";
+      const innerHtml = blocks
+        .map(
+          (blk) => `
+          <section class="sheet">
+            <header class="sheet-head">
+              <div>
+                <h1>${esc(blk.title)}${blk.isContinuation ? " (Devam)" : ""}</h1>
+                ${blk.subTitle ? `<div class="sheet-sub">${esc(blk.subTitle)}</div>` : ""}
+              </div>
+              <div class="sheet-meta">
+                <span>${esc(picklist.generatedAt)}${esc(pageBadge)}</span>
+                <strong>Toplam: ${blk.totalQty} adet</strong>
+              </div>
+            </header>
+            <table class="pick-table">
+              <tbody>${blk.rowsHtml.join("")}</tbody>
+            </table>
+          </section>`,
+        )
+        .join("");
+      return `<div class="a5-page">${innerHtml}</div>`;
+    })
+    .join("");
+
+  const pageRule = paperMode === "a5_direct" ? "A5 portrait" : "A4 portrait";
+  const bodyWidth = paperMode === "a5_direct" ? "148mm" : "210mm";
+  const frameWidth = paperMode === "a4_full" ? "210mm" : "148mm";
+  const framePadding = paperMode === "a4_full" ? "10mm 12mm 8mm 12mm" : "7mm 8mm 6mm 8mm";
+
+  return `<!doctype html>
 <html lang="tr">
 <head>
 <meta charset="utf-8" />
+<title>${isBayi ? "Bayi Sipariş Toplama Listesi (A5)" : "Sipariş Toplama Listesi (A5)"}</title>
 <style>
-  @page { size: A5 portrait; margin: 8mm; }
+  @page { size: ${pageRule}; margin: 0; }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: Arial, Helvetica, sans-serif; color: #111; font-size: 9pt; }
-  .top { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 2px solid #111; padding-bottom: 4px; margin-bottom: 8px; }
-  .top h1 { margin: 0; font-size: 13pt; }
-  .meta { font-size: 8.5pt; color: #444; }
-  .group-box { border: 1px solid #bbb; border-radius: 4px; margin-bottom: 8px; page-break-inside: avoid; }
-  .group-head { display: flex; justify-content: space-between; align-items: center; background: #f3f4f6; padding: 5px 8px; border-bottom: 1px solid #ccc; }
-  .qty-pill { font-weight: 700; font-size: 9pt; }
-  .order-tags { padding: 4px 8px; font-size: 8pt; color: #444; border-bottom: 1px dashed #ddd; }
-  .muted { color: #555; font-size: 8pt; }
-  table { width: 100%; border-collapse: collapse; font-size: 8.5pt; }
-  th, td { padding: 4px 6px; border-bottom: 1px solid #e5e7eb; text-align: left; }
-  th { font-size: 7.5pt; text-transform: uppercase; color: #555; }
-  .mono { font-family: monospace; font-size: 8pt; }
+  html, body { margin: 0; padding: 0; width: ${bodyWidth}; background: #fff; font-family: Arial, Helvetica, sans-serif; color: #111; font-size: 9pt; line-height: 1.3; }
+  .a5-page { width: ${frameWidth}; margin: 0 auto; padding: ${framePadding}; }
+  .a5-page + .a5-page { page-break-before: always; break-before: page; }
+  .sheet { width: 100%; margin-bottom: 12px; }
+  .sheet:last-child { margin-bottom: 0; }
+  .sheet-head { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid #000; padding-bottom: 4px; margin-bottom: 5px; gap: 8px; }
+  .sheet-head h1 { margin: 0; font-size: 12.5pt; font-weight: 900; letter-spacing: 0.3px; }
+  .sheet-sub { font-size: 7.5pt; color: #444; margin-top: 2px; }
+  .sheet-meta { display: flex; gap: 8px; font-size: 7.8pt; align-items: baseline; white-space: nowrap; }
+  .sheet-meta strong { font-size: 9pt; }
+  .pick-table { width: 100%; border-collapse: collapse; font-size: 8.5pt; }
+  .pick-table td { border-bottom: 1px solid #bbb; padding: 3.5px 4px; text-align: left; vertical-align: middle; }
+  .pick-table tr { page-break-inside: avoid; break-inside: avoid; }
+  .cat-row td { background: #eaeaea; font-weight: 800; font-size: 7.8pt; letter-spacing: 0.4px; padding: 3px 5px; border-top: 1.5px solid #333; border-bottom: 1px solid #666; }
+  .chk-col { width: 20px; text-align: center !important; }
+  .chk-box { display: inline-block; width: 11px; height: 11px; border: 1.5px solid #000; border-radius: 1.5px; vertical-align: middle; }
+  .name-col { font-weight: 600; }
+  .var-col { white-space: nowrap; color: #222; }
+  .qty-col { width: 30px; text-align: right !important; font-weight: 900; font-size: 9.8pt; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
-  <div class="top">
-    <h1>${isBayi ? "Bayi Siparişleri Toplama Listesi" : "Sipariş Toplama Listesi"}</h1>
-    <div class="meta">${esc(picklist.generatedAt)} · ${picklist.orderCount} Sipariş · ${picklist.totalQty} Adet</div>
-  </div>
-  ${contentHtml || "<p>Yazdırılacak sipariş bulunamadı.</p>"}
+  ${pagesHtml || '<div class="a5-page"><p>Yazdırılacak sipariş bulunamadı.</p></div>'}
 </body>
 </html>`;
+}
 
-  openPrintWindow(html, isBayi ? "Bayi Siparişleri Listesi" : "Sipariş Toplama Listesi");
+export async function printPicklistA5(
+  picklist: PicklistResponse,
+): Promise<{
+  readonly ok: boolean;
+  readonly cancelled?: boolean;
+  readonly silent?: boolean;
+  readonly printer?: string;
+  readonly error?: string;
+}> {
+  const prefs = loadPrinterPreferences();
+  const html = buildPicklistA5Html(picklist, prefs.picklistPaperMode);
+  if (window.desktopBridge?.printA5Html) {
+    return await window.desktopBridge.printA5Html(html, {
+      ...(prefs.picklistPrinter ? { deviceName: prefs.picklistPrinter } : {}),
+      paperMode: prefs.picklistPaperMode,
+    });
+  }
+  openPrintWindow(
+    html,
+    picklist.scope === "bayi" ? "Bayi Sipariş Toplama Listesi (A5)" : "Sipariş Toplama Listesi (A5)",
+  );
+  return { ok: true, silent: false };
 }

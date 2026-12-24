@@ -1,5 +1,28 @@
-import { useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { GatewayStatus, TenantProfile, UpdateState } from "../types/ui";
+import {
+  DEFAULT_NOTIFICATION_PREFS,
+  loadNotificationPreferences,
+  saveNotificationPreferences,
+  triggerDesktopNotification,
+  type DesktopNotificationPreferences,
+  type NotificationCardSize,
+  type NotificationFontSize,
+  type NotificationPosition,
+  type NotificationThemeStyle,
+} from "../utils/notificationPrefs";
+import {
+  loadPrinterPreferences,
+  savePrinterPreferences,
+  type PicklistPaperMode,
+  type PrinterPreferences,
+} from "../utils/printerPrefs";
+
+interface SystemPrinterOption {
+  readonly name: string;
+  readonly displayName: string;
+  readonly isDefault: boolean;
+}
 
 interface SettingsPageProps {
   readonly isSuperAdmin: boolean;
@@ -27,6 +50,61 @@ export function SettingsPage({
   onInstallUpdate,
 }: SettingsPageProps) {
   const [newTenantName, setNewTenantName] = useState<string>("");
+  const [printerPrefs, setPrinterPrefs] = useState<PrinterPreferences>(() => loadPrinterPreferences());
+  const [printers, setPrinters] = useState<readonly SystemPrinterOption[]>([]);
+  const [printersLoading, setPrintersLoading] = useState<boolean>(false);
+  const [printerSavedMsg, setPrinterSavedMsg] = useState<string | null>(null);
+  const [notifPrefs, setNotifPrefs] = useState<DesktopNotificationPreferences>(() => loadNotificationPreferences());
+  const [notifSavedMsg, setNotifSavedMsg] = useState<string | null>(null);
+
+  const refreshPrinters = useCallback(async (): Promise<void> => {
+    if (!window.desktopBridge?.listPrinters) return;
+    setPrintersLoading(true);
+    try {
+      const res = await window.desktopBridge.listPrinters();
+      if (res.ok && Array.isArray(res.printers)) {
+        setPrinters(res.printers);
+      }
+    } finally {
+      setPrintersLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshPrinters();
+  }, [refreshPrinters]);
+
+  function updatePrinterPrefs(patch: Partial<PrinterPreferences>): void {
+    const next: PrinterPreferences = { ...printerPrefs, ...patch };
+    setPrinterPrefs(next);
+    savePrinterPreferences(next);
+    setPrinterSavedMsg("Yazıcı tercihi bu bilgisayar için kaydedildi.");
+    window.setTimeout(() => setPrinterSavedMsg(null), 2500);
+  }
+
+  function updateNotifPrefs(patch: Partial<DesktopNotificationPreferences>): void {
+    const next: DesktopNotificationPreferences = { ...notifPrefs, ...patch };
+    setNotifPrefs(next);
+    saveNotificationPreferences(next);
+    setNotifSavedMsg("Bildirim ayarları kaydedildi.");
+    window.setTimeout(() => setNotifSavedMsg(null), 2200);
+  }
+
+  function updateNotifStyle(
+    target: "orderStyle" | "cancelStyle",
+    patch: Partial<NotificationThemeStyle>,
+  ): void {
+    updateNotifPrefs({
+      [target]: { ...notifPrefs[target], ...patch },
+    } as Partial<DesktopNotificationPreferences>);
+  }
+
+  function resetNotifPrefs(): void {
+    setNotifPrefs(DEFAULT_NOTIFICATION_PREFS);
+    saveNotificationPreferences(DEFAULT_NOTIFICATION_PREFS);
+    setNotifSavedMsg("Varsayılan bildirim görünümüne dönüldü.");
+    window.setTimeout(() => setNotifSavedMsg(null), 2500);
+  }
 
   function handleTenantSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
@@ -38,6 +116,353 @@ export function SettingsPage({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+      <section className="card">
+        <div className="section-header">
+          <h2 className="section-title">Yazıcı Ayarları (Bu Bilgisayar)</h2>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={printersLoading}
+            onClick={() => void refreshPrinters()}
+          >
+            {printersLoading ? "Yükleniyor..." : "Yazıcıları Yenile"}
+          </button>
+        </div>
+        <p style={{ margin: "0 0 14px", fontSize: "12.5px", color: "var(--text-secondary)" }}>
+          Boş / Otomatik bırakıldığında barkod için termal yazıcı (Argox/Zebra/TSC), toplama listesi için normal
+          yazıcı otomatik seçilir.
+        </p>
+        <div className="orders-form-grid">
+          <label>
+            <span>Kargo Barkod Yazıcısı (100x150mm)</span>
+            <select
+              className="input"
+              value={printerPrefs.labelPrinter}
+              onChange={(e) => updatePrinterPrefs({ labelPrinter: e.target.value })}
+            >
+              <option value="">Otomatik (Termal yazıcı — Argox/Zebra/TSC)</option>
+              {printers.map((p) => (
+                <option key={`lbl-${p.name}`} value={p.name}>
+                  {p.displayName}
+                  {p.isDefault ? " (Varsayılan)" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label>
+            <span>Sipariş Toplama Listesi Yazıcısı</span>
+            <select
+              className="input"
+              value={printerPrefs.picklistPrinter}
+              onChange={(e) => updatePrinterPrefs({ picklistPrinter: e.target.value })}
+            >
+              <option value="">Otomatik (Normal fiziksel yazıcı)</option>
+              {printers.map((p) => (
+                <option key={`pl-${p.name}`} value={p.name}>
+                  {p.displayName}
+                  {p.isDefault ? " (Varsayılan)" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label>
+            <span>Toplama Listesi Kâğıt / Hizalama</span>
+            <select
+              className="input"
+              value={printerPrefs.picklistPaperMode}
+              onChange={(e) => updatePrinterPrefs({ picklistPaperMode: e.target.value as PicklistPaperMode })}
+            >
+              <option value="a5_a4_tray_center">A5 — A4 tepsi, ortadan beslemeli (Varsayılan)</option>
+              <option value="a5_direct">A5 — Doğrudan A5 sürücü ayarı</option>
+              <option value="a4_full">A4 — Tam sayfa</option>
+            </select>
+          </label>
+        </div>
+        {printerSavedMsg && (
+          <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#4ade80" }}>
+            ✓ {printerSavedMsg}
+          </p>
+        )}
+      </section>
+
+      <section className="card">
+        <div className="section-header">
+          <h2 className="section-title">Masaüstü Bildirim Ayarları</h2>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() =>
+                void triggerDesktopNotification(notifPrefs, {
+                  kind: "order",
+                  title: "Yeni Sipariş Geldi",
+                  subtitle: "T-Soft · TS2412111799",
+                  detail: "Örnek Müşteri · 2 ürün · DHL",
+                })
+              }
+            >
+              Test Sipariş Bildirimi
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() =>
+                void triggerDesktopNotification(notifPrefs, {
+                  kind: "cancel",
+                  title: "Yeni İptal Talebi",
+                  subtitle: "Trendyol · TY-11976627237",
+                  detail: "Örnek Müşteri · Müşteri iptali",
+                })
+              }
+            >
+              Test İptal Bildirimi
+            </button>
+            <button type="button" className="btn btn-secondary" onClick={resetNotifPrefs}>
+              Varsayılana Sıfırla
+            </button>
+          </div>
+        </div>
+        <p style={{ margin: "0 0 14px", fontSize: "12.5px", color: "var(--text-secondary)" }}>
+          Yeni sipariş veya iptal talebi geldiğinde Windows &ldquo;Rahatsız Etmeyin&rdquo; modu açık olsa bile
+          masaüstünde her zaman en üstte görünen bildirim kartı açılır.
+        </p>
+
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "18px", marginBottom: "14px" }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer", fontSize: "13px", fontWeight: 600 }}>
+            <input
+              type="checkbox"
+              checked={notifPrefs.enabled}
+              onChange={(e) => updateNotifPrefs({ enabled: e.target.checked })}
+            />
+            <span>Masaüstü bildirimleri aktif</span>
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer", fontSize: "13px" }}>
+            <input
+              type="checkbox"
+              checked={notifPrefs.notifyNewOrder}
+              disabled={!notifPrefs.enabled}
+              onChange={(e) => updateNotifPrefs({ notifyNewOrder: e.target.checked })}
+            />
+            <span>Yeni sipariş bildirimi</span>
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer", fontSize: "13px" }}>
+            <input
+              type="checkbox"
+              checked={notifPrefs.notifyNewCancel}
+              disabled={!notifPrefs.enabled}
+              onChange={(e) => updateNotifPrefs({ notifyNewCancel: e.target.checked })}
+            />
+            <span>Yeni iptal talebi bildirimi</span>
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer", fontSize: "13px" }}>
+            <input
+              type="checkbox"
+              checked={notifPrefs.soundEnabled}
+              disabled={!notifPrefs.enabled}
+              onChange={(e) => updateNotifPrefs({ soundEnabled: e.target.checked })}
+            />
+            <span>Bildirim sesi</span>
+          </label>
+        </div>
+
+        <div className="orders-form-grid" style={{ marginBottom: "16px" }}>
+          <label>
+            <span>Kontrol Sıklığı</span>
+            <select
+              className="input"
+              value={notifPrefs.checkIntervalSec}
+              onChange={(e) => updateNotifPrefs({ checkIntervalSec: Number(e.target.value) })}
+            >
+              <option value={30}>30 saniyede bir</option>
+              <option value={60}>1 dakikada bir (Önerilen)</option>
+              <option value={120}>2 dakikada bir</option>
+              <option value={300}>5 dakikada bir</option>
+            </select>
+          </label>
+          <label>
+            <span>Ekranda Kalma Süresi</span>
+            <select
+              className="input"
+              value={notifPrefs.durationSec}
+              onChange={(e) => updateNotifPrefs({ durationSec: Number(e.target.value) })}
+            >
+              <option value={5}>5 saniye</option>
+              <option value={8}>8 saniye</option>
+              <option value={10}>10 saniye (Varsayılan)</option>
+              <option value={15}>15 saniye</option>
+              <option value={20}>20 saniye</option>
+              <option value={30}>30 saniye</option>
+            </select>
+          </label>
+          <label>
+            <span>Ekran Konumu</span>
+            <select
+              className="input"
+              value={notifPrefs.position}
+              onChange={(e) => updateNotifPrefs({ position: e.target.value as NotificationPosition })}
+            >
+              <option value="bottom-right">Sağ Alt (Varsayılan)</option>
+              <option value="top-right">Sağ Üst</option>
+              <option value="bottom-left">Sol Alt</option>
+              <option value="top-left">Sol Üst</option>
+            </select>
+          </label>
+          <label>
+            <span>Bildirim Kart Boyutu</span>
+            <select
+              className="input"
+              value={notifPrefs.cardSize}
+              onChange={(e) => updateNotifPrefs({ cardSize: e.target.value as NotificationCardSize })}
+            >
+              <option value="compact">Kompakt (360×118)</option>
+              <option value="normal">Normal (420×138)</option>
+              <option value="large">Büyük (490×162 · Varsayılan)</option>
+              <option value="xlarge">Çok Büyük (580×192)</option>
+            </select>
+          </label>
+          <label>
+            <span>Yazı Boyutu</span>
+            <select
+              className="input"
+              value={notifPrefs.fontSize}
+              onChange={(e) => updateNotifPrefs({ fontSize: e.target.value as NotificationFontSize })}
+            >
+              <option value="sm">Küçük</option>
+              <option value="md">Normal (Varsayılan)</option>
+              <option value="lg">Büyük</option>
+            </select>
+          </label>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(290px, 1fr))", gap: "14px" }}>
+          {([
+            {
+              key: "orderStyle" as const,
+              heading: "Yeni Sipariş Görünümü",
+              badge: "YENİ SİPARİŞ",
+              title: "Yeni Sipariş Geldi",
+              sub: "T-Soft · TS2412111799",
+              detail: "Örnek Müşteri · 2 ürün · DHL",
+            },
+            {
+              key: "cancelStyle" as const,
+              heading: "Yeni İptal Talebi Görünümü",
+              badge: "YENİ İPTAL TALEBİ",
+              title: "Yeni İptal Talebi",
+              sub: "Trendyol · TY-11976627237",
+              detail: "Örnek Müşteri · Müşteri iptali",
+            },
+          ]).map((cfg) => {
+            const st = notifPrefs[cfg.key];
+            const previewTitlePx = notifPrefs.fontSize === "lg" ? 15.5 : notifPrefs.fontSize === "sm" ? 12.5 : 14;
+            const previewSubPx = notifPrefs.fontSize === "lg" ? 13 : notifPrefs.fontSize === "sm" ? 11 : 12;
+            return (
+              <div
+                key={cfg.key}
+                style={{
+                  border: "1px solid var(--border-subtle)",
+                  borderRadius: "12px",
+                  padding: "12px",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "10px",
+                }}
+              >
+                <div style={{ fontSize: "13px", fontWeight: 700 }}>{cfg.heading}</div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "8px" }}>
+                  <label style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "11.5px", color: "var(--text-secondary)" }}>
+                    <span>Arkaplan</span>
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      <input
+                        type="color"
+                        value={st.bgColor}
+                        onChange={(e) => updateNotifStyle(cfg.key, { bgColor: e.target.value })}
+                        style={{ width: "32px", height: "28px", border: "none", background: "transparent", cursor: "pointer" }}
+                      />
+                      <code style={{ fontSize: "11px" }}>{st.bgColor}</code>
+                    </div>
+                  </label>
+                  <label style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "11.5px", color: "var(--text-secondary)" }}>
+                    <span>Yazı Rengi</span>
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      <input
+                        type="color"
+                        value={st.textColor}
+                        onChange={(e) => updateNotifStyle(cfg.key, { textColor: e.target.value })}
+                        style={{ width: "32px", height: "28px", border: "none", background: "transparent", cursor: "pointer" }}
+                      />
+                      <code style={{ fontSize: "11px" }}>{st.textColor}</code>
+                    </div>
+                  </label>
+                  <label style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "11.5px", color: "var(--text-secondary)" }}>
+                    <span>Vurgu / Kenar</span>
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      <input
+                        type="color"
+                        value={st.accentColor}
+                        onChange={(e) => updateNotifStyle(cfg.key, { accentColor: e.target.value })}
+                        style={{ width: "32px", height: "28px", border: "none", background: "transparent", cursor: "pointer" }}
+                      />
+                      <code style={{ fontSize: "11px" }}>{st.accentColor}</code>
+                    </div>
+                  </label>
+                </div>
+                <div
+                  style={{
+                    position: "relative",
+                    background: st.bgColor,
+                    color: st.textColor,
+                    border: `1.5px solid ${st.accentColor}66`,
+                    borderRadius: "12px",
+                    padding: "10px 12px 10px 16px",
+                    overflow: "hidden",
+                  }}
+                >
+                  <div
+                    style={{
+                      position: "absolute",
+                      left: 0,
+                      top: 0,
+                      bottom: 0,
+                      width: "5px",
+                      background: st.accentColor,
+                    }}
+                  />
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "4px" }}>
+                    <span
+                      style={{
+                        fontSize: "10px",
+                        fontWeight: 800,
+                        letterSpacing: "0.5px",
+                        color: st.accentColor,
+                        background: `${st.accentColor}22`,
+                        border: `1px solid ${st.accentColor}55`,
+                        padding: "1px 7px",
+                        borderRadius: "999px",
+                      }}
+                    >
+                      {cfg.badge}
+                    </span>
+                    <span style={{ fontSize: "11px", opacity: 0.72 }}>15:30</span>
+                  </div>
+                  <div style={{ fontSize: `${previewTitlePx}px`, fontWeight: 800, lineHeight: 1.25 }}>{cfg.title}</div>
+                  <div style={{ fontSize: `${previewSubPx}px`, fontWeight: 600, opacity: 0.92 }}>{cfg.sub}</div>
+                  <div style={{ fontSize: `${previewSubPx - 0.5}px`, opacity: 0.76 }}>{cfg.detail}</div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {notifSavedMsg && (
+          <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#4ade80" }}>
+            ✓ {notifSavedMsg}
+          </p>
+        )}
+      </section>
+
       {isSuperAdmin && (
         <section className="card">
           <div className="section-header">

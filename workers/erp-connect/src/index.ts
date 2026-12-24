@@ -29,7 +29,7 @@ import {
   type ErpConnectionDbRow,
   type StoredConnectionConfig,
 } from "./delta-engine.js";
-import { clearPendingOutbox, drainOutboxToStorefronts } from "./outbox-drainer.js";
+import { autoCreateMissingDraftProducts, clearPendingOutbox, drainOutboxToStorefronts } from "./outbox-drainer.js";
 import { storefrontRoutes } from "./storefront-routes.js";
 import { tsoftV1FetchSubProductMovements } from "./tsoft-v1.js";
 
@@ -544,6 +544,42 @@ app.post("/internal/connections/:id/sync", async (c) => {
         error: {
           code: "SYNC_FAILED",
           message: err instanceof Error ? err.message : "Senkronizasyon başlatılamadı.",
+          retryable: true,
+        },
+      },
+      500,
+    );
+  }
+});
+
+app.post("/internal/connections/:id/auto-drafts", async (c) => {
+  if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
+    return c.json(
+      { ok: false, error: { code: "SERVER_MISCONFIGURED", message: "DB veya ENCRYPTION_KEY eksik.", retryable: true } },
+      503,
+    );
+  }
+  const tenantId = c.get("tenantId");
+  const connectionId = c.req.param("id");
+  const body = (await c.req.json().catch(() => ({}))) as { maxModels?: number };
+  const maxModels = Math.min(10, Math.max(1, Number(body.maxModels ?? 5) || 5));
+
+  try {
+    const result = await autoCreateMissingDraftProducts(
+      c.env.DB,
+      c.env.ENCRYPTION_KEY,
+      tenantId,
+      connectionId,
+      maxModels,
+    );
+    return c.json({ ok: true, data: result });
+  } catch (err) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "AUTO_DRAFT_FAILED",
+          message: err instanceof Error ? err.message : "Pasif taslak aktarımı başarısız oldu.",
           retryable: true,
         },
       },
@@ -1456,6 +1492,122 @@ app.put("/internal/catalog/model", async (c) => {
   }
 
   return c.json({ ok: true, data: { saved: true, queuedOutbox, updatedAt: nowIso } });
+});
+
+app.delete("/internal/models", async (c) => {
+  if (!c.env.DB) {
+    return c.json(
+      { ok: false, error: { code: "DB_UNAVAILABLE", message: "D1 veritabanı bağlı değil.", retryable: true } },
+      503,
+    );
+  }
+
+  const tenantId = c.get("tenantId");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    connectionId?: unknown;
+    groupKey?: unknown;
+    productCode?: unknown;
+    colorCode?: unknown;
+    barcodes?: unknown;
+  };
+  const connectionId = typeof body.connectionId === "string" ? body.connectionId.trim() : "";
+  const groupKey = typeof body.groupKey === "string" ? body.groupKey.trim() : "";
+  const productCode = typeof body.productCode === "string" ? body.productCode.trim() : "";
+  const colorCode = typeof body.colorCode === "string" ? body.colorCode.trim() : "";
+  const barcodes = Array.isArray(body.barcodes)
+    ? Array.from(
+        new Set(
+          body.barcodes
+            .filter((b): b is string => typeof b === "string" && b.trim().length > 0)
+            .map((b) => b.trim()),
+        ),
+      )
+    : [];
+
+  if (!connectionId || !groupKey) {
+    return c.json(
+      { ok: false, error: { code: "BAD_REQUEST", message: "connectionId ve groupKey zorunludur.", retryable: false } },
+      400,
+    );
+  }
+
+  try {
+    const legacyKey = groupKey.replace("::", "__");
+    const hasSpecificColor = Boolean(colorCode && colorCode.toUpperCase() !== "STD");
+    const catRes = await c.env.DB.prepare(
+      `DELETE FROM catalog_models
+       WHERE tenant_id = ? AND connection_id = ?
+         AND (
+           group_key IN (?, ?)
+           OR (
+             ? != '' AND product_code = ?
+             AND (
+               (? = 1 AND UPPER(color_code) = UPPER(?))
+               OR (? = 0 AND (color_code = '' OR UPPER(color_code) = 'STD'))
+             )
+           )
+         )`,
+    )
+      .bind(
+        tenantId,
+        connectionId,
+        groupKey,
+        legacyKey,
+        productCode,
+        productCode,
+        hasSpecificColor ? 1 : 0,
+        colorCode,
+        hasSpecificColor ? 1 : 0,
+      )
+      .run();
+
+    let deletedSkuCount = 0;
+    const chunkSize = 40;
+    for (let i = 0; i < barcodes.length; i += chunkSize) {
+      const slice = barcodes.slice(i, i + chunkSize);
+      const placeholders = slice.map(() => "?").join(", ");
+      const skuRes = await c.env.DB.prepare(
+        `DELETE FROM erp_sku_state
+         WHERE tenant_id = ? AND connection_id = ? AND barcode IN (${placeholders})`,
+      )
+        .bind(tenantId, connectionId, ...slice)
+        .run();
+      deletedSkuCount += Number(skuRes.meta?.changes ?? 0);
+    }
+
+    if (productCode) {
+      const normalizedColor = colorCode || "STD";
+      const byCodeRes = await c.env.DB.prepare(
+        `DELETE FROM erp_sku_state
+         WHERE tenant_id = ? AND connection_id = ? AND product_code = ?
+           AND (color_code = ? OR (? = 'STD' AND (color_code IS NULL OR color_code = '')))`,
+      )
+        .bind(tenantId, connectionId, productCode, normalizedColor, normalizedColor)
+        .run();
+      deletedSkuCount += Number(byCodeRes.meta?.changes ?? 0);
+    }
+
+    await c.env.DB.prepare(
+      `DELETE FROM erp_sync_outbox
+       WHERE tenant_id = ? AND connection_id = ? AND barcode IN (?, ?) AND status = 'pending'`,
+    )
+      .bind(tenantId, connectionId, groupKey, legacyKey)
+      .run()
+      .catch(() => null);
+
+    return c.json({
+      ok: true,
+      data: {
+        deleted: true,
+        groupKey,
+        deletedCatalogCount: Number(catRes.meta?.changes ?? 0),
+        deletedSkuCount,
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Ürün silinemedi.";
+    return c.json({ ok: false, error: { code: "DELETE_MODEL_FAILED", message: msg, retryable: true } }, 500);
+  }
 });
 
 app.get("/internal/catalog/categories", async (c) => {
@@ -2493,6 +2645,23 @@ export default {
             }
           } catch (err) {
             logger.error("Scheduled Outbox push failed", {
+              connectionId: conn.id,
+              error: err instanceof Error ? err.message : "unknown",
+            });
+          }
+
+          try {
+            const draftRes = await autoCreateMissingDraftProducts(db, encryptionKey, conn.tenant_id, conn.id, 3);
+            if (draftRes.created > 0 || draftRes.linked > 0 || draftRes.failed > 0) {
+              logger.info("Scheduled auto passive draft sync completed", {
+                connectionId: conn.id,
+                created: draftRes.created,
+                linked: draftRes.linked,
+                failed: draftRes.failed,
+              });
+            }
+          } catch (err) {
+            logger.error("Scheduled auto passive draft sync failed", {
               connectionId: conn.id,
               error: err instanceof Error ? err.message : "unknown",
             });

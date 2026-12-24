@@ -76,6 +76,8 @@ export async function ensureOrdersHubSchema(db: D1Database): Promise<void> {
        channel_label TEXT NOT NULL DEFAULT '',
        customer_name TEXT NOT NULL DEFAULT '',
        cancel_stage TEXT NOT NULL DEFAULT 'İşlem yapılmadı',
+       cancel_reason TEXT,
+       cargo TEXT,
        detected_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
        acknowledged_at TEXT,
        acknowledged_by TEXT,
@@ -91,11 +93,44 @@ export async function ensureOrdersHubSchema(db: D1Database): Promise<void> {
        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
        PRIMARY KEY (tenant_id, carrier_key)
      )`,
+    `CREATE TABLE IF NOT EXISTS orders_product_meta_cache (
+       tenant_id TEXT NOT NULL,
+       lookup_key TEXT NOT NULL,
+       product_code TEXT NOT NULL DEFAULT '',
+       external_product_id TEXT NOT NULL DEFAULT '',
+       canonical_name TEXT NOT NULL DEFAULT '',
+       kalip_code TEXT NOT NULL DEFAULT '',
+       size_label TEXT NOT NULL DEFAULT '',
+       desi REAL NOT NULL DEFAULT 0,
+       updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+       PRIMARY KEY (tenant_id, lookup_key)
+     )`,
     `CREATE INDEX IF NOT EXISTS idx_orders_packing_tenant_packed ON orders_packing (tenant_id, packed_at DESC)`,
     `CREATE INDEX IF NOT EXISTS idx_orders_scan_errors_tenant_created ON orders_scan_errors (tenant_id, created_at DESC)`,
     `CREATE INDEX IF NOT EXISTS idx_orders_cancellations_tenant_detected ON orders_cancellations (tenant_id, detected_at DESC)`,
   ];
 
   await db.batch(statements.map((sql) => db.prepare(sql)));
+  // Safe additive migrations for existing databases
+  await db
+    .prepare(`ALTER TABLE orders_cancellations ADD COLUMN cancel_reason TEXT`)
+    .run()
+    .catch(() => null);
+  await db
+    .prepare(`ALTER TABLE orders_cancellations ADD COLUMN cargo TEXT`)
+    .run()
+    .catch(() => null);
+  await db
+    .prepare(`ALTER TABLE orders_product_meta_cache ADD COLUMN external_product_id TEXT NOT NULL DEFAULT ''`)
+    .run()
+    .catch(() => null);
+  await db
+    .prepare(`ALTER TABLE orders_product_meta_cache ADD COLUMN size_label TEXT NOT NULL DEFAULT ''`)
+    .run()
+    .catch(() => null);
+  await db
+    .prepare(`ALTER TABLE orders_product_meta_cache ADD COLUMN desi REAL NOT NULL DEFAULT 0`)
+    .run()
+    .catch(() => null);
   ordersSchemaReady = true;
 }

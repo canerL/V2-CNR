@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { sanitizeRichHtml } from "../utils/htmlSanitizer";
 import type {
   CatalogCategoryNode,
   CatalogFilterItem,
@@ -314,18 +315,32 @@ export function CatalogEditModal({
   const [logExpanded, setLogExpanded] = useState<boolean>(false);
   const [logCopied, setLogCopied] = useState<boolean>(false);
 
+  const [resolvedExternalId, setResolvedExternalId] = useState<string>(model.externalProductId ?? "");
+
   const hydrateLiveStorefront = useCallback(async () => {
-    if (!storefront || !model.externalProductId) return;
+    if (!storefront) return;
     setLiveLoading(true);
     try {
       const liveRes = await apiConnectGetLiveStorefrontProduct(
         gatewayUrl,
         sessionToken,
         storefront.id,
-        model.externalProductId,
+        model.externalProductId || "resolve",
+        {
+          connectionId: model.connectionId,
+          groupKey: model.groupKey,
+          productCode: model.productCode,
+          colorCode: model.colorCode,
+        },
       );
       if (!liveRes.ok || !liveRes.data) return;
       const live = liveRes.data;
+      if (live.externalProductId) {
+        setResolvedExternalId(live.externalProductId);
+      }
+      if (live.name) {
+        setCustomTitle((prev) => (!prev || prev === model.productName ? live.name : prev));
+      }
 
       if (live.descriptionHtml && isUsableLocalDescription(live.descriptionHtml)) {
         setDescriptionHtml(live.descriptionHtml);
@@ -394,17 +409,33 @@ export function CatalogEditModal({
     } finally {
       setLiveLoading(false);
     }
-  }, [gatewayUrl, model.externalProductId, sessionToken, storefront]);
+  }, [
+    gatewayUrl,
+    model.colorCode,
+    model.connectionId,
+    model.externalProductId,
+    model.groupKey,
+    model.productCode,
+    model.productName,
+    sessionToken,
+    storefront,
+  ]);
 
   const handleRefreshFilters = useCallback(async () => {
-    if (!storefront || !model.externalProductId) return;
+    if (!storefront) return;
     setRefreshingFilters(true);
     try {
       const liveRes = await apiConnectGetLiveStorefrontProduct(
         gatewayUrl,
         sessionToken,
         storefront.id,
-        model.externalProductId,
+        resolvedExternalId || model.externalProductId || "resolve",
+        {
+          connectionId: model.connectionId,
+          groupKey: model.groupKey,
+          productCode: model.productCode,
+          colorCode: model.colorCode,
+        },
       );
       if (!liveRes.ok || !liveRes.data) return;
       const live = liveRes.data;
@@ -524,8 +555,9 @@ export function CatalogEditModal({
   }, [loadData, hydrateLiveStorefront]);
 
   useEffect(() => {
-    if (!showHtmlSource && editorRef.current && editorRef.current.innerHTML !== descriptionHtml) {
-      editorRef.current.innerHTML = descriptionHtml;
+    const safeHtml = sanitizeRichHtml(descriptionHtml);
+    if (!showHtmlSource && editorRef.current && editorRef.current.innerHTML !== safeHtml) {
+      editorRef.current.innerHTML = safeHtml;
     }
   }, [descriptionHtml, showHtmlSource, loading, initialLoading]);
 
@@ -718,7 +750,7 @@ export function CatalogEditModal({
         return;
       }
 
-      const generated = res.data.descriptionHtml;
+      const generated = sanitizeRichHtml(res.data.descriptionHtml);
       setDescriptionHtml(generated);
       if (editorRef.current) {
         editorRef.current.innerHTML = generated;

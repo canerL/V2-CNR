@@ -368,6 +368,50 @@ export async function apiConnectListModels(
   });
 }
 
+export async function apiConnectDeleteModel(
+  gatewayUrl: string,
+  token: string,
+  payload: {
+    readonly connectionId: string;
+    readonly groupKey: string;
+    readonly productCode: string;
+    readonly colorCode: string;
+    readonly barcodes: readonly string[];
+  },
+): Promise<ApiCallResult<{ readonly deleted: boolean; readonly groupKey: string; readonly deletedCatalogCount: number; readonly deletedSkuCount: number }>> {
+  return requestGateway(gatewayUrl, token, "/api/v1/connect/models", {
+    method: "DELETE",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function apiConnectRunAutoDrafts(
+  gatewayUrl: string,
+  token: string,
+  connectionId: string,
+  maxModels = 5,
+): Promise<
+  ApiCallResult<{
+    readonly checked: number;
+    readonly created: number;
+    readonly linked: number;
+    readonly failed: number;
+    readonly createdCodes: readonly string[];
+    readonly message: string;
+  }>
+> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/connections/${encodeURIComponent(connectionId)}/auto-drafts`,
+    {
+      method: "POST",
+      body: JSON.stringify({ maxModels }),
+    },
+    60000,
+  );
+}
+
 export async function apiConnectGetCatalogModel(
   gatewayUrl: string,
   token: string,
@@ -657,9 +701,13 @@ export async function apiConnectPullStorefrontCategories(
   token: string,
   id: string,
 ): Promise<ApiCallResult<StorefrontPullCategoriesResult>> {
-  return requestGateway(gatewayUrl, token, `/api/v1/connect/storefronts/${encodeURIComponent(id)}/pull-categories`, {
-    method: "POST",
-  });
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/storefronts/${encodeURIComponent(id)}/pull-categories`,
+    { method: "POST" },
+    45000,
+  );
 }
 
 export async function apiConnectPullStorefrontProducts(
@@ -667,12 +715,18 @@ export async function apiConnectPullStorefrontProducts(
   token: string,
   id: string,
   startPage: number,
-  maxPages = 8,
+  maxPages = 4,
 ): Promise<ApiCallResult<StorefrontPullProductsResult>> {
-  return requestGateway(gatewayUrl, token, `/api/v1/connect/storefronts/${encodeURIComponent(id)}/pull-products`, {
-    method: "POST",
-    body: JSON.stringify({ startPage, maxPages }),
-  });
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/storefronts/${encodeURIComponent(id)}/pull-products`,
+    {
+      method: "POST",
+      body: JSON.stringify({ startPage, maxPages }),
+    },
+    60000,
+  );
 }
 
 export async function apiConnectSetStorefrontDealerGroup(
@@ -710,11 +764,26 @@ export async function apiConnectGetLiveStorefrontProduct(
   token: string,
   id: string,
   externalProductId: string,
+  resolveHint?: {
+    readonly connectionId?: string;
+    readonly groupKey: string;
+    readonly productCode: string;
+    readonly colorCode: string;
+  },
 ): Promise<ApiCallResult<StorefrontLiveProductDetail>> {
+  const targetId = externalProductId.trim() || "resolve";
+  const params = new URLSearchParams();
+  if (targetId === "resolve" && resolveHint) {
+    if (resolveHint.connectionId) params.set("connectionId", resolveHint.connectionId);
+    if (resolveHint.groupKey) params.set("groupKey", resolveHint.groupKey);
+    if (resolveHint.productCode) params.set("productCode", resolveHint.productCode);
+    if (resolveHint.colorCode) params.set("colorCode", resolveHint.colorCode);
+  }
+  const qs = params.toString() ? `?${params.toString()}` : "";
   return requestGateway(
     gatewayUrl,
     token,
-    `/api/v1/connect/storefronts/${encodeURIComponent(id)}/live-product/${encodeURIComponent(externalProductId)}`,
+    `/api/v1/connect/storefronts/${encodeURIComponent(id)}/live-product/${encodeURIComponent(targetId)}${qs}`,
     { method: "GET" },
     25000,
   );
@@ -1102,7 +1171,7 @@ export async function apiOrdersAckCancellation(
   gatewayUrl: string,
   token: string,
   orderCode: string,
-): Promise<ApiCallResult<{ readonly orderCode: string; readonly acknowledged: boolean }>> {
+): Promise<ApiCallResult<{ readonly orderCode: string; readonly acknowledged: boolean; readonly acknowledgedBy?: string }>> {
   return requestGateway(
     gatewayUrl,
     token,

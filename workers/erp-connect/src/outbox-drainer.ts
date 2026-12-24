@@ -2,12 +2,14 @@ import { decryptAesGcm, encryptAesGcm } from "@omni-commerce/core-security";
 import type { OutboxClearResult, OutboxDrainResult } from "@omni-commerce/shared-contracts";
 import {
   tsoftFetchVariantsByProductId,
+  tsoftFindProductByCode,
   tsoftFindVariantByBarcode,
   tsoftPatchProduct,
   tsoftPatchVariant,
   tsoftRequestAccessToken,
   type TsoftVariantRecord,
 } from "./tsoft-v3.js";
+import { tsoftV1CreatePassiveDraftProduct } from "./tsoft-v1.js";
 
 interface OutboxRow {
   readonly id: string;
@@ -43,6 +45,8 @@ interface StorefrontDbRow {
 interface StorefrontCredentials {
   readonly clientId: string;
   readonly clientSecret: string;
+  readonly restV1Username?: string;
+  readonly restV1Password?: string;
 }
 
 async function sealSecret(plaintext: string, encryptionKey: string): Promise<string> {
@@ -518,4 +522,370 @@ export async function drainOutboxToStorefronts(
     durationMs,
     message,
   };
+}
+
+export interface AutoDraftCronResult {
+  readonly checked: number;
+  readonly created: number;
+  readonly linked: number;
+  readonly failed: number;
+  readonly createdCodes: readonly string[];
+  readonly message: string;
+}
+
+/**
+ * Cron helper: detects active-stock, priced ERP models that have no T-Soft storefront link yet,
+ * double-checks T-Soft v3 (code + barcode) to avoid duplicates, and creates a passive (IsActive=0)
+ * draft product with all size/barcode sub-products via REST v1.
+ */
+export async function autoCreateMissingDraftProducts(
+  db: D1Database,
+  encryptionKey: string,
+  tenantId: string,
+  connectionId: string,
+  maxModels = 3,
+): Promise<AutoDraftCronResult> {
+  const startedAt = Date.now();
+  const storefrontsRes = await db
+    .prepare(
+      `SELECT id, tenant_id, erp_connection_id, label, store_domain, api_version,
+              encrypted_credentials_json, cached_token_encrypted, token_expires_at
+       FROM storefront_connections
+       WHERE tenant_id = ? AND erp_connection_id = ? AND is_enabled = 1`,
+    )
+    .bind(tenantId, connectionId)
+    .all<StorefrontDbRow>();
+
+  const storefronts = storefrontsRes.results;
+  if (storefronts.length === 0) {
+    return { checked: 0, created: 0, linked: 0, failed: 0, createdCodes: [], message: "Aktif mağaza bağlantısı bulunamadı." };
+  }
+
+  const [linkedRowsRes, groupedErpRes] = await Promise.all([
+    db
+      .prepare(
+        `SELECT group_key, product_code, color_code
+         FROM catalog_models
+         WHERE tenant_id = ? AND connection_id = ?
+           AND external_product_id IS NOT NULL AND external_product_id != ''`,
+      )
+      .bind(tenantId, connectionId)
+      .all<{ group_key: string; product_code: string; color_code: string }>(),
+    db
+      .prepare(
+        `SELECT product_code,
+                color_code,
+                MAX(product_name) AS product_name,
+                MAX(color_name) AS color_name,
+                SUM(stock_quantity) AS total_stock,
+                MAX(site_list_minor) AS site_list_minor,
+                MAX(site_sale_minor) AS site_sale_minor,
+                MAX(vat_rate_bps) AS vat_rate_bps,
+                MAX(currency) AS currency,
+                MAX(last_synced_at) AS last_synced_at
+         FROM erp_sku_state
+         WHERE tenant_id = ? AND connection_id = ?
+           AND product_code != ''
+         GROUP BY product_code, color_code
+         HAVING SUM(stock_quantity) > 0 AND MAX(site_sale_minor) > 0
+         ORDER BY MAX(last_synced_at) DESC`,
+      )
+      .bind(tenantId, connectionId)
+      .all<{
+        product_code: string;
+        color_code: string;
+        product_name: string;
+        color_name: string;
+        total_stock: number;
+        site_list_minor: number;
+        site_sale_minor: number;
+        vat_rate_bps: number;
+        currency: string;
+        last_synced_at: string;
+      }>(),
+  ]);
+
+  const linkedKeySet = new Set<string>();
+  for (const row of linkedRowsRes.results) {
+    if (row.group_key) linkedKeySet.add(row.group_key.toUpperCase());
+    const pc = (row.product_code ?? "").trim().toUpperCase();
+    const cc = (row.color_code ?? "").trim().toUpperCase() || "STD";
+    if (pc) linkedKeySet.add(`${pc}::${cc}`);
+  }
+
+  const limit = Math.max(1, Math.min(10, maxModels));
+  const candidates: Array<{
+    product_code: string;
+    norm_color_code: string;
+    product_name: string;
+    color_name: string;
+    total_stock: number;
+    site_list_minor: number;
+    site_sale_minor: number;
+    vat_rate_bps: number;
+    currency: string;
+    last_synced_at: string;
+  }> = [];
+
+  for (const row of groupedErpRes.results) {
+    const pc = (row.product_code ?? "").trim();
+    if (!pc) continue;
+    const rawColor = (row.color_code ?? "").trim();
+    const normColor = rawColor || "STD";
+    const key1 = `${pc}::${rawColor || (row.color_name ?? "").trim() || "STD"}`.toUpperCase();
+    const key2 = `${pc}::${normColor}`.toUpperCase();
+    if (linkedKeySet.has(key1) || linkedKeySet.has(key2)) continue;
+    candidates.push({
+      product_code: pc,
+      norm_color_code: normColor,
+      product_name: row.product_name,
+      color_name: row.color_name,
+      total_stock: row.total_stock,
+      site_list_minor: row.site_list_minor,
+      site_sale_minor: row.site_sale_minor,
+      vat_rate_bps: row.vat_rate_bps,
+      currency: row.currency,
+      last_synced_at: row.last_synced_at,
+    });
+    if (candidates.length >= limit) break;
+  }
+
+  if (candidates.length === 0) {
+    return { checked: 0, created: 0, linked: 0, failed: 0, createdCodes: [], message: "T-Soft'ta eksik stoklu yeni ERP ürünü bulunamadı." };
+  }
+
+  const defaultCatRow = await db
+    .prepare(
+      `SELECT category_id FROM catalog_categories
+       WHERE tenant_id = ? AND connection_id = ? AND is_active = 1
+       ORDER BY sort_order ASC, category_id ASC
+       LIMIT 1`,
+    )
+    .bind(tenantId, connectionId)
+    .first<{ category_id: string }>()
+    .catch(() => null);
+  const defaultCategoryId = defaultCatRow?.category_id?.trim() ?? "";
+
+  let checked = 0;
+  let created = 0;
+  let linked = 0;
+  let failed = 0;
+  const createdCodes: string[] = [];
+  const errorNotes: string[] = [];
+
+  for (const sf of storefronts) {
+    let creds: StorefrontCredentials;
+    try {
+      creds = JSON.parse(await unsealSecret(sf.encrypted_credentials_json, encryptionKey)) as StorefrontCredentials;
+    } catch {
+      continue;
+    }
+    const v1User = creds.restV1Username?.trim() ?? "";
+    const v1Pass = creds.restV1Password?.trim() ?? "";
+    if (!v1User || !v1Pass) continue;
+
+    let token = "";
+    try {
+      token = await getValidStorefrontToken(db, encryptionKey, sf);
+    } catch {
+      continue;
+    }
+
+    for (const cand of candidates) {
+      checked += 1;
+      const productCode = cand.product_code.trim();
+      const colorCode = cand.norm_color_code.trim();
+      const isStdColor = !colorCode || colorCode.toUpperCase() === "STD";
+      const groupKey = `${productCode}::${isStdColor ? (cand.color_name?.trim() || "STD") : colorCode}`;
+
+      const skusRes = await db
+        .prepare(
+          `SELECT barcode, size_name, size_code, stock_quantity, site_list_minor, site_sale_minor
+           FROM erp_sku_state
+           WHERE tenant_id = ? AND connection_id = ? AND product_code = ?
+             AND (
+               (? = 1 AND (color_code IS NULL OR TRIM(color_code) = '' OR UPPER(TRIM(color_code)) = 'STD'))
+               OR (? = 0 AND UPPER(TRIM(color_code)) = UPPER(?))
+             )
+           ORDER BY stock_quantity DESC`,
+        )
+        .bind(tenantId, connectionId, productCode, isStdColor ? 1 : 0, isStdColor ? 1 : 0, colorCode)
+        .all<{
+          barcode: string;
+          size_name: string;
+          size_code: string;
+          stock_quantity: number;
+          site_list_minor: number;
+          site_sale_minor: number;
+        }>();
+
+      const variants = skusRes.results;
+      if (variants.length === 0) continue;
+
+      // Pre-flight check on T-Soft v3 (code + first 2 barcodes) to link existing products instead of duplicating
+      let existingId = "";
+      let existingCode = "";
+      let existingVisible = false;
+      const byCode = await tsoftFindProductByCode(
+        sf.store_domain,
+        sf.api_version,
+        token,
+        productCode,
+        isStdColor ? undefined : colorCode,
+      ).catch(() => null);
+      if (byCode?.id) {
+        existingId = byCode.id;
+        existingCode = byCode.productCode;
+        existingVisible = byCode.visibility;
+      } else {
+        for (const v of variants.slice(0, 2)) {
+          const bc = v.barcode?.trim();
+          if (!bc) continue;
+          const foundVar = await tsoftFindVariantByBarcode(sf.store_domain, sf.api_version, token, bc).catch(() => null);
+          if (foundVar?.productId) {
+            existingId = foundVar.productId;
+            break;
+          }
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      if (existingId) {
+        await db
+          .prepare(
+            `INSERT INTO catalog_models (
+               tenant_id, connection_id, group_key, product_code, color_code,
+               is_published, external_product_id, external_product_code, external_synced_at, updated_by, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'tsoft_auto_link', ?)
+             ON CONFLICT(tenant_id, connection_id, group_key) DO UPDATE SET
+               external_product_id = excluded.external_product_id,
+               external_product_code = CASE WHEN excluded.external_product_code != '' THEN excluded.external_product_code ELSE catalog_models.external_product_code END,
+               external_synced_at = excluded.external_synced_at,
+               updated_at = excluded.updated_at`,
+          )
+          .bind(
+            tenantId,
+            connectionId,
+            groupKey,
+            productCode,
+            isStdColor ? "" : colorCode,
+            existingVisible ? 1 : 0,
+            existingId,
+            existingCode,
+            nowIso,
+            nowIso,
+          )
+          .run()
+          .catch(() => null);
+        linked += 1;
+        continue;
+      }
+
+      const displayTitle = cand.color_name?.trim()
+        ? `${cand.product_name.trim()} - ${cand.color_name.trim()}`
+        : cand.product_name.trim();
+      const listPriceTl = cand.site_list_minor > 0 ? cand.site_list_minor / 100 : cand.site_sale_minor / 100;
+      const salePriceTl = cand.site_sale_minor / 100;
+      const vatPct = cand.vat_rate_bps > 0 ? Math.round(cand.vat_rate_bps / 100) : 10;
+
+      const draftRes = await tsoftV1CreatePassiveDraftProduct({
+        storeDomain: sf.store_domain,
+        username: v1User,
+        password: v1Pass,
+        productCode,
+        ...(isStdColor ? {} : { colorCode }),
+        productName: displayTitle,
+        sellingPrice: listPriceTl,
+        discountedPrice: salePriceTl,
+        vatPercent: vatPct,
+        currency: cand.currency || "TRY",
+        totalStock: cand.total_stock,
+        ...(defaultCategoryId ? { defaultCategoryId } : {}),
+        variants: variants.map((v) => ({
+          barcode: v.barcode,
+          sizeLabel: v.size_name || v.size_code || "STD",
+          stock: v.stock_quantity,
+          listPrice: v.site_list_minor > 0 ? v.site_list_minor / 100 : listPriceTl,
+          salePrice: v.site_sale_minor > 0 ? v.site_sale_minor / 100 : salePriceTl,
+        })),
+      });
+
+      if (draftRes.ok && draftRes.externalProductId) {
+        await db
+          .prepare(
+            `INSERT INTO catalog_models (
+               tenant_id, connection_id, group_key, product_code, color_code,
+               is_published, external_product_id, external_product_code, external_synced_at, updated_by, updated_at
+             ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 'tsoft_auto_draft', ?)
+             ON CONFLICT(tenant_id, connection_id, group_key) DO UPDATE SET
+               external_product_id = excluded.external_product_id,
+               external_product_code = CASE WHEN excluded.external_product_code != '' THEN excluded.external_product_code ELSE catalog_models.external_product_code END,
+               external_synced_at = excluded.external_synced_at,
+               updated_at = excluded.updated_at`,
+          )
+          .bind(
+            tenantId,
+            connectionId,
+            groupKey,
+            productCode,
+            isStdColor ? "" : colorCode,
+            draftRes.externalProductId,
+            draftRes.externalProductCode,
+            nowIso,
+            nowIso,
+          )
+          .run()
+          .catch(() => null);
+        if (draftRes.created) {
+          created += 1;
+          createdCodes.push(draftRes.externalProductCode);
+        } else {
+          linked += 1;
+        }
+      } else {
+        failed += 1;
+        errorNotes.push(`${productCode}: ${draftRes.errorMsg ?? "oluşturulamadı"}`);
+      }
+    }
+  }
+
+  const detailMsg =
+    created > 0 || linked > 0 || failed > 0
+      ? [
+          `Pasif taslak aktarımı: ${created} yeni ürün açıldı`,
+          linked > 0 ? `${linked} mevcut ürün eşleştirildi` : "",
+          failed > 0 ? `${failed} hata (${errorNotes.slice(0, 2).join("; ")})` : "",
+          createdCodes.length > 0 ? `[${createdCodes.join(", ")}]` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "T-Soft'ta eksik yeni ürün bulunamadı (veya REST v1 bilgisi eksik).";
+
+  if (created > 0 || linked > 0 || failed > 0) {
+    const durationMs = Date.now() - startedAt;
+    const status: "success" | "partial" | "error" = failed > 0 ? (created > 0 || linked > 0 ? "partial" : "error") : "success";
+    await db
+      .prepare(
+        `INSERT INTO erp_sync_logs (
+           id, tenant_id, connection_id, trigger_source, status,
+           fetched_rows, changed_rows, zeroed_rows, error_count, duration_ms, message, created_at
+         ) VALUES (?, ?, ?, 'auto_draft_cron', ?, ?, ?, 0, ?, ?, ?, ?)`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        tenantId,
+        connectionId,
+        status,
+        checked,
+        created + linked,
+        failed,
+        durationMs,
+        detailMsg.slice(0, 500),
+        new Date().toISOString(),
+      )
+      .run()
+      .catch(() => null);
+  }
+
+  return { checked, created, linked, failed, createdCodes, message: detailMsg };
 }

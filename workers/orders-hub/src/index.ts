@@ -20,6 +20,7 @@ import {
   fetchOrdersForChannel,
   fetchTrendyolCommonLabel,
   fetchTsoftOrderLines,
+  formatCancelReasonTr,
   formatIstanbulDate,
   loadTenantOrderChannels,
   testOrderChannelConnection,
@@ -30,6 +31,7 @@ import {
 } from "./adapters.js";
 import { fetchDhlMngOfficialLabel, fetchHepsijetOfficialLabel } from "./carrierLabels.js";
 import { buildBayiPicklist, buildNormalPicklist } from "./picklist.js";
+import { enrichPicklistOrders, enrichTsoftOrdersDesi } from "./picklistEnrich.js";
 
 export interface OrdersHubBindings {
   readonly ENVIRONMENT?: string;
@@ -65,6 +67,35 @@ app.use("/internal/*", async (c: Context<{ Bindings: OrdersHubBindings; Variable
   await next();
   return;
 });
+
+const ISTANBUL_OFFSET_MS = 3 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Returns true once `businessDays` full Mon-Fri days (excluding Saturday & Sunday in Europe/Istanbul)
+ * have elapsed since `isoStart`.
+ */
+function hasElapsedBusinessDays(isoStart: string, businessDays: number, nowMs = Date.now()): boolean {
+  const startMs = Date.parse(isoStart);
+  if (!Number.isFinite(startMs) || nowMs <= startMs) return false;
+  const requiredMs = businessDays * DAY_MS;
+  let elapsedWeekdayMs = 0;
+  let cursor = startMs + ISTANBUL_OFFSET_MS;
+  const end = nowMs + ISTANBUL_OFFSET_MS;
+
+  while (cursor < end && elapsedWeekdayMs < requiredMs) {
+    const dayStart = Math.floor(cursor / DAY_MS) * DAY_MS;
+    const nextDayStart = dayStart + DAY_MS;
+    const sliceEnd = Math.min(end, nextDayStart);
+    const dayOfWeek = new Date(dayStart).getUTCDay(); // 0 = Sunday, 6 = Saturday
+    if (dayOfWeek !== 0 && dayOfWeek !== 6) {
+      elapsedWeekdayMs += sliceEnd - cursor;
+    }
+    cursor = sliceEnd;
+  }
+
+  return elapsedWeekdayMs >= requiredMs;
+}
 
 function requireEnv(c: Context<{ Bindings: OrdersHubBindings; Variables: OrdersHubVars }>): {
   db: D1Database;
@@ -221,8 +252,33 @@ async function aggregateLiveOrders(
     if (r.warning) warnings.push(r.warning);
   }
 
-  liveOrders.sort((a, b) => b.dateMs - a.dateMs);
-  return { channels, liveOrders, liveCancelled, warnings };
+  const enrichedOrders = await enrichTsoftOrdersDesi(db, tenantId, channels, liveOrders);
+  enrichedOrders.sort((a, b) => b.dateMs - a.dateMs);
+  return { channels, liveOrders: enrichedOrders, liveCancelled, warnings };
+}
+
+function resolveDhlMarketplaceDesi(channels: readonly ResolvedChannelConfig[]): number {
+  const dhlChannel =
+    channels.find((ch) => ch.provider === "dhl_mng" && ch.isEnabled) ??
+    channels.find((ch) => ch.provider === "dhl_mng");
+  const raw = String(dhlChannel?.credentials.marketplaceDesi ?? "").trim();
+  const parsed = Number(raw.replace(",", "."));
+  if (raw !== "" && Number.isFinite(parsed)) {
+    return Math.max(0, Math.min(500, Math.ceil(parsed)));
+  }
+  return 3;
+}
+
+function resolveEffectiveOrderDesi(order: AdapterOrderRecord, dhlMarketplaceDesi: number): number {
+  const isMarketplace =
+    order.channelProvider === "trendyol" ||
+    order.channelProvider === "hepsiburada" ||
+    order.channelProvider === "n11" ||
+    order.channelProvider === "amazon";
+  if (isMarketplace && order.cargo === "DHL") {
+    return Math.max(dhlMarketplaceDesi, Math.ceil(Number(order.desi) || 0));
+  }
+  return order.desi;
 }
 
 // ---------- MAIN ORDERS REPORT ----------
@@ -283,8 +339,8 @@ app.get("/internal/report", async (c) => {
       .all<{ order_code: string; scope: string; printed_by: string; printed_at: string }>(),
     db
       .prepare(
-        `SELECT order_code, channel_label, customer_name, cancel_stage, detected_at, acknowledged_at, acknowledged_by, deleted_at
-         FROM orders_cancellations WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY detected_at DESC LIMIT 200`,
+        `SELECT order_code, channel_label, customer_name, cancel_stage, cancel_reason, cargo, detected_at, acknowledged_at, acknowledged_by, deleted_at
+         FROM orders_cancellations WHERE tenant_id = ? ORDER BY detected_at DESC LIMIT 400`,
       )
       .bind(tenantId)
       .all<{
@@ -292,6 +348,8 @@ app.get("/internal/report", async (c) => {
         channel_label: string;
         customer_name: string;
         cancel_stage: string;
+        cancel_reason: string | null;
+        cargo: string | null;
         detected_at: string;
         acknowledged_at: string | null;
         acknowledged_by: string | null;
@@ -302,11 +360,58 @@ app.get("/internal/report", async (c) => {
   const packedSet = new Set(packedRows.results.map((r) => r.order_code));
   const labelMap = new Map(labelPrintRows.results.map((r) => [r.order_code, r]));
   const picklistMap = new Map(picklistRows.results.map((r) => [r.order_code, r]));
-  const existingCancelSet = new Set(cancelRows.results.map((r) => r.order_code));
+  const allCancelMap = new Map(cancelRows.results.map((r) => [r.order_code, r]));
 
-  // Persist newly detected cancellations with stage classification
+  // Auto-delete acknowledged cancellations after 2 business days (excluding Saturday & Sunday, Europe/Istanbul)
+  const expiredAckCodes: string[] = [];
+  const activeCancelRows = cancelRows.results.filter((r) => {
+    if (r.deleted_at) return false;
+    if (r.acknowledged_at && hasElapsedBusinessDays(r.acknowledged_at, 2)) {
+      expiredAckCodes.push(r.order_code);
+      return false;
+    }
+    return true;
+  });
+  if (expiredAckCodes.length > 0) {
+    await db
+      .batch(
+        expiredAckCodes.map((code) =>
+          db
+            .prepare(
+              `UPDATE orders_cancellations
+               SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+               WHERE tenant_id = ? AND order_code = ? AND deleted_at IS NULL`,
+            )
+            .bind(tenantId, code),
+        ),
+      )
+      .catch(() => null);
+  }
+
+  // Persist newly detected cancellations with stage, reason & cargo (and backfill on existing active rows)
   for (const co of agg.liveCancelled) {
-    if (existingCancelSet.has(co.orderCode)) continue;
+    const existing = allCancelMap.get(co.orderCode);
+    const liveReason = (co.cancelReason || "").trim() || null;
+    const rawCargo = (co.cargo || "").trim();
+    const liveCargo = rawCargo && rawCargo !== "-" ? rawCargo : null;
+    if (existing) {
+      if (!existing.deleted_at) {
+        const nextReason = !existing.cancel_reason && liveReason ? liveReason : existing.cancel_reason;
+        const nextCargo = !existing.cargo && liveCargo ? liveCargo : existing.cargo;
+        if (nextReason !== existing.cancel_reason || nextCargo !== existing.cargo) {
+          existing.cancel_reason = nextReason;
+          existing.cargo = nextCargo;
+          await db
+            .prepare(
+              `UPDATE orders_cancellations SET cancel_reason = ?, cargo = ? WHERE tenant_id = ? AND order_code = ?`,
+            )
+            .bind(nextReason, nextCargo, tenantId, co.orderCode)
+            .run()
+            .catch(() => null);
+        }
+      }
+      continue;
+    }
     const stage = packedSet.has(co.orderCode)
       ? "Paketlendi"
       : labelMap.has(co.orderCode)
@@ -314,26 +419,33 @@ app.get("/internal/report", async (c) => {
         : picklistMap.has(co.orderCode)
           ? "Liste yazdırıldı"
           : "İşlem yapılmadı";
-    await db
+    const insertRes = await db
       .prepare(
-        `INSERT OR IGNORE INTO orders_cancellations (tenant_id, order_code, channel_label, customer_name, cancel_stage)
-         VALUES (?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO orders_cancellations (tenant_id, order_code, channel_label, customer_name, cancel_stage, cancel_reason, cargo)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-      .bind(tenantId, co.orderCode, co.channelLabel, co.customerName, stage)
+      .bind(tenantId, co.orderCode, co.channelLabel, co.customerName, stage, liveReason, liveCargo)
       .run()
       .catch(() => null);
-    existingCancelSet.add(co.orderCode);
-    cancelRows.results.unshift({
+    const rowObj = {
       order_code: co.orderCode,
       channel_label: co.channelLabel,
       customer_name: co.customerName,
       cancel_stage: stage,
+      cancel_reason: liveReason,
+      cargo: liveCargo,
       detected_at: new Date().toISOString(),
       acknowledged_at: null,
       acknowledged_by: null,
       deleted_at: null,
-    });
+    };
+    allCancelMap.set(co.orderCode, rowObj);
+    if (!insertRes || (insertRes.meta?.changes ?? 0) > 0) {
+      activeCancelRows.unshift(rowObj);
+    }
   }
+
+  const dhlMarketplaceDesi = resolveDhlMarketplaceDesi(agg.channels);
 
   // Build pending rows (exclude packed orders)
   const pendingRows: UnifiedOrderRow[] = agg.liveOrders
@@ -353,7 +465,7 @@ app.get("/internal/report", async (c) => {
         processStatus: o.processStatus,
         customerName: o.customerName,
         customerSub: o.customerSub,
-        desi: o.desi,
+        desi: resolveEffectiveOrderDesi(o, dhlMarketplaceDesi),
         cargo: o.cargo,
         trackingNumber: o.trackingNumber,
         shipmentPackageId: o.shipmentPackageId,
@@ -379,7 +491,7 @@ app.get("/internal/report", async (c) => {
 
   const unprintedNormal = pendingRows.filter((r) => !r.isBayi && !r.picklistPrinted && !r.labelPrinted).length;
   const unprintedBayi = pendingRows.filter((r) => r.isBayi && !r.picklistPrinted).length;
-  const unackedCancels = cancelRows.results.filter((r) => !r.acknowledged_at).length;
+  const unackedCancels = activeCancelRows.filter((r) => !r.acknowledged_at).length;
 
   const doneRows: UnifiedOrderRow[] = packedRows.results.map((r) => {
     const lp = labelMap.get(r.order_code);
@@ -456,7 +568,7 @@ app.get("/internal/report", async (c) => {
     };
   });
 
-  const cancelledListRows: UnifiedOrderRow[] = cancelRows.results.map((r) => {
+  const cancelledListRows: UnifiedOrderRow[] = activeCancelRows.slice(0, 200).map((r) => {
     const ms = Date.parse(r.detected_at) || 0;
     return {
       orderCode: r.order_code,
@@ -465,13 +577,13 @@ app.get("/internal/report", async (c) => {
       channelLabel: r.channel_label || "Kanal",
       channelProvider: "tsoft_rest",
       channelColor: "#ef4444",
-      dateStr: formatIstanbulDate(ms),
+      dateStr: formatIstanbulDate(ms, true),
       dateMs: ms,
       processStatus: "Müşteri İptal",
       customerName: r.customer_name || "-",
       customerSub: "",
       desi: 0,
-      cargo: "-",
+      cargo: r.cargo || "-",
       trackingNumber: "",
       shipmentPackageId: "",
       isBayi: false,
@@ -488,6 +600,7 @@ app.get("/internal/report", async (c) => {
       itemCount: 0,
       errorMessage: null,
       cancelStage: r.cancel_stage,
+      cancelReason: r.cancel_reason ? formatCancelReasonTr(r.cancel_reason) : null,
       cancelAcknowledged: Boolean(r.acknowledged_at),
       cancelAcknowledgedBy: r.acknowledged_by,
     };
@@ -582,6 +695,7 @@ app.get("/internal/all-orders", async (c) => {
 
   const seen = new Set<string>();
   const allRows: UnifiedOrderRow[] = [];
+  const dhlMarketplaceDesi = resolveDhlMarketplaceDesi(agg.channels);
   let activeCount = 0;
   let shippedCount = 0;
   let cancelledCount = 0;
@@ -608,7 +722,7 @@ app.get("/internal/all-orders", async (c) => {
       processStatus: o.processStatus,
       customerName: o.customerName,
       customerSub: o.customerSub,
-      desi: o.desi,
+      desi: resolveEffectiveOrderDesi(o, dhlMarketplaceDesi),
       cargo: o.cargo,
       trackingNumber: o.trackingNumber,
       shipmentPackageId: o.shipmentPackageId,
@@ -900,6 +1014,8 @@ app.get("/internal/cargo-label", async (c) => {
           zplSize = res.zplSize;
           zplRotation = res.zplRotation;
           official = true;
+          pendingBranch = false;
+          note = undefined;
           resolvedTracking = res.shipmentId || res.barcode || order.trackingNumber;
         } else {
           pendingBranch = Boolean(res.pendingBranch);
@@ -919,6 +1035,8 @@ app.get("/internal/cargo-label", async (c) => {
           zplSize = res.zplSize;
           zplRotation = res.zplRotation;
           official = true;
+          pendingBranch = false;
+          note = undefined;
           resolvedTracking = res.barcode || order.trackingNumber;
         } else {
           note = res.error || "HepsiJet resmi barkodu alınamadı; referans etiket gösteriliyor.";
@@ -1201,7 +1319,8 @@ app.get("/internal/picklist", async (c) => {
     }),
   );
 
-  const data = scope === "bayi" ? buildBayiPicklist(hydrated) : buildNormalPicklist(hydrated);
+  const enriched = await enrichPicklistOrders(db, tenantId, encryptionKey, agg.channels, hydrated);
+  const data = scope === "bayi" ? buildBayiPicklist(enriched) : buildNormalPicklist(enriched);
   return c.json({ ok: true, data });
 });
 
@@ -1285,7 +1404,7 @@ app.post("/internal/cancellations/ack", async (c) => {
     )
     .bind(actor, tenantId, orderCode)
     .run();
-  return c.json({ ok: true, data: { orderCode, acknowledged: true } });
+  return c.json({ ok: true, data: { orderCode, acknowledged: true, acknowledgedBy: actor } });
 });
 
 app.post("/internal/cancellations/delete", async (c) => {

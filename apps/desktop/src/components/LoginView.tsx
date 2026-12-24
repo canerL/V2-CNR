@@ -4,11 +4,24 @@ import { generateNumericOtp, verifyPasswordPbkdf2 } from "@omni-commerce/core-se
 import type { ManagedUser } from "../types/ui";
 import { AppLogoIcon } from "./Icons";
 
+export interface RememberLoginOptions {
+  readonly rememberMe: boolean;
+  readonly tenantCode: string;
+  readonly username: string;
+  readonly channel: OtpChannel;
+}
+
 interface LoginViewProps {
   readonly users: readonly ManagedUser[];
   readonly gatewayUrl: string;
+  readonly initialRemembered?: {
+    readonly tenantCode?: string;
+    readonly username?: string;
+    readonly channel?: OtpChannel;
+    readonly rememberMe?: boolean;
+  } | null;
   readonly onGatewayUrlChange: (url: string) => void;
-  readonly onAuthenticated: (user: ManagedUser, sessionToken?: string) => void;
+  readonly onAuthenticated: (user: ManagedUser, sessionToken?: string, rememberOpts?: RememberLoginOptions) => void;
 }
 
 function maskDestination(channel: OtpChannel, value: string): string {
@@ -21,15 +34,25 @@ function maskDestination(channel: OtpChannel, value: string): string {
 export function LoginView({
   users,
   gatewayUrl,
+  initialRemembered,
   onGatewayUrlChange,
   onAuthenticated,
 }: LoginViewProps) {
   const [tenantCode, setTenantCode] = useState<string>(
-    () => window.localStorage.getItem("commerce_hub_tenant_code") ?? "",
+    () => initialRemembered?.tenantCode ?? window.localStorage.getItem("commerce_hub_tenant_code") ?? "",
   );
-  const [username, setUsername] = useState<string>("");
+  const [username, setUsername] = useState<string>(() => initialRemembered?.username ?? "");
   const [password, setPassword] = useState<string>("");
-  const [channel, setChannel] = useState<OtpChannel>("email");
+  const [channel, setChannel] = useState<OtpChannel>(() => initialRemembered?.channel ?? "email");
+  const [rememberMe, setRememberMe] = useState<boolean>(() => Boolean(initialRemembered?.rememberMe));
+
+  useEffect(() => {
+    if (!initialRemembered) return;
+    if (initialRemembered.tenantCode) setTenantCode(initialRemembered.tenantCode);
+    if (initialRemembered.username) setUsername(initialRemembered.username);
+    if (initialRemembered.channel) setChannel(initialRemembered.channel);
+    if (initialRemembered.rememberMe) setRememberMe(true);
+  }, [initialRemembered]);
   const [otpInput, setOtpInput] = useState<string>("");
   const [step, setStep] = useState<"credentials" | "verify">("credentials");
   const [showServerConfig, setShowServerConfig] = useState<boolean>(false);
@@ -161,7 +184,7 @@ export function LoginView({
         const res = await fetch(`${trimmedGateway}/api/v1/auth/otp/verify`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ challengeId, code: cleaned }),
+          body: JSON.stringify({ challengeId, code: cleaned, rememberMe }),
           signal: AbortSignal.timeout(8000),
         });
         const json = (await res.json()) as {
@@ -202,6 +225,12 @@ export function LoginView({
             createdAtIso: new Date().toISOString(),
           },
           json.data.token,
+          {
+            rememberMe,
+            tenantCode: tenantCode.trim().toLowerCase(),
+            username: username.trim().toLowerCase(),
+            channel,
+          },
         );
       } catch {
         setError("Doğrulama isteği başarısız oldu.");
@@ -216,7 +245,12 @@ export function LoginView({
       return;
     }
 
-    onAuthenticated(pendingUser);
+    onAuthenticated(pendingUser, undefined, {
+      rememberMe,
+      tenantCode: tenantCode.trim().toLowerCase(),
+      username: username.trim().toLowerCase(),
+      channel,
+    });
   }
 
   return (
@@ -325,6 +359,28 @@ export function LoginView({
                 </button>
               </div>
             </div>
+
+            <label
+              htmlFor="login-remember-me"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+                fontSize: "13px",
+                color: "var(--text-secondary)",
+                cursor: "pointer",
+                userSelect: "none",
+              }}
+            >
+              <input
+                id="login-remember-me"
+                type="checkbox"
+                checked={rememberMe}
+                onChange={(e) => setRememberMe(e.target.checked)}
+                style={{ width: "15px", height: "15px", accentColor: "var(--accent)", cursor: "pointer" }}
+              />
+              <span>Beni hatırla (bu cihazda 30 gün oturumu açık tut)</span>
+            </label>
 
             {error && (
               <div className="badge badge-danger" style={{ borderRadius: "8px", padding: "8px 10px" }}>

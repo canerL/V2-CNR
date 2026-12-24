@@ -614,6 +614,101 @@ export async function tsoftV1FetchProductExtras(
   }
 }
 
+export interface TSoftV1BatchProductExtras {
+  readonly dealerActive?: boolean;
+  readonly dealerPrice?: number;
+  readonly images?: readonly CatalogImageItem[];
+}
+
+export async function tsoftV1FetchProductsDealerBatch(
+  storeDomain: string,
+  username: string,
+  password: string,
+  productIds: readonly string[],
+  dealerGroupId?: string,
+  dealerGroupName?: string,
+): Promise<Map<string, TSoftV1BatchProductExtras>> {
+  const result = new Map<string, TSoftV1BatchProductExtras>();
+  const user = username.trim();
+  const pass = password.trim();
+  const uniqueIds = Array.from(
+    new Set(productIds.map((id) => normalizeNumericId(id)).filter(Boolean)),
+  );
+  if (!user || !pass || uniqueIds.length === 0) {
+    return result;
+  }
+
+  try {
+    let token = await tsoftV1Login(storeDomain, user, pass);
+    const resolvedGroupCode = dealerGroupId
+      ? await resolveV1CustomerGroupCode(storeDomain, token, dealerGroupId, dealerGroupName)
+      : "";
+    const dealerDigits = dealerGroupId?.replace(/\D/g, "") ?? "";
+    const customerGroupParam = Array.from(
+      new Set([resolvedGroupCode, dealerDigits ? `T${dealerDigits}` : ""].filter(Boolean)),
+    ).join("|");
+
+    const fetchChunk = async (
+      authToken: string,
+      chunkIds: readonly string[],
+    ): Promise<{ readonly items: readonly Record<string, unknown>[]; readonly tokenExpired: boolean }> => {
+      const commonParams: Record<string, string> = {
+        token: authToken,
+        ProductIds: chunkIds.join("|"),
+        limit: String(Math.min(500, Math.max(chunkIds.length, 50))),
+        FetchImageUrls: "true",
+        ...(customerGroupParam ? { CustomerGroupCode: customerGroupParam } : {}),
+      };
+
+      const paths = ["product/get", "product/getProducts"];
+      for (const path of paths) {
+        const res = await tsoftV1Post(storeDomain, path, commonParams);
+        if (!res) continue;
+        if (res.success === false) {
+          const msg = extractTsoftV1Message(res);
+          if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
+            return { items: [], tokenExpired: true };
+          }
+          continue;
+        }
+        const rawItems = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
+        const records = rawItems
+          .map((item) => asRecord(item))
+          .filter((rec): rec is Record<string, unknown> => rec !== null);
+        return { items: records, tokenExpired: false };
+      }
+      return { items: [], tokenExpired: false };
+    };
+
+    const chunkSize = 200;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      let chunkRes = await fetchChunk(token, chunk);
+      if (chunkRes.tokenExpired) {
+        token = await tsoftV1Login(storeDomain, user, pass, true);
+        chunkRes = await fetchChunk(token, chunk);
+      }
+      for (const rec of chunkRes.items) {
+        const recId = normalizeNumericId(rec.ProductId ?? rec.Id ?? rec.id);
+        if (!recId) continue;
+        const dealerExtras = dealerGroupId
+          ? extractDealerExtrasFromProduct(rec, dealerGroupId, resolvedGroupCode)
+          : {};
+        const imgs = extractV1ProductImages(storeDomain, rec);
+        result.set(recId, {
+          ...(dealerExtras.dealerActive !== undefined ? { dealerActive: dealerExtras.dealerActive } : {}),
+          ...(dealerExtras.dealerPrice !== undefined ? { dealerPrice: dealerExtras.dealerPrice } : {}),
+          ...(imgs.length > 0 ? { images: imgs } : {}),
+        });
+      }
+    }
+  } catch {
+    // non-fatal batch fallback
+  }
+
+  return result;
+}
+
 function normalizeV1ImageUrl(storeDomain: string, raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
@@ -1196,12 +1291,14 @@ export async function tsoftV1FindProductByCode(
           continue;
         }
         const items = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
+        const candUp = cand.toUpperCase();
         for (const item of items) {
           const rec = asRecord(item);
           if (!rec) continue;
           const pid = normalizeNumericId(rec.ProductId ?? rec.Id ?? rec.id);
           if (!pid) continue;
-          const wsCode = String(rec.ProductCode ?? rec.WsProductCode ?? cand).trim();
+          const wsCode = String(rec.ProductCode ?? rec.WsProductCode ?? "").trim();
+          if (!wsCode || wsCode.toUpperCase() !== candUp) continue;
           const isActRaw = rec.IsActive ?? rec.Active ?? rec.Visibility;
           const visibility =
             isActRaw === undefined || isActRaw === null
@@ -1763,4 +1860,237 @@ export async function tsoftV1UpdateRelatedProducts(params: {
     updatedCount: rows.length,
     rawResponse: res,
   };
+}
+
+export interface TSoftV1DraftVariantInput {
+  readonly barcode: string;
+  readonly sizeLabel: string;
+  readonly stock: number;
+  readonly listPrice: number;
+  readonly salePrice: number;
+}
+
+export interface TSoftV1CreateDraftResult {
+  readonly ok: boolean;
+  readonly created: boolean;
+  readonly alreadyExists: boolean;
+  readonly externalProductId: string;
+  readonly externalProductCode: string;
+  readonly variantsCreated: number;
+  readonly errorMsg?: string;
+}
+
+const v1SizeGroupIdCache = new Map<string, { readonly groupId: number; readonly expiresAtMs: number }>();
+
+async function resolveV1SizePropertyGroupId(
+  storeDomain: string,
+  token: string,
+): Promise<number> {
+  const domain = normalizeStoreDomain(storeDomain);
+  const cached = v1SizeGroupIdCache.get(domain);
+  if (cached && cached.expiresAtMs > Date.now()) {
+    return cached.groupId;
+  }
+  try {
+    const res = await tsoftV1Post(storeDomain, "subProduct/getPropertyGroups", { token });
+    const items = Array.isArray(res?.data) ? res.data : res?.data ? [res.data] : [];
+    let fallbackId = 0;
+    for (const item of items) {
+      const rec = asRecord(item);
+      if (!rec) continue;
+      const gid = Number(rec.GroupId ?? rec.Id ?? rec.id ?? 0);
+      if (!Number.isFinite(gid) || gid <= 0) continue;
+      if (fallbackId === 0) fallbackId = gid;
+      const name = String(rec.GroupName ?? rec.Name ?? "").trim().toLocaleLowerCase("tr");
+      if (/(?:beden|numara|size|ölçü|olcu)/.test(name)) {
+        v1SizeGroupIdCache.set(domain, { groupId: gid, expiresAtMs: Date.now() + 30 * 60_000 });
+        return gid;
+      }
+    }
+    if (fallbackId > 0) {
+      v1SizeGroupIdCache.set(domain, { groupId: fallbackId, expiresAtMs: Date.now() + 30 * 60_000 });
+      return fallbackId;
+    }
+  } catch {
+    // fallback below
+  }
+  return 1;
+}
+
+/**
+ * Creates a passive (IsActive=0) draft product and its size/barcode sub-products via T-Soft REST v1.
+ * Includes a strict pre-flight check so existing products are linked rather than duplicated.
+ */
+export async function tsoftV1CreatePassiveDraftProduct(params: {
+  readonly storeDomain: string;
+  readonly username: string;
+  readonly password: string;
+  readonly productCode: string;
+  readonly colorCode?: string;
+  readonly productName: string;
+  readonly sellingPrice: number;
+  readonly discountedPrice?: number;
+  readonly vatPercent: number;
+  readonly currency: string;
+  readonly totalStock: number;
+  readonly defaultCategoryId?: string;
+  readonly variants: readonly TSoftV1DraftVariantInput[];
+}): Promise<TSoftV1CreateDraftResult> {
+  const user = params.username.trim();
+  const pass = params.password.trim();
+  const baseCode = params.productCode.trim();
+  const color = (params.colorCode ?? "").trim();
+  const wsCode = (
+    color && color.toUpperCase() !== "STD" && !baseCode.toUpperCase().endsWith(`-${color.toUpperCase()}`)
+      ? `${baseCode}-${color}`
+      : baseCode
+  ).slice(0, 30);
+
+  if (!user || !pass) {
+    return {
+      ok: false,
+      created: false,
+      alreadyExists: false,
+      externalProductId: "",
+      externalProductCode: wsCode,
+      variantsCreated: 0,
+      errorMsg: "T-Soft REST v1 kullanıcı adı veya şifresi tanımlı değil.",
+    };
+  }
+  if (!wsCode) {
+    return {
+      ok: false,
+      created: false,
+      alreadyExists: false,
+      externalProductId: "",
+      externalProductCode: "",
+      variantsCreated: 0,
+      errorMsg: "Ürün Webservis Kodu boş olamaz.",
+    };
+  }
+
+  try {
+    // 1. Strict pre-flight duplicate check
+    const existing = await tsoftV1FindProductByCode(params.storeDomain, user, pass, baseCode, color);
+    if (existing?.id) {
+      return {
+        ok: true,
+        created: false,
+        alreadyExists: true,
+        externalProductId: existing.id,
+        externalProductCode: existing.productCode || wsCode,
+        variantsCreated: 0,
+      };
+    }
+
+    let token = await tsoftV1Login(params.storeDomain, user, pass);
+    const catResolved = await resolveV1CategoryCodeMap(params.storeDomain, user, pass, token);
+    token = catResolved.token;
+
+    let defaultCategoryCode = "";
+    if (params.defaultCategoryId && catResolved.idToCode.has(params.defaultCategoryId)) {
+      defaultCategoryCode = catResolved.idToCode.get(params.defaultCategoryId) ?? "";
+    }
+    if (!defaultCategoryCode) {
+      for (const code of catResolved.idToCode.values()) {
+        if (code.trim()) {
+          defaultCategoryCode = code.trim();
+          break;
+        }
+      }
+    }
+
+    const currencyCode = params.currency.toUpperCase() === "TRY" ? "TL" : params.currency.toUpperCase();
+    const salePrice = Number((params.discountedPrice && params.discountedPrice > 0 ? params.discountedPrice : params.sellingPrice).toFixed(2));
+    const mainBarcode = params.variants[0]?.barcode ?? wsCode;
+
+    const productPayload = [
+      {
+        ProductCode: wsCode,
+        ProductName: params.productName.trim().slice(0, 200) || wsCode,
+        ...(defaultCategoryCode ? { DefaultCategoryCode: defaultCategoryCode } : {}),
+        SellingPrice: salePrice,
+        Currency: currencyCode,
+        Stock: Math.max(0, Math.round(params.totalStock)),
+        IsActive: 0,
+        Vat: Math.max(0, Math.round(params.vatPercent)),
+        DisplayWithVat: 1,
+        Barcode: mainBarcode,
+      },
+    ];
+
+    let createRes = await tsoftV1Post(params.storeDomain, "product/createProducts", {
+      token,
+      data: JSON.stringify(productPayload),
+    });
+    if (createRes?.success === false) {
+      const msg = extractTsoftV1Message(createRes);
+      if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
+        token = await tsoftV1Login(params.storeDomain, user, pass, true);
+        createRes = await tsoftV1Post(params.storeDomain, "product/createProducts", {
+          token,
+          data: JSON.stringify(productPayload),
+        });
+      }
+    }
+
+    if (!createRes || createRes.success === false) {
+      const errMsg = createRes ? extractTsoftV1Message(createRes) : "Boş yanıt";
+      return {
+        ok: false,
+        created: false,
+        alreadyExists: false,
+        externalProductId: "",
+        externalProductCode: wsCode,
+        variantsCreated: 0,
+        errorMsg: `T-Soft REST v1 ürün oluşturma hatası: ${errMsg}`,
+      };
+    }
+
+    const createdLookup = await tsoftV1FindProductByCode(params.storeDomain, user, pass, wsCode);
+    const externalProductId = createdLookup?.id ?? "";
+
+    let variantsCreated = 0;
+    const validVariants = params.variants.filter((v) => v.barcode.trim().length > 0);
+    if (validVariants.length > 0) {
+      const sizeGroupId = await resolveV1SizePropertyGroupId(params.storeDomain, token);
+      const subRows = validVariants.map((v) => ({
+        MainProductCode: wsCode,
+        SubProductCode: v.barcode.trim().slice(0, 30),
+        Barcode: v.barcode.trim(),
+        Property1GroupId: sizeGroupId,
+        Property1: v.sizeLabel.trim() || "STD",
+        SellingPrice: Number((v.listPrice > 0 ? v.listPrice : salePrice).toFixed(2)),
+        DiscountedSellingPrice: Number((v.salePrice > 0 ? v.salePrice : salePrice).toFixed(2)),
+        Stock: Math.max(0, Math.round(v.stock)),
+        IsActive: 1,
+      }));
+      const subRes = await tsoftV1Post(params.storeDomain, "subProduct/addSubProducts", {
+        token,
+        data: JSON.stringify(subRows),
+      });
+      if (subRes && subRes.success !== false) {
+        variantsCreated = subRows.length;
+      }
+    }
+
+    return {
+      ok: true,
+      created: true,
+      alreadyExists: false,
+      externalProductId,
+      externalProductCode: wsCode,
+      variantsCreated,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      created: false,
+      alreadyExists: false,
+      externalProductId: "",
+      externalProductCode: wsCode,
+      variantsCreated: 0,
+      errorMsg: err instanceof Error ? err.message : "T-Soft pasif taslak oluşturma hatası.",
+    };
+  }
 }

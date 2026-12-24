@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CargoLabelResponse,
   CargoQueryTraceResponse,
@@ -7,6 +7,7 @@ import type {
   OrderChannelProvider,
   OrderDetailResponse,
   OrdersReportResponse,
+  PicklistResponse,
   UnifiedOrderRow,
 } from "@omni-commerce/shared-contracts";
 import type { OrderRowView } from "../types/ui";
@@ -31,18 +32,60 @@ import {
 } from "../utils/api";
 import {
   getCachedWarehouseReport,
+  invalidateOrdersCaches,
   ORDERS_CACHE_FRESH_MS,
   setCachedWarehouseReport,
 } from "../utils/ordersCache";
-import { printCargoLabel100x150, printPicklistA5 } from "../utils/ordersPrint";
+import {
+  formatPicklistSectionTitle,
+  groupPicklistSectionItems,
+  printCargoLabel100x150,
+  printPicklistA5,
+} from "../utils/ordersPrint";
 import { buildCode128Svg, renderZplToDataUrlAsync } from "../utils/zplRenderer";
 
-function getOpsStatusTone(status: string, isCancelled: boolean): "success" | "warn" | "danger" | "info" {
-  const s = status.toLocaleLowerCase("tr-TR");
-  if (isCancelled || s.includes("iptal") || s.includes("iade") || s.includes("hata")) return "danger";
-  if (s.includes("ödeme") || s.includes("beklen") || s.includes("tamamlanmad")) return "warn";
-  if (s.includes("kargo hazır") || s.includes("paket") || s.includes("teslim")) return "success";
-  return "info";
+
+function recalcPrintCounts(
+  prev: OrdersReportResponse,
+  nextRows: UnifiedOrderRow[],
+  hasSearchFilter: boolean,
+): OrdersReportResponse["counts"] {
+  if (!hasSearchFilter && prev.tab === "pending") {
+    const unprintedNormal = nextRows.filter((r) => !r.isBayi && !r.picklistPrinted && !r.labelPrinted).length;
+    const unprintedBayi = nextRows.filter((r) => r.isBayi && !r.picklistPrinted).length;
+    return { ...prev.counts, pending: nextRows.length, unprintedNormal, unprintedBayi };
+  }
+  const prevMap = new Map(prev.rows.map((r) => [r.orderCode, r]));
+  let deltaNormal = 0;
+  let deltaBayi = 0;
+  for (const nextR of nextRows) {
+    const oldR = prevMap.get(nextR.orderCode);
+    if (!oldR) continue;
+    const oldNormal = !oldR.isBayi && !oldR.picklistPrinted && !oldR.labelPrinted ? 1 : 0;
+    const newNormal = !nextR.isBayi && !nextR.picklistPrinted && !nextR.labelPrinted ? 1 : 0;
+    deltaNormal += newNormal - oldNormal;
+    const oldBayi = oldR.isBayi && !oldR.picklistPrinted ? 1 : 0;
+    const newBayi = nextR.isBayi && !nextR.picklistPrinted ? 1 : 0;
+    deltaBayi += newBayi - oldBayi;
+  }
+  return {
+    ...prev.counts,
+    unprintedNormal: Math.max(0, prev.counts.unprintedNormal + deltaNormal),
+    unprintedBayi: Math.max(0, prev.counts.unprintedBayi + deltaBayi),
+  };
+}
+
+function normalizeActorDisplayName(raw: string | null | undefined): string {
+  const cleaned = (raw || "").trim().replace(/\s+/g, " ");
+  if (!cleaned) return "";
+  const words = cleaned.split(" ");
+  const deduped: string[] = [];
+  for (const w of words) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.toLocaleLowerCase("tr-TR") === w.toLocaleLowerCase("tr-TR")) continue;
+    deduped.push(w);
+  }
+  return deduped.join(" ");
 }
 
 function formatPrintDateTime(iso: string | null | undefined): string {
@@ -131,6 +174,11 @@ const PROVIDER_META: ReadonlyArray<{
       { key: "storeDomain", label: "Mağaza Alan Adı", placeholder: "magaza.example.com" },
       { key: "username", label: "REST v1 Kullanıcı Adı" },
       { key: "password", label: "REST v1 Şifre", secret: true },
+      {
+        key: "dealerGroupCodes",
+        label: "Bayi Üye Grubu Kodu (Opsiyonel)",
+        placeholder: "T9 (birden fazla ise T9,T12)",
+      },
     ],
   },
 ];
@@ -142,7 +190,6 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   const [loading, setLoading] = useState<boolean>(false);
   const [syncing, setSyncing] = useState<boolean>(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
-  const [bannerInfo, setBannerInfo] = useState<string | null>(null);
 
   // Search & Filters
   const [searchInput, setSearchInput] = useState<string>("");
@@ -155,6 +202,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   const [expandedCode, setExpandedCode] = useState<string | null>(null);
   const [detailCache, setDetailCache] = useState<Record<string, OrderDetailResponse>>({});
   const [detailLoadingCode, setDetailLoadingCode] = useState<string | null>(null);
+  const [busyCancelCode, setBusyCancelCode] = useState<string | null>(null);
 
   // Cargo Label Modal
   const labelReqSeqRef = useRef(0);
@@ -170,6 +218,20 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   const [marginX, setMarginX] = useState<number>(0);
   const [marginY, setMarginY] = useState<number>(0);
   const [marginScale, setMarginScale] = useState<number>(100);
+
+  // A5 Picklist Preview & Print Modal
+  const picklistReqSeqRef = useRef(0);
+  const [picklistModalScope, setPicklistModalScope] = useState<"normal" | "bayi" | null>(null);
+  const [picklistIncludeAll, setPicklistIncludeAll] = useState<boolean>(false);
+  const [picklistLoading, setPicklistLoading] = useState<boolean>(false);
+  const [picklistData, setPicklistData] = useState<PicklistResponse | null>(null);
+  const [picklistPrinting, setPicklistPrinting] = useState<boolean>(false);
+  const [picklistPrintedDone, setPicklistPrintedDone] = useState<boolean>(false);
+  const [picklistFeedback, setPicklistFeedback] = useState<{
+    readonly type: "success" | "error";
+    readonly message: string;
+    readonly detail?: string;
+  } | null>(null);
 
   // Cargo API Debug Query
   const [cargoQueryInput, setCargoQueryInput] = useState<string>("");
@@ -308,6 +370,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
 
   const updateRowLabelPrintState = useCallback(
     (orderCode: string, printed: boolean, printedAt: string | null, printedBy: string | null) => {
+      invalidateOrdersCaches();
       setReport((prev) => {
         if (!prev) return prev;
         const nextRows = prev.rows.map((r) =>
@@ -315,7 +378,8 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
             ? { ...r, labelPrinted: printed, labelPrintedAt: printedAt, labelPrintedBy: printedBy }
             : r,
         );
-        const nextReport: OrdersReportResponse = { ...prev, rows: nextRows };
+        const nextCounts = recalcPrintCounts(prev, nextRows, Boolean(appliedSearch));
+        const nextReport: OrdersReportResponse = { ...prev, rows: nextRows, counts: nextCounts };
         const targetTab: OrderBoardTab = viewMode === "cargo_query" ? "pending" : viewMode;
         setCachedWarehouseReport(targetTab, appliedSearch, nextReport);
         return nextReport;
@@ -350,9 +414,6 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     const nowIso = new Date().toISOString();
     const actorLabel = (currentUserName || "").trim() || labelData.printedBy || "-";
     const printerLabel = printRes.silent && printRes.printer ? printRes.printer : null;
-    if (printerLabel) {
-      setBannerInfo(`${labelData.orderCode} etiketi ${printerLabel} yazıcısına gönderildi.`);
-    }
     setLabelPrintFeedback({
       type: "success",
       message: printerLabel ? "Barkod yazıcıya gönderildi" : "Barkod yazdırıldı",
@@ -375,7 +436,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
       scalePct: marginScale,
     });
     if (res.ok) {
-      setBannerInfo(`${labelData.cargo} yazıcı marjı kaydedildi.`);
+      setLabelPrintFeedback({ type: "success", message: `${labelData.cargo} yazıcı marjı kaydedildi.` });
     }
   };
 
@@ -390,31 +451,103 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     }
   };
 
+  const closePicklistModal = useCallback(() => {
+    picklistReqSeqRef.current += 1;
+    setPicklistModalScope(null);
+    setPicklistData(null);
+    setPicklistLoading(false);
+    setPicklistPrinting(false);
+    setPicklistPrintedDone(false);
+    setPicklistFeedback(null);
+  }, []);
+
   const handlePrintPicklist = async (scope: "normal" | "bayi", includeAll = false) => {
     if (!sessionToken) return;
-    setLoading(true);
+    const reqSeq = ++picklistReqSeqRef.current;
+    setPicklistModalScope(scope);
+    setPicklistIncludeAll(includeAll);
+    setPicklistLoading(true);
+    setPicklistData(null);
+    setPicklistPrintedDone(false);
+    setPicklistFeedback(null);
     setBannerError(null);
     const res = await apiOrdersFetchPicklist(gatewayUrl, sessionToken, scope, includeAll);
-    setLoading(false);
+    if (reqSeq !== picklistReqSeqRef.current) return;
+    setPicklistLoading(false);
     if (!res.ok || !res.data) {
-      setBannerError(res.errorMessage || "Toplama listesi hazırlanamadı.");
+      setPicklistFeedback({
+        type: "error",
+        message: res.errorMessage || "Toplama listesi hazırlanamadı.",
+      });
       return;
     }
-    if (res.data.orderCount === 0) {
-      setBannerInfo(
-        scope === "bayi"
-          ? "Yazdırılacak yeni bayi siparişi bulunmuyor."
-          : "Yazdırılacak yeni normal sipariş bulunmuyor.",
+    setPicklistData(res.data);
+  };
+
+  const handleExecutePicklistPrint = async () => {
+    if (!sessionToken || !picklistData || !picklistModalScope || picklistPrinting) return;
+    if (picklistData.orderCount === 0) return;
+    setPicklistPrinting(true);
+    setPicklistFeedback(null);
+    try {
+      const printRes = await printPicklistA5(picklistData);
+      if (!printRes.ok) {
+        if (!printRes.cancelled) {
+          setPicklistFeedback({
+            type: "error",
+            message: printRes.error || "A5 toplama listesi yazdırılamadı.",
+          });
+        }
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const actorLabel = currentUserName || "Kullanıcı";
+      const markRes = await apiOrdersMarkPicklistPrinted(
+        gatewayUrl,
+        sessionToken,
+        picklistData.orderCodes,
+        picklistModalScope,
       );
-      return;
+
+      invalidateOrdersCaches();
+      setReport((prev) => {
+        if (!prev) return prev;
+        const codeSet = new Set(picklistData.orderCodes);
+        const nextRows = prev.rows.map((r) =>
+          codeSet.has(r.orderCode)
+            ? { ...r, picklistPrinted: true, picklistPrintedAt: nowIso, picklistPrintedBy: actorLabel }
+            : r,
+        );
+        const nextCounts = recalcPrintCounts(prev, nextRows, Boolean(appliedSearch));
+        const nextReport: OrdersReportResponse = { ...prev, rows: nextRows, counts: nextCounts };
+        const targetTab: OrderBoardTab = viewMode === "cargo_query" ? "pending" : viewMode;
+        setCachedWarehouseReport(targetTab, appliedSearch, nextReport);
+        return nextReport;
+      });
+
+      setPicklistPrintedDone(true);
+      setPicklistFeedback({
+        type: "success",
+        message: markRes.ok
+          ? "Yazdırıldı olarak kaydedildi (A5)"
+          : "Yazıcıya gönderildi (kayıt yenileniyor)",
+        ...(printRes.printer ? { detail: `Yazıcı: ${printRes.printer}` } : {}),
+      });
+      void loadReport(undefined, undefined, true, true);
+    } catch (err) {
+      setPicklistFeedback({
+        type: "error",
+        message: err instanceof Error ? err.message : "A5 yazdırma sırasında hata oluştu.",
+      });
+    } finally {
+      setPicklistPrinting(false);
     }
-    printPicklistA5(res.data);
-    await apiOrdersMarkPicklistPrinted(gatewayUrl, sessionToken, res.data.orderCodes, scope);
-    void loadReport(undefined, undefined, true, true);
   };
 
   const updateRowPicklistPrintState = useCallback(
     (orderCode: string, printed: boolean, printedAt: string | null, printedBy: string | null) => {
+      invalidateOrdersCaches();
       setReport((prev) => {
         if (!prev) return prev;
         const nextRows = prev.rows.map((r) =>
@@ -422,7 +555,8 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
             ? { ...r, picklistPrinted: printed, picklistPrintedAt: printedAt, picklistPrintedBy: printedBy }
             : r,
         );
-        const nextReport: OrdersReportResponse = { ...prev, rows: nextRows };
+        const nextCounts = recalcPrintCounts(prev, nextRows, Boolean(appliedSearch));
+        const nextReport: OrdersReportResponse = { ...prev, rows: nextRows, counts: nextCounts };
         const targetTab: OrderBoardTab = viewMode === "cargo_query" ? "pending" : viewMode;
         setCachedWarehouseReport(targetTab, appliedSearch, nextReport);
         return nextReport;
@@ -460,25 +594,90 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     if (!sessionToken) return;
     const res = await apiOrdersRecalcPicklist(gatewayUrl, sessionToken);
     if (res.ok) {
-      setBannerInfo(`Toplama sayacı yenilendi (${res.data?.resetCount ?? 0} kayıt sıfırlandı).`);
-      void loadReport();
+      invalidateOrdersCaches();
+      void loadReport(undefined, undefined, true, false);
     } else {
       setBannerError(res.errorMessage || "Tekrar hesaplama başarısız.");
     }
   };
 
   const handleAckCancel = async (orderCode: string) => {
-    if (!sessionToken) return;
-    await apiOrdersAckCancellation(gatewayUrl, sessionToken, orderCode);
-    void loadReport("cancelled");
+    if (!sessionToken || busyCancelCode) return;
+    setBusyCancelCode(orderCode);
+    setBannerError(null);
+    const res = await apiOrdersAckCancellation(gatewayUrl, sessionToken, orderCode);
+    setBusyCancelCode(null);
+    if (!res.ok) {
+      setBannerError(res.errorMessage || "İptal 'Görüldü' olarak işaretlenemedi.");
+      return;
+    }
+    const ackedBy = normalizeActorDisplayName(res.data?.acknowledgedBy || currentUserName) || null;
+    invalidateOrdersCaches();
+    setReport((prev) => {
+      if (!prev) return prev;
+      const target = prev.rows.find((r) => r.orderCode === orderCode);
+      const wasUnacked = Boolean(target && !target.cancelAcknowledged);
+      const nextRows = prev.rows.map((r) =>
+        r.orderCode === orderCode
+          ? { ...r, cancelAcknowledged: true, cancelAcknowledgedBy: ackedBy }
+          : r,
+      );
+      const unacked = !appliedSearch
+        ? nextRows.filter((r) => !r.cancelAcknowledged).length
+        : Math.max(0, prev.counts.unackedCancels - (wasUnacked ? 1 : 0));
+      const nextReport: OrdersReportResponse = {
+        ...prev,
+        rows: nextRows,
+        counts: { ...prev.counts, unackedCancels: unacked },
+      };
+      setCachedWarehouseReport("cancelled", appliedSearch, nextReport);
+      return nextReport;
+    });
   };
 
   const handleDeleteCancel = async (orderCode?: string, all = false) => {
-    if (!sessionToken || !isSuperAdmin) return;
+    if (!sessionToken || !isSuperAdmin || busyCancelCode) return;
     if (all && !window.confirm("Tüm iptal kayıtlarını listeden temizlemek istiyor musunuz?")) return;
     if (!all && !orderCode) return;
-    await apiOrdersDeleteCancellation(gatewayUrl, sessionToken, all ? { all: true } : { orderCode: orderCode as string });
-    void loadReport("cancelled");
+    setBusyCancelCode(all ? "__ALL__" : (orderCode as string));
+    setBannerError(null);
+    const res = await apiOrdersDeleteCancellation(
+      gatewayUrl,
+      sessionToken,
+      all ? { all: true } : { orderCode: orderCode as string },
+    );
+    setBusyCancelCode(null);
+    if (!res.ok) {
+      setBannerError(res.errorMessage || "İptal kaydı silinemedi.");
+      return;
+    }
+    invalidateOrdersCaches();
+    setReport((prev) => {
+      if (!prev) return prev;
+      const removed = all ? null : prev.rows.find((r) => r.orderCode === orderCode);
+      const nextRows = all ? [] : prev.rows.filter((r) => r.orderCode !== orderCode);
+      const nextCancelled = all
+        ? 0
+        : !appliedSearch
+          ? nextRows.length
+          : Math.max(0, prev.counts.cancelled - (removed ? 1 : 0));
+      const nextUnacked = all
+        ? 0
+        : !appliedSearch
+          ? nextRows.filter((r) => !r.cancelAcknowledged).length
+          : Math.max(0, prev.counts.unackedCancels - (removed && !removed.cancelAcknowledged ? 1 : 0));
+      const nextReport: OrdersReportResponse = {
+        ...prev,
+        rows: nextRows,
+        counts: {
+          ...prev.counts,
+          cancelled: nextCancelled,
+          unackedCancels: nextUnacked,
+        },
+      };
+      setCachedWarehouseReport("cancelled", appliedSearch, nextReport);
+      return nextReport;
+    });
   };
 
   const handleRunCargoQuery = async () => {
@@ -523,7 +722,6 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
       return;
     }
     setNewCreds({});
-    setBannerInfo(`${newLabel.trim()} bağlantısı şifreli olarak kaydedildi.`);
     void loadChannels();
     void loadReport();
   };
@@ -541,9 +739,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     setTestingChannelId(id);
     const res = await apiOrdersTestChannel(gatewayUrl, sessionToken, id);
     setTestingChannelId(null);
-    if (res.ok && res.data) {
-      setBannerInfo(res.data.message);
-    } else {
+    if (!res.ok) {
       setBannerError(res.errorMessage || "Bağlantı testi başarısız.");
     }
     void loadChannels();
@@ -551,14 +747,17 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
 
   const filteredRows: readonly UnifiedOrderRow[] = useMemo(() => {
     const rows = report?.rows ?? [];
-    if (viewMode !== "pending") return rows;
-    return rows.filter((row) => {
-      if (channelFilter !== "all" && row.channelLabel !== channelFilter) return false;
-      if (carrierFilter !== "all" && row.cargo !== carrierFilter) return false;
-      if (barcodeFilter === "printed" && !row.labelPrinted) return false;
-      if (barcodeFilter === "unprinted" && row.labelPrinted) return false;
-      return true;
-    });
+    const base =
+      viewMode !== "pending"
+        ? rows
+        : rows.filter((row) => {
+            if (channelFilter !== "all" && row.channelLabel !== channelFilter) return false;
+            if (carrierFilter !== "all" && row.cargo !== carrierFilter) return false;
+            if (barcodeFilter === "printed" && !row.labelPrinted) return false;
+            if (barcodeFilter === "unprinted" && row.labelPrinted) return false;
+            return true;
+          });
+    return [...base].sort((a, b) => (b.dateMs || 0) - (a.dateMs || 0));
   }, [report?.rows, viewMode, channelFilter, carrierFilter, barcodeFilter]);
 
   const [zplPreviewUrl, setZplPreviewUrl] = useState("");
@@ -835,14 +1034,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
           </button>
         </div>
       )}
-      {bannerInfo && (
-        <div className="orders-alert orders-alert-info">
-          <span>{bannerInfo}</span>
-          <button type="button" className="btn btn-ghost" onClick={() => setBannerInfo(null)}>
-            Kapat
-          </button>
-        </div>
-      )}
+
       {(report?.warnings ?? []).length > 0 && (
         <div className="orders-alert orders-alert-warn">
           <span>{(report?.warnings ?? []).join(" | ")}</span>
@@ -877,7 +1069,6 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                 className="btn btn-secondary"
                 onClick={() => {
                   void navigator.clipboard.writeText(JSON.stringify(cargoQueryTrace, null, 2));
-                  setBannerInfo("Kargo API sorgu çıktısı panoya kopyalandı.");
                 }}
               >
                 Tümünü Kopyala
@@ -919,7 +1110,9 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
         <section className="card orders-table-card">
           {viewMode === "cancelled" && isSuperAdmin && filteredRows.length > 0 && (
             <div className="orders-cancel-bar">
-              <span>İptal edilen siparişler işlem aşamasıyla birlikte izlenir.</span>
+              <span>
+                İptal edilen siparişler işlem aşaması ve iptal nedeniyle izlenir. Görüldü işaretlenenler 2 iş günü (Cmt–Paz hariç) sonra otomatik silinir.
+              </span>
               <button
                 type="button"
                 className="btn btn-ghost"
@@ -943,12 +1136,22 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                   <tr>
                     <th>Sipariş</th>
                     <th>Kanal</th>
-                    <th>Sipariş tarihi</th>
-                    <th>Sipariş süreci</th>
+                    <th>{viewMode === "cancelled" ? "Tespit zamanı" : "Sipariş tarihi"}</th>
                     <th>Ad - Soyad</th>
-                    <th>Desi</th>
-                    <th>Kargo firması</th>
-                    <th>{viewMode === "cancelled" ? "İptal Aşaması / İşlem" : "Kargo barkodu"}</th>
+                    {viewMode === "cancelled" ? (
+                      <>
+                        <th>Kargo firması</th>
+                        <th>İptal aşaması</th>
+                        <th>Onay</th>
+                        <th>Sil</th>
+                      </>
+                    ) : (
+                      <>
+                        <th>Desi</th>
+                        <th>Kargo firması</th>
+                        <th>Kargo barkodu</th>
+                      </>
+                    )}
                   </tr>
                 </thead>
                 <tbody>
@@ -956,8 +1159,8 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                     const isExpanded = expandedCode === row.orderCode;
                     const detail = detailCache[row.orderCode];
                     return (
-                      <>
-                        <tr key={row.orderCode} className={isExpanded ? "orders-row-expanded" : ""}>
+                      <Fragment key={row.orderCode}>
+                        <tr className={isExpanded ? "orders-row-expanded" : ""}>
                           <td>
                             <button
                               type="button"
@@ -982,45 +1185,69 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                           </td>
                           <td className="orders-date-cell tabular-nums">{row.dateStr}</td>
                           <td>
-                            <span className={`sales-status-pill tone-${getOpsStatusTone(row.processStatus || "", row.isCancelled)}`}>
-                              {row.processStatus || "—"}
-                            </span>
-                          </td>
-                          <td>
-                            <div className="orders-customer-main">{row.customerName}</div>
-                            {row.customerSub && <div className="orders-customer-sub">{row.customerSub}</div>}
+                            <div className="orders-customer-main" title={row.customerName}>
+                              {row.customerName}
+                            </div>
+                            {row.customerSub && (
+                              <div className="orders-customer-sub" title={row.customerSub}>
+                                {row.customerSub}
+                              </div>
+                            )}
+                            {viewMode === "cancelled" && row.cancelReason && (
+                              <div className="orders-error-sub">İptal nedeni: {row.cancelReason}</div>
+                            )}
                             {row.errorMessage && <div className="orders-error-sub">{row.errorMessage}</div>}
                           </td>
-                          <td className="orders-desi-cell">
-                            <span className="sales-qty-pill">{row.desi > 0 ? row.desi : "—"}</span>
-                          </td>
-                          <td className="orders-cargo-cell">{row.cargo}</td>
-                          <td>
-                            {viewMode === "cancelled" ? (
-                              <div className="orders-barcode-cell">
+                          {viewMode === "cancelled" ? (
+                            <>
+                              <td className="orders-cargo-cell">
+                                {row.cargo && row.cargo !== "-" ? row.cargo : "—"}
+                              </td>
+                              <td>
                                 <span className="orders-stage-badge">{row.cancelStage || "İşlem yapılmadı"}</span>
+                              </td>
+                              <td>
                                 {!row.cancelAcknowledged ? (
                                   <button
                                     type="button"
                                     className="orders-mini-btn ok"
+                                    disabled={busyCancelCode === row.orderCode}
                                     onClick={() => void handleAckCancel(row.orderCode)}
                                   >
-                                    ✓ Görüldü
+                                    {busyCancelCode === row.orderCode ? "..." : "✓ Görüldü"}
                                   </button>
                                 ) : (
-                                  <span className="orders-acked-text">Görüldü</span>
+                                  <span className="orders-acked-text">
+                                    ✓ Görüldü
+                                    {normalizeActorDisplayName(row.cancelAcknowledgedBy)
+                                      ? ` · ${normalizeActorDisplayName(row.cancelAcknowledgedBy)}`
+                                      : ""}
+                                  </span>
                                 )}
-                                {isSuperAdmin && (
+                              </td>
+                              <td>
+                                {isSuperAdmin ? (
                                   <button
                                     type="button"
                                     className="orders-mini-btn err"
+                                    disabled={busyCancelCode === row.orderCode}
                                     onClick={() => void handleDeleteCancel(row.orderCode, false)}
                                   >
                                     Sil
                                   </button>
+                                ) : (
+                                  <span className="orders-muted-status">—</span>
                                 )}
-                              </div>
-                            ) : row.isBayi ? (
+                              </td>
+                            </>
+                          ) : (
+                            <>
+                              <td className="orders-desi-cell">
+                                <span className="sales-qty-pill">{row.desi > 0 ? row.desi : "—"}</span>
+                              </td>
+                              <td className="orders-cargo-cell">{row.cargo}</td>
+                              <td>
+                                {row.isBayi ? (
                               <div className="orders-barcode-cell">
                                 <span className="orders-bayi-badge">BAYİ SİPARİŞİ</span>
                                 {row.picklistPrinted ? (
@@ -1097,20 +1324,17 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                                 {row.labelBlockedReason || "Kargo Hazır bekleniyor"}
                               </span>
                             )}
-                          </td>
+                              </td>
+                            </>
+                          )}
                         </tr>
                         {isExpanded && (
                           <tr key={`${row.orderCode}-detail`} className="orders-detail-row">
-                            <td colSpan={8}>
+                            <td colSpan={viewMode === "cancelled" ? 8 : 7}>
                               {detailLoadingCode === row.orderCode ? (
                                 <div className="orders-detail-loading">Sipariş kalemleri yükleniyor...</div>
                               ) : detail ? (
                                 <div className="orders-detail-box">
-                                  <div className="orders-detail-header">
-                                    <span>
-                                      <strong>Takip No:</strong> <code>{detail.trackingNumber || "-"}</code>
-                                    </span>
-                                  </div>
                                   {detail.items.length > 0 ? (
                                     <table className="orders-subtable">
                                       <thead>
@@ -1144,7 +1368,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                             </td>
                           </tr>
                         )}
-                      </>
+                      </Fragment>
                     );
                   })}
                 </tbody>
@@ -1314,6 +1538,185 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                 </div>
               </div>
             )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SİPARİŞ TOPLAMA LİSTESİ (A5) ÖNİZLEME & YAZDIRMA MODALI */}
+      {picklistModalScope && (
+        <div className="modal-backdrop" onClick={closePicklistModal}>
+          <div className="modal-panel orders-picklist-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3 className="orders-picklist-modal-title">
+                {picklistModalScope === "bayi"
+                  ? "Bayi Sipariş Toplama Listesi (A5)"
+                  : "Sipariş Toplama Listesi (A5)"}
+              </h3>
+              <button type="button" className="btn btn-secondary" onClick={closePicklistModal}>
+                Kapat
+              </button>
+            </div>
+
+            <div className="modal-body orders-picklist-body">
+              <div className="orders-picklist-toolbar">
+                <div className="orders-picklist-toolbar-row">
+                  {picklistData && picklistData.orderCount > 0 && (
+                    <button
+                      type="button"
+                      className={`orders-picklist-print-btn ${picklistPrintedDone ? "is-printed" : ""}`}
+                      disabled={picklistPrinting || picklistLoading}
+                      onClick={() => void handleExecutePicklistPrint()}
+                    >
+                      {picklistPrinting
+                        ? "Yazdırılıyor..."
+                        : picklistPrintedDone
+                          ? `✓ Tekrar Yazdır (A5 · ${picklistData.orderCount} sipariş / ${picklistData.totalQty} adet)`
+                          : `🖨️ Yazdır (A5 · ${picklistData.orderCount} sipariş / ${picklistData.totalQty} adet)`}
+                    </button>
+                  )}
+                  {picklistFeedback ? (
+                    <span
+                      className={`orders-picklist-status ${
+                        picklistFeedback.type === "success" ? "is-ok" : "is-err"
+                      }`}
+                    >
+                      {picklistFeedback.type === "success" ? "✓ " : "! "}
+                      {picklistFeedback.message}
+                      {picklistFeedback.detail ? ` · ${picklistFeedback.detail}` : ""}
+                    </span>
+                  ) : (
+                    <span className="orders-picklist-info">
+                      {picklistIncludeAll
+                        ? "Tüm bekleyen siparişler gösteriliyor."
+                        : picklistModalScope === "bayi"
+                          ? "Henüz yazdırılmamış yeni bayi siparişleri."
+                          : "Kargo barkodu ve listesi henüz yazdırılmamış yeni siparişler."}
+                    </span>
+                  )}
+                </div>
+                <div className="orders-picklist-toolbar-row">
+                  {!picklistIncludeAll ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={picklistLoading}
+                      onClick={() => void handlePrintPicklist(picklistModalScope, true)}
+                    >
+                      Önceki yazdırılanları da göster
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={picklistLoading}
+                      onClick={() => void handlePrintPicklist(picklistModalScope, false)}
+                    >
+                      Sadece yeni siparişleri göster
+                    </button>
+                  )}
+                  <button type="button" className="btn btn-secondary" onClick={closePicklistModal}>
+                    Kapat
+                  </button>
+                </div>
+              </div>
+
+              {picklistLoading ? (
+                <div className="orders-picklist-empty">
+                  <h4>Toplama listesi hazırlanıyor...</h4>
+                  <p>Bekleyen sipariş kalemleri toplanıyor.</p>
+                </div>
+              ) : !picklistData || picklistData.orderCount === 0 ? (
+                <div className="orders-picklist-empty">
+                  <h4>Yeni yazdırılacak sipariş yok</h4>
+                  <p>
+                    {picklistIncludeAll
+                      ? "Şu anda bekleyen sipariş bulunmuyor."
+                      : "Bekleyen siparişlerin toplama listesi daha önce yazdırılmış. Yeni sipariş geldiğinde yalnızca yeni ürünler burada çıkacaktır."}
+                  </p>
+                  {!picklistIncludeAll && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => void handlePrintPicklist(picklistModalScope, true)}
+                    >
+                      Tüm bekleyenleri tekrar göster
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="orders-picklist-paper">
+                  {picklistData.scope === "bayi"
+                    ? picklistData.bayiGroups.map((grp) => (
+                        <section key={grp.dealerName} className="orders-picklist-sheet">
+                          <header className="orders-picklist-sheet-head">
+                            <div>
+                              <h4>{grp.dealerName}</h4>
+                              <div className="orders-picklist-sheet-sub">
+                                {grp.cityDistrict} · Siparişler: {grp.orderCodes.join(", ")}
+                              </div>
+                            </div>
+                            <div className="orders-picklist-sheet-meta">
+                              <span>{picklistData.generatedAt}</span>
+                              <strong>Toplam: {grp.totalQty} adet</strong>
+                            </div>
+                          </header>
+                          <table className="orders-picklist-table">
+                            <tbody>
+                              {grp.items.map((it, idx) => (
+                                <tr key={`${grp.dealerName}-${idx}-${it.barcode}`}>
+                                  <td className="chk-col">
+                                    <span className="chk-box" />
+                                  </td>
+                                  <td className="name-col">{it.productName}</td>
+                                  <td className="var-col">{it.variant || "—"}</td>
+                                  <td className="qty-col">{it.qty}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </section>
+                      ))
+                    : picklistData.sections.map((sec) => {
+                        const heading = formatPicklistSectionTitle(sec.title);
+                        const buckets = groupPicklistSectionItems(sec);
+                        return (
+                          <section key={sec.title} className="orders-picklist-sheet">
+                            <header className="orders-picklist-sheet-head">
+                              <h4>{heading}</h4>
+                              <div className="orders-picklist-sheet-meta">
+                                <span>{picklistData.generatedAt}</span>
+                                <strong>Toplam: {sec.totalQty} adet</strong>
+                              </div>
+                            </header>
+                            <table className="orders-picklist-table">
+                              <tbody>
+                                {buckets.map((bucket) => (
+                                  <Fragment key={`${sec.title}-${bucket.categoryLabel || "all"}`}>
+                                    {bucket.categoryLabel && (
+                                      <tr className="cat-row">
+                                        <td colSpan={4}>{bucket.categoryLabel}</td>
+                                      </tr>
+                                    )}
+                                    {bucket.items.map((it, idx) => (
+                                      <tr key={`${sec.title}-${bucket.categoryLabel}-${idx}-${it.barcode}`}>
+                                        <td className="chk-col">
+                                          <span className="chk-box" />
+                                        </td>
+                                        <td className="name-col">{it.productName}</td>
+                                        <td className="var-col">{it.variant || "—"}</td>
+                                        <td className="qty-col">{it.qty}</td>
+                                      </tr>
+                                    ))}
+                                  </Fragment>
+                                ))}
+                              </tbody>
+                            </table>
+                          </section>
+                        );
+                      })}
+                </div>
+              )}
             </div>
           </div>
         </div>

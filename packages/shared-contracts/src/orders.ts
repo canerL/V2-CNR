@@ -71,6 +71,7 @@ export interface UnifiedOrderRow {
   readonly itemCount: number;
   readonly errorMessage: string | null;
   readonly cancelStage: string | null;
+  readonly cancelReason?: string | null | undefined;
   readonly cancelAcknowledged: boolean;
   readonly cancelAcknowledgedBy: string | null;
   readonly totalPrice?: number | undefined;

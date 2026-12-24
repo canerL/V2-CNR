@@ -13,6 +13,7 @@ import type {
 import {
   apiConnectClearOutbox,
   apiConnectDeleteConnection,
+  apiConnectDeleteModel,
   apiConnectDrainOutbox,
   apiConnectFetchLastMovements,
   apiConnectGetLiveStorefrontProduct,
@@ -24,6 +25,7 @@ import {
   apiConnectListStorefronts,
   apiConnectLookupBarcode,
   apiConnectOverview,
+  apiConnectRunAutoDrafts,
   apiConnectRunSync,
   apiConnectSaveConnection,
   apiConnectSetAutoSync,
@@ -226,6 +228,8 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
   const [togglingActiveKey, setTogglingActiveKey] = useState<string | null>(null);
   const [togglingDealerKey, setTogglingDealerKey] = useState<string | null>(null);
   const [openingSiteKey, setOpeningSiteKey] = useState<string | null>(null);
+  const [deletingModelKey, setDeletingModelKey] = useState<string | null>(null);
+  const [runningAutoDrafts, setRunningAutoDrafts] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -798,20 +802,47 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
       window.open(`https://${cleanDomain}/${cleanSlug}`, "_blank", "noopener,noreferrer");
       return;
     }
-    if (sessionToken && model.externalProductId) {
+    if (sessionToken) {
       setOpeningSiteKey(model.groupKey);
       try {
         const res = await apiConnectGetLiveStorefrontProduct(
           gatewayUrl,
           sessionToken,
           activeStorefront.id,
-          model.externalProductId,
+          model.externalProductId || "resolve",
+          {
+            connectionId: model.connectionId,
+            groupKey: model.groupKey,
+            productCode: model.productCode,
+            colorCode: model.colorCode,
+          },
         );
-        const liveSlug = res.ok ? res.data?.slug?.trim() : "";
-        if (liveSlug) {
+        const liveData = res.ok ? res.data : undefined;
+        const liveSlug = liveData?.slug?.trim() ?? "";
+        if (liveData) {
+          const liveImages = liveData.images ?? [];
+          const coverUrl = liveImages.find((img) => img.isCover)?.url ?? liveImages[0]?.url;
           setModels((prev) =>
-            prev.map((m) => (m.groupKey === model.groupKey ? { ...m, seoSlug: liveSlug } : m)),
+            prev.map((m) =>
+              m.groupKey === model.groupKey
+                ? {
+                    ...m,
+                    ...(liveData.externalProductId ? { externalProductId: liveData.externalProductId } : {}),
+                    ...(liveSlug ? { seoSlug: liveSlug } : {}),
+                    ...(liveData.dealerActive !== undefined ? { dealerActive: liveData.dealerActive } : {}),
+                    ...(liveImages.length > 0
+                      ? {
+                          hasImages: true,
+                          imageCount: liveImages.length,
+                          ...(coverUrl ? { coverImageUrl: coverUrl } : {}),
+                        }
+                      : {}),
+                  }
+                : m,
+            ),
           );
+        }
+        if (liveSlug) {
           window.open(`https://${cleanDomain}/${liveSlug.replace(/^\/+/, "")}`, "_blank", "noopener,noreferrer");
           return;
         }
@@ -821,6 +852,67 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
     }
     const fallbackQuery = encodeURIComponent(model.productCode || model.productName || "");
     window.open(`https://${cleanDomain}/arama?q=${fallbackQuery}`, "_blank", "noopener,noreferrer");
+  }
+
+  async function handleDeleteModel(model: ErpGroupedModelRow): Promise<void> {
+    if (!sessionToken || deletingModelKey) return;
+    const code = formatModelDisplayCode(model);
+    const title = model.customTitle || model.productName || "";
+    const confirmed = window.confirm(
+      `${code}${title ? ` — ${title}` : ""} (${model.variantCount} beden) Connect ERP listesinden silinsin mi?\n\nBu işlem yerel ERP ve katalog eşleşme kaydını siler (T-Soft mağazasına dokunmaz).`,
+    );
+    if (!confirmed) return;
+    setDeletingModelKey(model.groupKey);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const barcodes = model.variants.map((v) => v.barcode).filter(Boolean);
+      const res = await apiConnectDeleteModel(gatewayUrl, sessionToken, {
+        connectionId: model.connectionId,
+        groupKey: model.groupKey,
+        productCode: model.productCode,
+        colorCode: model.colorCode,
+        barcodes,
+      });
+      if (!res.ok) {
+        setErrorMsg(res.errorMessage ?? "Ürün silinemedi.");
+        return;
+      }
+      const barcodeSet = new Set(barcodes);
+      setModels((prev) => prev.filter((m) => m.groupKey !== model.groupKey));
+      setProducts((prev) => prev.filter((p) => !barcodeSet.has(p.barcode)));
+      setExpandedModels((prev) => {
+        if (!prev[model.groupKey]) return prev;
+        const next = { ...prev };
+        delete next[model.groupKey];
+        return next;
+      });
+      const skuCount = res.data?.deletedSkuCount ?? 0;
+      const catCount = res.data?.deletedCatalogCount ?? 0;
+      setNotice(`"${code}" Connect ERP listesinden silindi (${skuCount} barkod, ${catCount} katalog kaydı).`);
+    } finally {
+      setDeletingModelKey(null);
+    }
+  }
+
+  async function handleRunAutoDrafts(): Promise<void> {
+    if (!sessionToken || !selectedConnId || runningAutoDrafts) return;
+    setRunningAutoDrafts(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await apiConnectRunAutoDrafts(gatewayUrl, sessionToken, selectedConnId, 5);
+      if (!res.ok || !res.data) {
+        setErrorMsg(res.errorMessage ?? "T-Soft pasif taslak aktarımı başarısız oldu.");
+        return;
+      }
+      setNotice(res.data.message);
+      if (res.data.created > 0 || res.data.linked > 0) {
+        await refreshActiveTabData(selectedConnId);
+      }
+    } finally {
+      setRunningAutoDrafts(false);
+    }
   }
 
   function resetForm(): void {
@@ -1115,6 +1207,17 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                 >
                   Stoklu & Görselsiz
                 </button>
+                {activeStorefront && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={runningAutoDrafts || syncing}
+                    title="Cron'u beklemeden T-Soft'ta eksik stoklu yeni ERP ürünlerini hemen Pasif taslak olarak açar"
+                    onClick={() => void handleRunAutoDrafts()}
+                  >
+                    {runningAutoDrafts ? "T-Soft'a Açılıyor..." : "Eksikleri T-Soft'a Aç (Pasif)"}
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -2078,6 +2181,25 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                                   }}
                                 >
                                   {openingSiteKey === model.groupKey ? "..." : "Site ↗"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  style={{
+                                    padding: "5px 10px",
+                                    fontSize: "12px",
+                                    whiteSpace: "nowrap",
+                                    color: "#dc2626",
+                                    borderColor: "rgba(220, 38, 38, 0.35)",
+                                  }}
+                                  disabled={deletingModelKey === model.groupKey}
+                                  title="Ürünü Connect ERP listesinden sil"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleDeleteModel(model);
+                                  }}
+                                >
+                                  {deletingModelKey === model.groupKey ? "..." : "Sil"}
                                 </button>
                               </div>
                             </td>

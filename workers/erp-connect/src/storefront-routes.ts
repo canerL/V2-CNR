@@ -26,6 +26,7 @@ import {
   tsoftFetchProductImages,
   tsoftFetchProductImagesDetailed,
   tsoftFetchProductRelateds,
+  tsoftFetchProductsDealerSpecialPricesBatch,
   tsoftFetchProductsPage,
   tsoftFetchSingleProduct,
   tsoftFindProductByCode,
@@ -38,9 +39,11 @@ import {
   tsoftSortProductImages,
   tsoftTestConnection,
   tsoftUploadProductImage,
+  type TsoftProductRecord,
 } from "./tsoft-v3.js";
 import {
   tsoftV1FetchProductExtras,
+  tsoftV1FetchProductsDealerBatch,
   tsoftV1FindProductByCode,
   tsoftV1SyncProductCategories,
   tsoftV1SyncProductFilters,
@@ -48,6 +51,7 @@ import {
   tsoftV1UpdateDealerVisibilityAndPrice,
   tsoftV1UpdateProductDetails,
   tsoftV1UpdateRelatedProducts,
+  type TSoftV1BatchProductExtras,
   type TSoftV1ProductExtras,
 } from "./tsoft-v1.js";
 
@@ -599,7 +603,7 @@ storefrontRoutes.get("/:id/live-product/:externalProductId", async (c) => {
   }
   const tenantId = c.get("tenantId");
   const id = c.req.param("id");
-  const externalProductId = c.req.param("externalProductId").trim();
+  const rawExternalParam = c.req.param("externalProductId").trim();
   const row = await c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
     .bind(tenantId, id)
     .first<StorefrontDbRow>();
@@ -609,6 +613,32 @@ storefrontRoutes.get("/:id/live-product/:externalProductId", async (c) => {
 
   try {
     const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, row);
+    let externalProductId = rawExternalParam;
+    if (!externalProductId || externalProductId === "resolve") {
+      const qConnId = c.req.query("connectionId")?.trim() || row.erp_connection_id;
+      const qGroupKey = c.req.query("groupKey")?.trim() || "";
+      const qProductCode = c.req.query("productCode")?.trim() || "";
+      const qColorCode = c.req.query("colorCode")?.trim() || "";
+      const discovered = await resolveOrDiscoverExternalProductId(
+        c.env.DB,
+        row,
+        token,
+        c.env.ENCRYPTION_KEY,
+        tenantId,
+        qConnId,
+        qGroupKey,
+        qProductCode,
+        qColorCode,
+        null,
+      );
+      if (!discovered) {
+        return c.json(
+          { ok: false, error: { code: "NOT_FOUND", message: "Ürün mağazada eşleştirilemedi.", retryable: false } },
+          404,
+        );
+      }
+      externalProductId = discovered;
+    }
     const groupsMeta = parseCustomerGroupsBlob(row.customer_groups_json);
     const resolvedDealerGroup =
       groupsMeta.groups.find((g) => g.id === groupsMeta.defaultDealerGroupId) ??
@@ -755,49 +785,64 @@ storefrontRoutes.get("/:id/live-product/:externalProductId", async (c) => {
         : {}),
     };
 
-    const shouldHealCategories = restV1Extras.categoryIds.length > 0;
+    const shouldHealCategories = mergedCategoryIds.length > 0;
     const hasLiveDealerPrice = resolvedDealerPrice !== undefined;
     const hasLiveDealerActive = resolvedDealerActive !== undefined;
+    const serializedFinalImages = JSON.stringify(finalImages);
     if (
-      verifiedImages.length > 0 ||
+      finalImages.length > 0 ||
+      detail.name ||
       detail.descriptionHtml ||
       detail.desi > 0 ||
       detail.slug ||
+      detail.seoTitle ||
+      detail.seoDescription ||
       shouldHealCategories ||
       hasLiveDealerPrice ||
       hasLiveDealerActive
     ) {
       await c.env.DB.prepare(
         `UPDATE catalog_models
-         SET description_html = CASE WHEN ? != '' THEN ? ELSE description_html END,
+         SET custom_title = CASE WHEN (custom_title IS NULL OR custom_title = '') AND ? != '' THEN ? ELSE custom_title END,
+             description_html = CASE WHEN ? != '' THEN ? ELSE description_html END,
              images_json = CASE WHEN ? != '[]' THEN ? ELSE images_json END,
              desi = CASE WHEN ? > 0 THEN ? ELSE desi END,
              category_ids_json = CASE WHEN ? != '[]' THEN ? ELSE category_ids_json END,
              primary_category_id = CASE WHEN ? != '' THEN ? ELSE primary_category_id END,
+             seo_title = CASE WHEN (seo_title IS NULL OR seo_title = '') AND ? != '' THEN ? ELSE seo_title END,
+             seo_description = CASE WHEN (seo_description IS NULL OR seo_description = '') AND ? != '' THEN ? ELSE seo_description END,
              seo_slug = CASE WHEN ? != '' THEN ? ELSE seo_slug END,
+             external_product_code = CASE WHEN (external_product_code IS NULL OR external_product_code = '') AND ? != '' THEN ? ELSE external_product_code END,
              dealer_price_minor = CASE WHEN ? = 1 AND ? > 0 AND dealer_price_minor = 0 THEN ? ELSE dealer_price_minor END,
-             dealer_active = CASE WHEN ? = 1 THEN (CASE WHEN dealer_price_minor > 0 OR ? > 0 THEN ? ELSE 0 END) ELSE dealer_active END,
+             dealer_active = CASE WHEN ? = 1 THEN ? ELSE dealer_active END,
              updated_at = ?
          WHERE tenant_id = ? AND connection_id = ? AND external_product_id = ?`,
       )
         .bind(
+          detail.name,
+          detail.name,
           detail.descriptionHtml,
           detail.descriptionHtml,
-          JSON.stringify(verifiedImages),
-          JSON.stringify(verifiedImages),
+          serializedFinalImages,
+          serializedFinalImages,
           detail.desi,
           detail.desi,
           shouldHealCategories ? JSON.stringify(mergedCategoryIds) : "[]",
           shouldHealCategories ? JSON.stringify(mergedCategoryIds) : "[]",
           primaryCategoryId,
           primaryCategoryId,
+          detail.seoTitle,
+          detail.seoTitle,
+          detail.seoDescription,
+          detail.seoDescription,
           detail.slug,
           detail.slug,
+          detail.productCode,
+          detail.productCode,
           hasLiveDealerPrice ? 1 : 0,
           hasLiveDealerPrice ? Math.round((resolvedDealerPrice ?? 0) * 100) : 0,
           hasLiveDealerPrice ? Math.round((resolvedDealerPrice ?? 0) * 100) : 0,
           hasLiveDealerActive ? 1 : 0,
-          hasLiveDealerPrice ? Math.round((resolvedDealerPrice ?? 0) * 100) : 0,
           resolvedDealerActive ? 1 : 0,
           new Date().toISOString(),
           tenantId,
@@ -927,7 +972,7 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
   const id = c.req.param("id");
   const body = (await c.req.json().catch(() => ({}))) as { startPage?: number; maxPages?: number };
   const startPage = Math.max(1, Number(body.startPage ?? 1) || 1);
-  const maxPages = Math.min(12, Math.max(1, Number(body.maxPages ?? 8) || 8));
+  const maxPages = Math.min(4, Math.max(1, Number(body.maxPages ?? 4) || 4));
 
   const row = await c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
     .bind(tenantId, id)
@@ -938,6 +983,27 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
 
   try {
     const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, row);
+
+    const groupsMeta = parseCustomerGroupsBlob(row.customer_groups_json);
+    const resolvedDealerGroup =
+      groupsMeta.groups.find((g) => g.id === groupsMeta.defaultDealerGroupId) ??
+      [...groupsMeta.groups]
+        .filter((g) => g.name.toLocaleLowerCase("tr").includes("bayi"))
+        .sort((a, b) => Number(b.id) - Number(a.id))[0];
+    const resolvedDealerGroupId = groupsMeta.defaultDealerGroupId || resolvedDealerGroup?.id || "";
+    const resolvedDealerGroupName = resolvedDealerGroup?.name || "";
+
+    let restV1User = "";
+    let restV1Pass = "";
+    try {
+      const creds = JSON.parse(await unsealSecret(row.encrypted_credentials_json, c.env.ENCRYPTION_KEY)) as StorefrontCredentials;
+      if (creds.restV1Username?.trim() && creds.restV1Password?.trim()) {
+        restV1User = creds.restV1Username.trim();
+        restV1Pass = creds.restV1Password.trim();
+      }
+    } catch {
+      // ignore
+    }
 
     const erpRows = await c.env.DB.prepare(
       `SELECT barcode, product_code, color_code, color_name
@@ -993,6 +1059,7 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
     let updatedModels = 0;
     const nowIso = new Date().toISOString();
     const pendingStatements: D1PreparedStatement[] = [];
+    const batchMatchedPairs: Array<{ prod: TsoftProductRecord; matched: ErpModelRef }> = [];
 
     for (let step = 0; step < maxPages; step += 1) {
       const pageRes = await tsoftFetchProductsPage(row.store_domain, row.api_version, token, currentPage, 50);
@@ -1039,66 +1106,122 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
         }
 
         if (!matched) continue;
-        matchedModels += 1;
-
-        const catIds = prod.categoryId ? [prod.categoryId] : [];
-        pendingStatements.push(
-          c.env.DB.prepare(
-            `INSERT INTO catalog_models (
-               tenant_id, connection_id, group_key, product_code, color_code,
-               custom_title, description_html, is_published, images_json,
-               category_ids_json, primary_category_id, seo_title, seo_description, seo_slug,
-               related_codes_json, external_product_id, external_product_code, external_synced_at,
-               updated_by, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'tsoft_v3', ?)
-             ON CONFLICT(tenant_id, connection_id, group_key) DO UPDATE SET
-               custom_title = CASE WHEN excluded.custom_title != '' THEN excluded.custom_title ELSE catalog_models.custom_title END,
-               description_html = CASE WHEN excluded.description_html != '' THEN excluded.description_html ELSE catalog_models.description_html END,
-               is_published = excluded.is_published,
-               images_json = CASE WHEN excluded.images_json != '[]' THEN excluded.images_json ELSE catalog_models.images_json END,
-               category_ids_json = CASE WHEN excluded.category_ids_json != '[]' AND catalog_models.category_ids_json = '[]' THEN excluded.category_ids_json ELSE catalog_models.category_ids_json END,
-               primary_category_id = CASE WHEN excluded.primary_category_id != '' THEN excluded.primary_category_id ELSE catalog_models.primary_category_id END,
-               seo_title = CASE WHEN excluded.seo_title != '' THEN excluded.seo_title ELSE catalog_models.seo_title END,
-               seo_description = CASE WHEN excluded.seo_description != '' THEN excluded.seo_description ELSE catalog_models.seo_description END,
-               seo_slug = CASE WHEN excluded.seo_slug != '' THEN excluded.seo_slug ELSE catalog_models.seo_slug END,
-               related_codes_json = CASE WHEN excluded.related_codes_json != '[]' THEN excluded.related_codes_json ELSE catalog_models.related_codes_json END,
-               external_product_id = excluded.external_product_id,
-               external_product_code = excluded.external_product_code,
-               external_synced_at = excluded.external_synced_at,
-               updated_at = excluded.updated_at
-             WHERE NOT (
-               catalog_models.is_published = 1
-               AND catalog_models.external_product_id != ''
-               AND catalog_models.external_product_id != excluded.external_product_id
-               AND excluded.is_published = 0
-             )`,
-          ).bind(
-            tenantId,
-            row.erp_connection_id,
-            matched.groupKey,
-            matched.productCode,
-            matched.colorCode,
-            prod.name,
-            prod.descriptionHtml,
-            prod.visibility ? 1 : 0,
-            JSON.stringify(prod.images),
-            JSON.stringify(catIds),
-            prod.categoryId,
-            prod.seoTitle,
-            prod.seoDescription,
-            prod.slug,
-            JSON.stringify(prod.relatedProductIds),
-            prod.id,
-            prod.productCode,
-            nowIso,
-            nowIso,
-          ),
-        );
-        updatedModels += 1;
+        batchMatchedPairs.push({ prod, matched });
       }
 
       if (currentPage >= totalPages) break;
       currentPage += 1;
+    }
+
+    const batchProductIds = batchMatchedPairs.map((p) => p.prod.id);
+    const withTimeout = <T,>(promise: Promise<T>, fallback: T, ms: number): Promise<T> =>
+      Promise.race([promise, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+
+    const v1BatchMap =
+      restV1User && restV1Pass && batchProductIds.length > 0
+        ? await withTimeout(
+            tsoftV1FetchProductsDealerBatch(
+              row.store_domain,
+              restV1User,
+              restV1Pass,
+              batchProductIds,
+              resolvedDealerGroupId,
+              resolvedDealerGroupName,
+            ),
+            new Map<string, TSoftV1BatchProductExtras>(),
+            6000,
+          )
+        : new Map<string, TSoftV1BatchProductExtras>();
+
+    const v3SpecialMap =
+      !(restV1User && restV1Pass) && resolvedDealerGroupId && batchProductIds.length > 0
+        ? await withTimeout(
+            tsoftFetchProductsDealerSpecialPricesBatch(
+              row.store_domain,
+              row.api_version,
+              token,
+              batchProductIds,
+              resolvedDealerGroupId,
+            ),
+            new Map<string, { price?: number; active?: boolean }>(),
+            4000,
+          )
+        : new Map<string, { price?: number; active?: boolean }>();
+
+    for (const { prod, matched } of batchMatchedPairs) {
+      matchedModels += 1;
+
+      const v1Entry = v1BatchMap.get(prod.id);
+      const v3Special = v3SpecialMap.get(prod.id);
+      const resolvedDealerActive = v3Special?.active ?? v1Entry?.dealerActive;
+      const resolvedDealerPrice = v3Special?.price ?? v1Entry?.dealerPrice;
+      const hasDealerActive = resolvedDealerActive !== undefined;
+      const hasDealerPrice = resolvedDealerPrice !== undefined && resolvedDealerPrice > 0;
+      const dealerPriceMinor = hasDealerPrice ? Math.round(resolvedDealerPrice * 100) : 0;
+      const cleanV1Images = (v1Entry?.images ?? []).filter((img) => !isPlaceholderImageUrl(img.url));
+      const cleanV3Images = prod.images.filter((img) => Boolean(img.url) && !isPlaceholderImageUrl(img.url));
+      const mergedImages = cleanV1Images.length > 0 ? cleanV1Images : cleanV3Images;
+
+      const catIds = prod.categoryId ? [prod.categoryId] : [];
+      pendingStatements.push(
+        c.env.DB.prepare(
+          `INSERT INTO catalog_models (
+             tenant_id, connection_id, group_key, product_code, color_code,
+             custom_title, description_html, is_published, dealer_active, dealer_price_minor, images_json,
+             category_ids_json, primary_category_id, seo_title, seo_description, seo_slug,
+             related_codes_json, external_product_id, external_product_code, external_synced_at,
+             updated_by, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'tsoft_v3', ?)
+           ON CONFLICT(tenant_id, connection_id, group_key) DO UPDATE SET
+             custom_title = CASE WHEN excluded.custom_title != '' THEN excluded.custom_title ELSE catalog_models.custom_title END,
+             description_html = CASE WHEN excluded.description_html != '' THEN excluded.description_html ELSE catalog_models.description_html END,
+             is_published = excluded.is_published,
+             dealer_active = CASE WHEN ? = 1 THEN excluded.dealer_active ELSE catalog_models.dealer_active END,
+             dealer_price_minor = CASE WHEN ? = 1 AND catalog_models.dealer_price_minor = 0 THEN excluded.dealer_price_minor ELSE catalog_models.dealer_price_minor END,
+             images_json = CASE WHEN excluded.images_json != '[]' THEN excluded.images_json ELSE catalog_models.images_json END,
+             category_ids_json = CASE WHEN excluded.category_ids_json != '[]' AND catalog_models.category_ids_json = '[]' THEN excluded.category_ids_json ELSE catalog_models.category_ids_json END,
+             primary_category_id = CASE WHEN excluded.primary_category_id != '' THEN excluded.primary_category_id ELSE catalog_models.primary_category_id END,
+             seo_title = CASE WHEN excluded.seo_title != '' THEN excluded.seo_title ELSE catalog_models.seo_title END,
+             seo_description = CASE WHEN excluded.seo_description != '' THEN excluded.seo_description ELSE catalog_models.seo_description END,
+             seo_slug = CASE WHEN excluded.seo_slug != '' THEN excluded.seo_slug ELSE catalog_models.seo_slug END,
+             related_codes_json = CASE WHEN excluded.related_codes_json != '[]' THEN excluded.related_codes_json ELSE catalog_models.related_codes_json END,
+             external_product_id = excluded.external_product_id,
+             external_product_code = excluded.external_product_code,
+             external_synced_at = excluded.external_synced_at,
+             updated_at = excluded.updated_at
+           WHERE NOT (
+             catalog_models.is_published = 1
+             AND catalog_models.external_product_id != ''
+             AND catalog_models.external_product_id != excluded.external_product_id
+             AND excluded.is_published = 0
+           )`,
+        ).bind(
+          tenantId,
+          row.erp_connection_id,
+          matched.groupKey,
+          matched.productCode,
+          matched.colorCode,
+          prod.name,
+          prod.descriptionHtml,
+          prod.visibility ? 1 : 0,
+          hasDealerActive && resolvedDealerActive ? 1 : 0,
+          dealerPriceMinor,
+          JSON.stringify(mergedImages),
+          JSON.stringify(catIds),
+          prod.categoryId,
+          prod.seoTitle,
+          prod.seoDescription,
+          prod.slug,
+          JSON.stringify(prod.relatedProductIds),
+          prod.id,
+          prod.productCode,
+          nowIso,
+          nowIso,
+          hasDealerActive ? 1 : 0,
+          hasDealerPrice ? 1 : 0,
+        ),
+      );
+      updatedModels += 1;
     }
 
     const batchChunk = 30;
@@ -1193,17 +1316,39 @@ async function resolveOrDiscoverExternalProductId(
   };
 
   if (productCode) {
-    // 1) Check D1 catalog_models (exact, legacy __ / __STD, or product_code+color_code)
+    // 1) Check D1 catalog_models (strictly matching this model's color when colorCode is specific)
+    const hasSpecificColor = Boolean(colorCode && colorCode.toUpperCase() !== "STD");
     const linked = await db
       .prepare(
         `SELECT external_product_id, external_product_code FROM catalog_models
          WHERE tenant_id = ? AND connection_id = ?
-           AND (group_key IN (?, ?, ?) OR (product_code = ? AND (color_code = ? OR color_code = '' OR color_code = 'STD')))
+           AND (
+             group_key IN (?, ?)
+             OR (
+               product_code = ?
+               AND (
+                 (? = 1 AND UPPER(color_code) = UPPER(?))
+                 OR (? = 0 AND (group_key = ? OR color_code = '' OR UPPER(color_code) = 'STD'))
+               )
+             )
+           )
            AND external_product_id IS NOT NULL AND external_product_id != ''
-         ORDER BY CASE WHEN color_code = ? THEN 0 ELSE 1 END
+         ORDER BY CASE WHEN group_key = ? THEN 0 WHEN UPPER(color_code) = UPPER(?) THEN 1 ELSE 2 END
          LIMIT 1`,
       )
-      .bind(tenantId, connectionId, groupKey, altGroupKey, stdLegacyKey, productCode, colorCode, colorCode)
+      .bind(
+        tenantId,
+        connectionId,
+        groupKey,
+        altGroupKey,
+        productCode,
+        hasSpecificColor ? 1 : 0,
+        colorCode,
+        hasSpecificColor ? 1 : 0,
+        stdLegacyKey,
+        groupKey,
+        colorCode,
+      )
       .first<{ external_product_id: string | null; external_product_code: string | null }>()
       .catch(() => null);
     if (linked?.external_product_id?.trim()) {

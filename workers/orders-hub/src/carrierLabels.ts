@@ -121,6 +121,7 @@ function parseDhlCreds(channel: ResolvedChannelConfig): {
   customerNumber: string;
   password: string;
   fallbackPhone: string;
+  marketplaceDesi: number;
 } {
   const creds = channel.credentials;
   const clientId = (creds.clientId || creds.ibmClientId || "").trim();
@@ -128,7 +129,12 @@ function parseDhlCreds(channel: ResolvedChannelConfig): {
   const customerNumber = (creds.customerNumber || creds.username || "").trim();
   const password = (creds.password || "").trim();
   const fallbackPhone = normalizeTrPhone(creds.fallbackPhone, "02120000000");
-  return { clientId, clientSecret, customerNumber, password, fallbackPhone };
+  const parsedMpDesi = Number(String(creds.marketplaceDesi ?? "").trim().replace(",", "."));
+  const marketplaceDesi =
+    String(creds.marketplaceDesi ?? "").trim() !== "" && Number.isFinite(parsedMpDesi)
+      ? Math.max(0, Math.min(500, Math.ceil(parsedMpDesi)))
+      : 3;
+  return { clientId, clientSecret, customerNumber, password, fallbackPhone, marketplaceDesi };
 }
 
 function extractDhlError(data: unknown, status: number | null): string {
@@ -377,10 +383,19 @@ export async function fetchDhlMngOfficialLabel(
     // CBS lookup optional; fall back to plain cityName / districtName
   }
 
-  const rawDesi = Math.max(0, Math.min(500, Math.ceil(Number(order.desi) || 1)));
+  const isMarketplace =
+    order.channelProvider === "trendyol" ||
+    order.channelProvider === "hepsiburada" ||
+    order.channelProvider === "n11" ||
+    order.channelProvider === "amazon";
+  const orderDesi = Math.max(0, Math.min(500, Math.ceil(Number(order.desi) || 0)));
+  const rawDesi = isMarketplace
+    ? Math.max(creds.marketplaceDesi, orderDesi)
+    : Math.max(1, orderDesi);
+  // DHL/MNG rule: packagingType 1 -> KG=0,DS=0 | 2 -> KG=1,DS=1 | 3 -> KG>=2,DS>=2
   const packagingType = rawDesi <= 0 ? 1 : rawDesi === 1 ? 2 : 3;
-  const desi = rawDesi <= 0 ? 0 : rawDesi;
-  const kg = rawDesi <= 0 ? 0 : rawDesi;
+  const desi = packagingType === 1 ? 0 : packagingType === 2 ? 1 : Math.max(2, rawDesi);
+  const kg = desi;
   const content = cleanText(order.items[0]?.productName || "Sipariş Ürünü", 120) || "Sipariş Ürünü";
   const recipientName = cleanText(order.customerName, 100) || "Alıcı";
   const phone = normalizeTrPhone(order.phone, creds.fallbackPhone);
@@ -429,7 +444,7 @@ export async function fetchDhlMngOfficialLabel(
     status: createRes.status,
     ok: createRes.status === 200 || createRes.status === 201 || alreadyExists,
     durationMs: createRes.durationMs,
-    requestPreview: `referenceId=${reference}, city=${cityCode || cityName}, desi=${desi}`,
+    requestPreview: `referenceId=${reference}, city=${cityCode || cityName}, packagingType=${packagingType}, desi=${desi}, kg=${kg}`,
     responsePreview: createRes.rawText.slice(0, 600),
   });
 
@@ -484,7 +499,7 @@ export async function fetchDhlMngOfficialLabel(
     status: bcRes.status,
     ok: bcRes.status === 200 || bcRes.status === 201,
     durationMs: bcRes.durationMs,
-    requestPreview: `referenceId=${reference}`,
+    requestPreview: `referenceId=${reference}, packagingType=${packagingType}, desi=${desi}, kg=${kg}`,
     responsePreview: bcRes.rawText.slice(0, 600),
   });
 

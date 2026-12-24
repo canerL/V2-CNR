@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   CreateChannelConnectionInput,
   CreateUserInput,
@@ -23,11 +23,20 @@ import {
   apiDeleteChannel,
   apiListChannels,
   apiListUsers,
+  apiOrdersFetchReport,
   apiResetUserPassword,
   apiSetUserActive,
   apiUpdateUser,
   apiUpdateUserDepartments,
 } from "./utils/api";
+import { invalidateOrdersCaches } from "./utils/ordersCache";
+import {
+  loadNotificationPreferences,
+  subscribeNotificationPreferences,
+  triggerDesktopNotification,
+  type DesktopNotificationPreferences,
+  type DesktopToastPayload,
+} from "./utils/notificationPrefs";
 import type {
   ChannelConnectionSummary,
   GatewayStatus,
@@ -43,9 +52,46 @@ declare global {
   interface Window {
     desktopBridge?: {
       getVersion(): Promise<string>;
+      loadRememberedAuth?(): Promise<{
+        readonly ok: boolean;
+        readonly data: {
+          readonly token?: string;
+          readonly tenantCode?: string;
+          readonly username?: string;
+          readonly channel?: "email" | "sms";
+        } | null;
+      }>;
+      saveRememberedAuth?(payload: {
+        readonly token?: string;
+        readonly tenantCode?: string;
+        readonly username?: string;
+        readonly channel?: "email" | "sms";
+      }): Promise<{ readonly ok: boolean }>;
+      clearRememberedAuth?(): Promise<{ readonly ok: boolean }>;
+      showDesktopToast?(payload: DesktopToastPayload): Promise<{ readonly ok: boolean }>;
+      onNotificationClicked?(cb: (payload: { readonly kind: "order" | "cancel" }) => void): () => void;
       checkForUpdates(): Promise<{ readonly ok: boolean }>;
       installUpdate(): Promise<{ readonly ok: boolean }>;
-      printLabelHtml?(html: string): Promise<{
+      listPrinters?(): Promise<{
+        readonly ok: boolean;
+        readonly printers: ReadonlyArray<{
+          readonly name: string;
+          readonly displayName: string;
+          readonly isDefault: boolean;
+        }>;
+        readonly error?: string;
+      }>;
+      printLabelHtml?(html: string, deviceName?: string): Promise<{
+        readonly ok: boolean;
+        readonly cancelled?: boolean;
+        readonly silent?: boolean;
+        readonly printer?: string;
+        readonly error?: string;
+      }>;
+      printA5Html?(
+        html: string,
+        opts?: { readonly deviceName?: string; readonly paperMode?: "a5_a4_tray_center" | "a5_direct" | "a4_full" },
+      ): Promise<{
         readonly ok: boolean;
         readonly cancelled?: boolean;
         readonly silent?: boolean;
@@ -92,7 +138,7 @@ const INITIAL_TENANTS: readonly TenantProfile[] = [
  * User personal data (emails, phones, password hashes) and JWT tokens are NEVER persisted to localStorage.
  */
 const STORAGE_KEYS = {
-  theme: "commerce_hub_theme_v2",
+  theme: "commerce_hub_theme_v4",
   gatewayUrl: "commerce_hub_gateway_url",
   tenants: "commerce_hub_tenants",
   sidebarCollapsed: "commerce_hub_sidebar_collapsed",
@@ -129,6 +175,15 @@ export function App() {
   const [usersLoading, setUsersLoading] = useState<boolean>(false);
   const [currentUser, setCurrentUser] = useState<ManagedUser | null>(null);
   const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [rememberedLogin, setRememberedLogin] = useState<{
+    readonly tenantCode?: string;
+    readonly username?: string;
+    readonly channel?: "email" | "sms";
+    readonly rememberMe: boolean;
+  } | null>(null);
+  const [restoringSession, setRestoringSession] = useState<boolean>(() =>
+    Boolean(window.desktopBridge?.loadRememberedAuth),
+  );
   const [channels, setChannels] = useState<readonly ChannelConnectionSummary[]>([]);
   const [channelsLoading, setChannelsLoading] = useState<boolean>(false);
   const [orders] = useState<readonly OrderRowView[]>([]);
@@ -204,10 +259,214 @@ export function App() {
     window.localStorage.setItem(STORAGE_KEYS.gatewayUrl, gatewayUrl);
   }, [gatewayUrl]);
 
+  const [notificationPrefs, setNotificationPrefs] = useState<DesktopNotificationPreferences>(() =>
+    loadNotificationPreferences(),
+  );
+  const notifSeenOrdersRef = useRef<Set<string> | null>(null);
+  const notifSeenCancelsRef = useRef<Set<string> | null>(null);
+  const notifScopeKeyRef = useRef<string>("");
+
+  useEffect(() => {
+    return subscribeNotificationPreferences(setNotificationPrefs);
+  }, []);
+
   useEffect(() => {
     if (!window.desktopBridge) return;
     void window.desktopBridge.getVersion().then(setVersion);
-    return window.desktopBridge.onUpdateStatus(setUpdateState);
+    const unsubUpdate = window.desktopBridge.onUpdateStatus(setUpdateState);
+    const unsubClick = window.desktopBridge.onNotificationClicked?.(() => {
+      setActiveSection("orders");
+    });
+    return () => {
+      unsubUpdate();
+      unsubClick?.();
+    };
+  }, []);
+
+  // Global background watcher for new orders & cancellation requests (works even when minimized or on another tab)
+  useEffect(() => {
+    if (!sessionToken || !isLiveMode || !notificationPrefs.enabled) return;
+    if (!notificationPrefs.notifyNewOrder && !notificationPrefs.notifyNewCancel) return;
+
+    const scopeKey = `${activeTenantId}:${sessionToken.slice(0, 16)}`;
+    if (notifScopeKeyRef.current !== scopeKey) {
+      notifScopeKeyRef.current = scopeKey;
+      notifSeenOrdersRef.current = null;
+      notifSeenCancelsRef.current = null;
+    }
+
+    let disposed = false;
+    let running = false;
+
+    const pollForAlerts = async (): Promise<void> => {
+      if (disposed || running) return;
+      running = true;
+      try {
+        const pendingRes = await apiOrdersFetchReport(gatewayUrl, sessionToken, "pending", "", true);
+        if (disposed || !pendingRes.ok || !pendingRes.data) return;
+        const pendingRows = pendingRes.data.rows;
+
+        if (notifSeenOrdersRef.current === null) {
+          notifSeenOrdersRef.current = new Set(pendingRows.map((r) => r.orderCode));
+        } else {
+          const newOrders = pendingRows.filter((r) => !notifSeenOrdersRef.current?.has(r.orderCode));
+          for (const r of pendingRows) notifSeenOrdersRef.current.add(r.orderCode);
+          if (newOrders.length > 0 && notificationPrefs.notifyNewOrder) {
+            const first = newOrders[0];
+            if (first) {
+              await triggerDesktopNotification(notificationPrefs, {
+                kind: "order",
+                title: newOrders.length === 1 ? "Yeni Sipariş Geldi" : `${newOrders.length} Yeni Sipariş Geldi`,
+                subtitle:
+                  newOrders.length === 1
+                    ? `${first.channelLabel} · ${first.orderCode}`
+                    : `${first.channelLabel} · ${first.orderCode} (+${newOrders.length - 1})`,
+                detail:
+                  newOrders.length === 1
+                    ? `${first.customerName} · ${first.itemCount || 1} ürün · ${first.cargo || "Kargo"}`
+                    : `${first.customerName} ve ${newOrders.length - 1} sipariş daha`,
+              });
+            }
+          }
+        }
+
+        if (notificationPrefs.notifyNewCancel) {
+          const shouldFetchCancels =
+            notifSeenCancelsRef.current === null || (pendingRes.data.counts?.unackedCancels ?? 0) > 0;
+          if (shouldFetchCancels) {
+            const cancelRes = await apiOrdersFetchReport(gatewayUrl, sessionToken, "cancelled", "", true);
+            if (disposed || !cancelRes.ok || !cancelRes.data) return;
+            const cancelRows = cancelRes.data.rows;
+            if (notifSeenCancelsRef.current === null) {
+              notifSeenCancelsRef.current = new Set(cancelRows.map((r) => r.orderCode));
+            } else {
+              const newCancels = cancelRows.filter((r) => !notifSeenCancelsRef.current?.has(r.orderCode));
+              for (const r of cancelRows) notifSeenCancelsRef.current.add(r.orderCode);
+              if (newCancels.length > 0) {
+                const first = newCancels[0];
+                if (first) {
+                  await triggerDesktopNotification(notificationPrefs, {
+                    kind: "cancel",
+                    title:
+                      newCancels.length === 1
+                        ? "Yeni İptal Talebi"
+                        : `${newCancels.length} Yeni İptal Talebi`,
+                    subtitle:
+                      newCancels.length === 1
+                        ? `${first.channelLabel} · ${first.orderCode}`
+                        : `${first.channelLabel} · ${first.orderCode} (+${newCancels.length - 1})`,
+                    detail:
+                      newCancels.length === 1
+                        ? `${first.customerName}${first.cancelReason ? ` · ${first.cancelReason}` : ""}`
+                        : `${first.customerName} ve ${newCancels.length - 1} iptal talebi daha`,
+                  });
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Silent background polling
+      } finally {
+        running = false;
+      }
+    };
+
+    const initTimer = window.setTimeout(() => {
+      void pollForAlerts();
+    }, 3500);
+    const intervalMs = Math.max(30, notificationPrefs.checkIntervalSec) * 1000;
+    const pollTimer = window.setInterval(() => {
+      void pollForAlerts();
+    }, intervalMs);
+
+    return () => {
+      disposed = true;
+      window.clearTimeout(initTimer);
+      window.clearInterval(pollTimer);
+    };
+  }, [activeTenantId, gatewayUrl, isLiveMode, notificationPrefs, sessionToken]);
+
+  // Restore OS-encrypted 'Beni hatırla' session on startup (never stored in localStorage)
+  useEffect(() => {
+    const bridge = window.desktopBridge;
+    if (!bridge?.loadRememberedAuth) {
+      setRestoringSession(false);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const saved = await bridge.loadRememberedAuth?.();
+        if (cancelled) return;
+        const data = saved?.ok ? saved.data : null;
+        if (!data) return;
+        setRememberedLogin({
+          ...(data.tenantCode ? { tenantCode: data.tenantCode } : {}),
+          ...(data.username ? { username: data.username } : {}),
+          ...(data.channel ? { channel: data.channel } : {}),
+          rememberMe: true,
+        });
+        const trimmedGateway = (window.localStorage.getItem(STORAGE_KEYS.gatewayUrl)?.trim() || DEFAULT_GATEWAY_URL).replace(/\/$/, "");
+        if (!data.token || !trimmedGateway) return;
+        const res = await fetch(`${trimmedGateway}/api/v1/auth/session`, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${data.token}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (cancelled) return;
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          data?: {
+            session?: {
+              sub: string;
+              tenantId: string;
+              tenantCode?: string;
+              tenantName?: string;
+              username: string;
+              fullName: string;
+              role: "super_admin" | "staff";
+              isPlatformAdmin?: boolean;
+              departments: ManagedUser["departments"];
+            };
+          };
+        } | null;
+        if (res.ok && json?.ok && json.data?.session) {
+          const s = json.data.session;
+          const restoredUser: ManagedUser = {
+            id: s.sub,
+            tenantId: s.tenantId,
+            ...(s.tenantCode ? { tenantCode: s.tenantCode } : {}),
+            ...(s.tenantName ? { tenantName: s.tenantName } : {}),
+            username: s.username,
+            fullName: s.fullName,
+            role: s.role,
+            ...(s.isPlatformAdmin ? { isPlatformAdmin: true } : {}),
+            departments: s.departments,
+            isActive: true,
+            createdAtIso: new Date().toISOString(),
+          };
+          setCurrentUser(restoredUser);
+          setSessionToken(data.token);
+          setActiveTenantId(s.tenantId);
+          setActiveSection(s.departments[0] ?? "overview");
+        } else if (res.status === 401 || res.status === 403) {
+          // Token expired or revoked — keep remembered username/tenantCode, drop token
+          void bridge.saveRememberedAuth?.({
+            ...(data.tenantCode ? { tenantCode: data.tenantCode } : {}),
+            ...(data.username ? { username: data.username } : {}),
+            ...(data.channel ? { channel: data.channel } : {}),
+          });
+        }
+      } catch {
+        // Network offline or timeout — fall back to LoginView cleanly
+      } finally {
+        if (!cancelled) setRestoringSession(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const refreshLiveUsers = useCallback(async (): Promise<void> => {
@@ -259,6 +518,16 @@ export function App() {
         // Proceed with local session clear even if network is offline
       }
     }
+    if (rememberedLogin?.rememberMe) {
+      void window.desktopBridge?.saveRememberedAuth?.({
+        ...(rememberedLogin.tenantCode ? { tenantCode: rememberedLogin.tenantCode } : {}),
+        ...(rememberedLogin.username ? { username: rememberedLogin.username } : {}),
+        ...(rememberedLogin.channel ? { channel: rememberedLogin.channel } : {}),
+      });
+    } else {
+      void window.desktopBridge?.clearRememberedAuth?.();
+    }
+    invalidateOrdersCaches();
     setSessionToken(null);
     setCurrentUser(null);
     setChannels([]);
@@ -267,17 +536,55 @@ export function App() {
     }
   }
 
+  if (restoringSession && !currentUser) {
+    return (
+      <div
+        style={{
+          minHeight: "100vh",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          background: "var(--bg-app)",
+          color: "var(--text-secondary)",
+          fontSize: "14px",
+        }}
+      >
+        Oturum doğrulanıyor...
+      </div>
+    );
+  }
+
   if (!currentUser) {
     return (
       <LoginView
         users={users}
         gatewayUrl={gatewayUrl}
+        initialRemembered={rememberedLogin}
         onGatewayUrlChange={setGatewayUrl}
-        onAuthenticated={(user, token) => {
+        onAuthenticated={(user, token, rememberOpts) => {
+          invalidateOrdersCaches();
           setCurrentUser(user);
           setSessionToken(token ?? null);
           setActiveTenantId(user.tenantId);
           setActiveSection(user.departments[0] ?? "overview");
+          if (rememberOpts?.rememberMe) {
+            const nextRemembered = {
+              ...(rememberOpts.tenantCode ? { tenantCode: rememberOpts.tenantCode } : {}),
+              ...(rememberOpts.username ? { username: rememberOpts.username } : {}),
+              ...(rememberOpts.channel ? { channel: rememberOpts.channel } : {}),
+              rememberMe: true,
+            };
+            setRememberedLogin(nextRemembered);
+            void window.desktopBridge?.saveRememberedAuth?.({
+              ...(token ? { token } : {}),
+              ...(rememberOpts.tenantCode ? { tenantCode: rememberOpts.tenantCode } : {}),
+              ...(rememberOpts.username ? { username: rememberOpts.username } : {}),
+              ...(rememberOpts.channel ? { channel: rememberOpts.channel } : {}),
+            });
+          } else {
+            setRememberedLogin(null);
+            void window.desktopBridge?.clearRememberedAuth?.();
+          }
         }}
       />
     );

@@ -691,7 +691,8 @@ app.post("/api/v1/auth/otp/verify", async (c) => {
     : rawDepts.filter((d) => enabledModules.includes(d));
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const expSec = nowSec + 12 * 60 * 60;
+  const ttlSec = parsed.data.rememberMe ? 30 * 24 * 60 * 60 : 12 * 60 * 60;
+  const expSec = nowSec + ttlSec;
   const claims: SessionClaims = {
     sub: user.id,
     tenantId: user.tenant_id,
@@ -717,6 +718,76 @@ app.post("/api/v1/auth/otp/verify", async (c) => {
     .run();
 
   return c.json({ ok: true, data: { token, session: claims } });
+});
+
+/**
+ * Validates an active remembered JWT session and returns fresh user claims from D1.
+ */
+app.get("/api/v1/auth/session", requireAuth, async (c) => {
+  const claims = c.get("session");
+  if (!c.env.DB) {
+    return c.json({ ok: true, data: { session: claims } });
+  }
+  await ensureSaasPlatformSchema(c.env.DB);
+  const user = await c.env.DB.prepare(
+    `SELECT u.id, u.tenant_id, u.username, u.full_name, u.role, u.is_platform_admin,
+            t.code AS tenant_code, t.display_name AS tenant_name, t.status AS tenant_status,
+            t.license_expires_at, t.enabled_modules_json
+     FROM users u
+     INNER JOIN tenants t ON t.id = u.tenant_id
+     WHERE u.id = ? AND u.tenant_id = ? AND u.is_active = 1
+     LIMIT 1`,
+  )
+    .bind(claims.sub, claims.tenantId)
+    .first<{
+      id: string;
+      tenant_id: string;
+      username: string;
+      full_name: string;
+      role: "super_admin" | "staff";
+      is_platform_admin: number;
+      tenant_code: string;
+      tenant_name: string;
+      tenant_status: string;
+      license_expires_at: string | null;
+      enabled_modules_json: string | null;
+    }>();
+  if (!user) {
+    return c.json({ ok: false, error: { code: "USER_INACTIVE", message: "Kullanıcı hesabı aktif değil.", retryable: false } }, 403);
+  }
+  const isPlatformAdmin = user.is_platform_admin === 1;
+  if (!isPlatformAdmin) {
+    if (user.tenant_status !== "active") {
+      return c.json({ ok: false, error: { code: "TENANT_SUSPENDED", message: "Firma hesabı askıya alınmış.", retryable: false } }, 403);
+    }
+    if (isTenantLicenseExpired(user.license_expires_at)) {
+      return c.json({ ok: false, error: { code: "LICENSE_EXPIRED", message: "Firma lisans süresi dolmuş.", retryable: false } }, 403);
+    }
+  }
+  const permRows = await c.env.DB.prepare(
+    `SELECT department_code FROM user_department_permissions WHERE tenant_id = ? AND user_id = ?`,
+  )
+    .bind(user.tenant_id, user.id)
+    .all<{ department_code: DepartmentCode }>();
+  const enabledModules = parseEnabledModules(user.enabled_modules_json);
+  const rawDepts: DepartmentCode[] =
+    user.role === "super_admin"
+      ? [...ALL_SUPER_ADMIN_DEPARTMENTS]
+      : permRows.results.map((r) => r.department_code);
+  const effectiveDepartments = isPlatformAdmin
+    ? rawDepts
+    : rawDepts.filter((d) => enabledModules.includes(d));
+  const freshSession: SessionClaims = {
+    ...claims,
+    tenantCode: user.tenant_code,
+    tenantName: user.tenant_name,
+    username: user.username,
+    fullName: user.full_name,
+    role: user.role,
+    isPlatformAdmin,
+    departments: effectiveDepartments.length > 0 ? effectiveDepartments : ["overview"],
+  };
+  return c.json({ ok: true, data: { session: freshSession } });
 });
 
 /**

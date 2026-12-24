@@ -47,6 +47,11 @@ const PROVIDER_OPTIONS: readonly ProviderMeta[] = [
       { key: "storeDomain", label: "Mağaza Alan Adı", placeholder: "magaza.example.com", required: true },
       { key: "username", label: "REST v1 Kullanıcı Adı", placeholder: "rest_kullanici", required: true },
       { key: "password", label: "REST v1 Şifre", secret: true, required: true },
+      {
+        key: "dealerGroupCodes",
+        label: "Bayi Üye Grubu Kodu (Opsiyonel)",
+        placeholder: "T9 (birden fazla ise T9,T12)",
+      },
     ],
   },
   {
@@ -115,6 +120,11 @@ const PROVIDER_OPTIONS: readonly ProviderMeta[] = [
       { key: "customerNumber", label: "Müşteri Numarası (Customer Number)", required: true },
       { key: "password", label: "API Şifre", secret: true, required: true },
       { key: "fallbackPhone", label: "Yedek Telefon (Opsiyonel)", placeholder: "0212..." },
+      {
+        key: "marketplaceDesi",
+        label: "Pazaryeri Varsayılan Desi / KG (Opsiyonel)",
+        placeholder: "3 (boş bırakılırsa pazaryeri gönderileri 3 desi/kg gider)",
+      },
     ],
   },
   {

@@ -55,6 +55,7 @@ export interface AdapterOrderRecord {
   readonly shipmentPackageId: string;
   readonly isBayi: boolean;
   readonly isCancelled: boolean;
+  readonly cancelReason?: string | undefined;
   readonly canPrintLabel: boolean;
   readonly labelBlockedReason: string;
   readonly totalPrice?: number;
@@ -72,6 +73,91 @@ export interface FetchChannelOrdersResult {
   readonly orders: readonly AdapterOrderRecord[];
   readonly cancelled: readonly AdapterOrderRecord[];
   readonly warning?: string;
+}
+
+const CANCEL_REASON_TR_MAP: Record<string, string> = {
+  customer: "Müşteri iptali",
+  buyer: "Müşteri iptali",
+  musteri: "Müşteri iptali",
+  merchant: "Satıcı iptali",
+  seller: "Satıcı iptali",
+  supplier: "Satıcı iptali",
+  satici: "Satıcı iptali",
+  finance: "Finans / Ödeme iptali",
+  payment: "Finans / Ödeme iptali",
+  bank: "Banka / Ödeme iptali",
+  fraud: "Güvenlik / Ödeme iptali",
+  hepsiburada: "Hepsiburada iptali",
+  trendyol: "Trendyol iptali",
+  n11: "N11 iptali",
+  system: "Sistem / Pazaryeri iptali",
+  platform: "Sistem / Pazaryeri iptali",
+  marketplace: "Sistem / Pazaryeri iptali",
+  admin: "Yönetici iptali",
+  auto: "Otomatik iptal",
+  automatic: "Otomatik iptal",
+  backoffice: "Pazaryeri operasyon iptali",
+  operation: "Operasyon iptali",
+  operations: "Operasyon iptali",
+  cargo: "Kargo kaynaklı iptal",
+  carrier: "Kargo kaynaklı iptal",
+  logistics: "Lojistik / Kargo iptali",
+  shipping: "Kargo kaynaklı iptal",
+  outofstock: "Stok tükendi",
+  nostock: "Stok tükendi",
+  stock: "Stok tükendi",
+  customerrequest: "Müşteri talebi",
+  buyerrequest: "Müşteri talebi",
+  changedmind: "Müşteri vazgeçti",
+  wrongaddress: "Hatalı adres",
+  latedelivery: "Teslimat / kargo gecikmesi",
+  delayedshipment: "Kargo gecikmesi",
+  shipmentdelay: "Kargo gecikmesi",
+  delay: "Gecikme",
+  priceerror: "Fiyat hatası",
+  wrongprice: "Fiyat hatası",
+  duplicateorder: "Mükerrer sipariş",
+  duplicate: "Mükerrer sipariş",
+  paymentfailed: "Ödeme alınamadı",
+  paymenterror: "Ödeme hatası",
+  unpaid: "Ödeme yapılmadı",
+  unsupplied: "Tedarik edilemedi",
+  notsupplied: "Tedarik edilemedi",
+  damaged: "Hasarlı ürün",
+  defective: "Kusurlu ürün",
+  wrongproduct: "Yanlış ürün",
+  wrongitem: "Yanlış ürün",
+  cancelled: "İptal edildi",
+  canceled: "İptal edildi",
+  other: "Diğer",
+};
+
+function translateSingleCancelToken(part: string): string {
+  const trimmed = part.trim();
+  if (!trimmed) return "";
+  const key = trimmed
+    .toLowerCase()
+    .replace(/[\s_-]+/g, "")
+    .replace(/ü/g, "u")
+    .replace(/ş/g, "s")
+    .replace(/ı/g, "i")
+    .replace(/ğ/g, "g")
+    .replace(/ö/g, "o")
+    .replace(/ç/g, "c");
+  return CANCEL_REASON_TR_MAP[key] ?? trimmed;
+}
+
+export function formatCancelReasonTr(rawText: string | null | undefined): string {
+  if (!rawText) return "";
+  const parts = rawText
+    .split(/\s+—\s+/)
+    .map((p) => translateSingleCancelToken(p))
+    .filter(Boolean);
+  return Array.from(new Set(parts)).join(" — ");
+}
+
+function combineCancelReason(by: string, reason: string): string {
+  return formatCancelReasonTr([by, reason].filter(Boolean).join(" — "));
 }
 
 const DEFAULT_BADGE_COLORS: Record<OrderChannelProvider, string> = {
@@ -136,7 +222,7 @@ function num(value: unknown, fallback = 0): number {
   return fallback;
 }
 
-export function formatIstanbulDate(ms: number): string {
+export function formatIstanbulDate(ms: number, includeSeconds = false): string {
   if (!Number.isFinite(ms) || ms <= 0) return "-";
   try {
     const fmt = new Intl.DateTimeFormat("tr-TR", {
@@ -146,13 +232,16 @@ export function formatIstanbulDate(ms: number): string {
       year: "numeric",
       hour: "2-digit",
       minute: "2-digit",
+      ...(includeSeconds ? { second: "2-digit" as const } : {}),
       hour12: false,
     });
     return fmt.format(new Date(ms)).replace(",", "");
   } catch {
-    return new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+    return new Date(ms).toISOString().slice(0, includeSeconds ? 19 : 16).replace("T", " ");
   }
 }
+
+const ISTANBUL_OFFSET_MS = 3 * 60 * 60 * 1000;
 
 function parseFlexibleDateMs(value: unknown): number {
   if (typeof value === "number" && Number.isFinite(value)) {
@@ -165,7 +254,9 @@ function parseFlexibleDateMs(value: unknown): number {
     return n > 1e12 ? n : n * 1000;
   }
   const normalized = s.includes("T") ? s : s.replace(" ", "T");
-  const parsed = Date.parse(normalized);
+  const hasExplicitTz = /(Z|[+-]\d{2}:?\d{2})$/i.test(normalized);
+  const candidate = !hasExplicitTz && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(normalized) ? `${normalized}+03:00` : normalized;
+  const parsed = Date.parse(candidate);
   if (Number.isFinite(parsed)) return parsed;
   const fallback = Date.parse(s);
   return Number.isFinite(fallback) ? fallback : 0;
@@ -348,7 +439,7 @@ const TSOFT_TOKEN_TTL_MS = 20 * 60 * 1000;
 const CHANNEL_ORDERS_CACHE = new Map<string, { result: FetchChannelOrdersResult; expiresAt: number }>();
 const CHANNEL_ORDERS_TTL_MS = 30 * 1000;
 
-async function tsoftRestLogin(
+export async function tsoftRestLogin(
   baseUrl: string,
   username: string,
   password: string,
@@ -381,7 +472,7 @@ async function tsoftRestLogin(
   return token;
 }
 
-async function tsoftRestPost(
+export async function tsoftRestPost(
   baseUrl: string,
   path: string,
   token: string,
@@ -471,7 +562,7 @@ function mapTsoftOrder(
 
   const delObj = asRecord(raw.DeliveryAddress);
   const invObj = asRecord(raw.InvoiceAddress);
-  const custObj = asRecord(raw.Customer);
+  const custObj = asRecord(raw.Customer ?? raw.CustomerData);
 
   const deliveryName =
     str(raw.DeliveryName) ||
@@ -495,12 +586,66 @@ function mapTsoftOrder(
     str(invObj.Company) ||
     str(delObj.Company) ||
     str(raw.Company);
-  const groupName = (str(raw.CustomerGroupName) || str(custObj.CustomerGroupName)).toLocaleUpperCase("tr-TR");
+  const customerGroupCode = (
+    str(raw.CustomerGroupCode) ||
+    str(custObj.CustomerGroupCode) ||
+    str(custObj.WsCustomerGroupCode)
+  )
+    .trim()
+    .toUpperCase();
+  const customerGroupId = (str(raw.CustomerGroupId) || str(custObj.CustomerGroupId)).trim();
+  const derivedGroupCode =
+    customerGroupCode || (/^\d+$/.test(customerGroupId) ? `T${customerGroupId}` : "");
+  const configuredDealerGroups = (channel.credentials.dealerGroupCodes || "T9")
+    .split(",")
+    .map((entry) => entry.trim().toUpperCase())
+    .filter(Boolean);
+  const matchesDealerGroup = configuredDealerGroups.some((token) => {
+    if (customerGroupCode && customerGroupCode === token) return true;
+    if (derivedGroupCode && derivedGroupCode === token) return true;
+    if (customerGroupId && customerGroupId.toUpperCase() === token) return true;
+    const numericSuffix = /^T(\d+)$/.exec(token)?.[1];
+    return Boolean(numericSuffix && customerGroupId === numericSuffix);
+  });
+  const groupName = [
+    str(raw.CustomerGroupName),
+    str(raw.CustomerGroup),
+    str(custObj.CustomerGroupName),
+    str(custObj.CustomerGroup),
+    str(custObj.GroupName),
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLocaleUpperCase("tr-TR");
+  const rawCargoUpper = `${str(raw.Cargo)} ${str(raw.CargoService)}`.toLocaleUpperCase("tr-TR");
+  const paymentUpper = [
+    str(raw.PaymentTypeName),
+    str(raw.PaymentType),
+    str(raw.PaymentInfo),
+    str(raw.OrderSource),
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLocaleUpperCase("tr-TR");
   const isBayi =
+    matchesDealerGroup ||
     groupName.includes("BAYİ") ||
     groupName.includes("BAYI") ||
     groupName.includes("TOPTAN") ||
-    str(raw.Cargo).toLocaleUpperCase("tr-TR").includes("ADRESE TESL");
+    groupName.includes("B2B") ||
+    rawCargoUpper.includes("BAYİ") ||
+    rawCargoUpper.includes("BAYI") ||
+    rawCargoUpper.includes("TOPTAN") ||
+    rawCargoUpper.includes("B2B") ||
+    rawCargoUpper.includes("ADRESE TESL") ||
+    rawCargoUpper.includes("SEVKİYAT") ||
+    rawCargoUpper.includes("SEVKIYAT") ||
+    paymentUpper.includes("BAYİ") ||
+    paymentUpper.includes("BAYI") ||
+    paymentUpper.includes("CARİ") ||
+    paymentUpper.includes("CARI") ||
+    paymentUpper.includes("AÇIK HESAP") ||
+    paymentUpper.includes("ACIK HESAP");
 
   const primaryName = isBayi && companyName ? companyName : deliveryName || customerName || invoiceName || "-";
   let customerSub = "";
@@ -586,6 +731,15 @@ function mapTsoftOrder(
     shipmentPackageId: str(raw.OrderId),
     isBayi,
     isCancelled,
+    ...(isCancelled
+      ? (() => {
+          const reason = combineCancelReason(
+            str(raw.CancelledBy),
+            str(raw.CancelReason) || str(raw.CancellationReason) || str(raw.CancelDescription),
+          );
+          return reason ? { cancelReason: reason } : {};
+        })()
+      : {}),
     canPrintLabel,
     labelBlockedReason: isBayi ? "BAYİ SİPARİŞİ" : !isCargoReady ? "Kargo Hazır bekleniyor" : "",
     totalPrice: num(raw.OrderTotalPrice ?? raw.TotalPrice ?? raw.GeneralTotal, 0),
@@ -761,7 +915,9 @@ function mapTrendyolPackage(
   const orderNumber = str(raw.orderNumber) || str(raw.id);
   const prefix = channel.codePrefix || "TY-";
   const orderCode = `${prefix}${orderNumber}`;
-  const dateMs = parseFlexibleDateMs(raw.orderDate);
+  // Trendyol API returns orderDate as ms timestamp shifted to GMT+3; normalize to true UTC epoch ms
+  const rawOrderDateMs = parseFlexibleDateMs(raw.orderDate);
+  const dateMs = rawOrderDateMs > 0 ? rawOrderDateMs - ISTANBUL_OFFSET_MS : 0;
   const ship = asRecord(raw.shipmentAddress);
   const inv = asRecord(raw.invoiceAddress);
   const shipFull = str(ship.fullName) || `${str(ship.firstName)} ${str(ship.lastName)}`.trim();
@@ -810,6 +966,15 @@ function mapTrendyolPackage(
     shipmentPackageId: str(raw.id),
     isBayi: false,
     isCancelled,
+    ...(isCancelled
+      ? (() => {
+          const firstRawLine = asRecord(asArray(raw.lines)[0]);
+          const reason = str(raw.cancelReason) || str(firstRawLine.cancelReason) || str(raw.reason);
+          const by = str(raw.cancelledBy) || str(firstRawLine.cancelledBy);
+          const combined = combineCancelReason(by, reason);
+          return combined ? { cancelReason: combined } : {};
+        })()
+      : {}),
     canPrintLabel: !isCancelled && Boolean(trackingNumber),
     labelBlockedReason: !trackingNumber ? "Takip no bekleniyor" : "",
     totalPrice: num(raw.totalPrice ?? raw.grossAmount, 0),
@@ -1040,6 +1205,28 @@ function mapHepsiburadaPackage(
     shipmentPackageId: pkgNo,
     isBayi: false,
     isCancelled,
+    ...(isCancelled
+      ? (() => {
+          const firstRawItem = asRecord(asArray(raw.items)[0]);
+          const reason =
+            str(raw.cancelReason) ||
+            str(raw.cancellationReason) ||
+            str(raw.cancelReasonName) ||
+            str(raw.cancelReasonText) ||
+            str(raw.reason) ||
+            str(firstRawItem.cancelReason) ||
+            str(firstRawItem.cancelReasonName) ||
+            str(firstRawItem.cancelReasonText) ||
+            str(firstRawItem.reason);
+          const by =
+            str(raw.cancelledBy) ||
+            str(raw.cancelBy) ||
+            str(firstRawItem.cancelledBy) ||
+            str(firstRawItem.cancelBy);
+          const combined = combineCancelReason(by, reason);
+          return combined ? { cancelReason: combined } : {};
+        })()
+      : {}),
     canPrintLabel: !isCancelled && Boolean(pkgNo),
     labelBlockedReason: !pkgNo ? "Paket no bekleniyor" : "",
     totalPrice: num(asRecord(raw.totalPrice).amount ?? raw.totalPrice, 0),
@@ -1260,6 +1447,16 @@ async function fetchN11Orders(
       shipmentPackageId: str(raw.id),
       isBayi: false,
       isCancelled,
+      ...(isCancelled
+        ? (() => {
+            const firstRawLine = asRecord(asArray(raw.lines)[0]);
+            const reason = combineCancelReason(
+              str(raw.cancelledBy) || str(firstRawLine.cancelledBy),
+              str(raw.cancelReason) || str(raw.reason) || str(firstRawLine.cancelReason) || str(firstRawLine.reason),
+            );
+            return reason ? { cancelReason: reason } : {};
+          })()
+        : {}),
       canPrintLabel: !isCancelled && Boolean(trackingNumber),
       labelBlockedReason: "",
       totalPrice: num(raw.totalAmount, 0),

@@ -80,6 +80,7 @@ export type RequestOtpInput = z.infer<typeof RequestOtpInputSchema>;
 export const VerifyOtpInputSchema = z.object({
   challengeId: z.string().min(1),
   code: z.string().regex(/^\d{6}$/),
+  rememberMe: z.boolean().optional(),
 });
 export type VerifyOtpInput = z.infer<typeof VerifyOtpInputSchema>;
 

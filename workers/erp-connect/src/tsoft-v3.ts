@@ -1057,6 +1057,57 @@ export async function tsoftFetchProductDealerSpecialPrice(
   return {};
 }
 
+export async function tsoftFetchProductsDealerSpecialPricesBatch(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  productIds: readonly string[],
+  dealerGroupId: string,
+): Promise<Map<string, { price?: number; active?: boolean }>> {
+  const result = new Map<string, { price?: number; active?: boolean }>();
+  const uniqueIds = Array.from(new Set(productIds.map((id) => id.trim()).filter(Boolean)));
+  if (!dealerGroupId || uniqueIds.length === 0) return result;
+
+  const joined = uniqueIds.join(",");
+  const endpoints = [
+    `/catalog/product-special-prices?filter[productId]=${encodeURIComponent(joined)}&page[size]=100`,
+    `/catalog/special-prices?filter[productId]=${encodeURIComponent(joined)}&page[size]=100`,
+  ];
+  for (const ep of endpoints) {
+    try {
+      const json = await tsoftGetJson(storeDomain, apiVersion, accessToken, ep);
+      const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+      if (items.length === 0) continue;
+      for (const item of items) {
+        const attrs = (item.attributes ?? {}) as Record<string, unknown>;
+        const rels = (item.relationships ?? {}) as Record<string, { data?: { id?: string } | null }>;
+        const gId = String(
+          attrs.customerGroupId ?? attrs.groupId ?? rels.customerGroup?.data?.id ?? "",
+        ).trim();
+        if (gId !== dealerGroupId) continue;
+        const pId = String(attrs.productId ?? rels.product?.data?.id ?? "").trim();
+        if (!pId) continue;
+        const rawPrice =
+          attrs.finalPrice ?? attrs.specialPriceValue ?? attrs.specialPrice ?? attrs.price ?? attrs.value;
+        const numPrice = Number(rawPrice);
+        const rawStatus = attrs.status ?? attrs.visibility ?? attrs.isActive;
+        const active =
+          rawStatus !== undefined
+            ? Boolean(rawStatus) && String(rawStatus) !== "0" && String(rawStatus).toLowerCase() !== "false"
+            : undefined;
+        result.set(pId, {
+          ...(Number.isFinite(numPrice) && numPrice > 0 ? { price: numPrice } : {}),
+          ...(active !== undefined ? { active } : {}),
+        });
+      }
+      if (result.size > 0) return result;
+    } catch {
+      // try next endpoint
+    }
+  }
+  return result;
+}
+
 export interface TsoftFetchProductImagesDetailedResult {
   images: readonly CatalogImageItem[];
   source: string;
