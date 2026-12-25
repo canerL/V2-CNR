@@ -7,9 +7,25 @@ import { autoUpdater } from "electron-updater";
 
 let mainWindow: BrowserWindow | null = null;
 
-function sendUpdateStatus(status: string, detail?: string): void {
+interface UpdaterStatusPayload {
+  readonly status: string;
+  readonly detail?: string;
+  readonly version?: string;
+  readonly percent?: number;
+  readonly mandatory?: boolean;
+}
+
+let mandatoryUpdateVersion: string | null = null;
+let lastUpdateStatus: UpdaterStatusPayload = {
+  status: "idle",
+  detail: "GitHub Releases bağlantısı hazır",
+  mandatory: false,
+};
+
+function sendUpdateStatus(payload: UpdaterStatusPayload): void {
+  lastUpdateStatus = payload;
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("updater:status", { status, detail });
+    mainWindow.webContents.send("updater:status", payload);
   }
 }
 
@@ -18,23 +34,62 @@ function setupAutoUpdater(): void {
   autoUpdater.autoInstallOnAppQuit = true;
 
   autoUpdater.on("checking-for-update", () => {
-    sendUpdateStatus("checking", "Yeni sürüm denetleniyor...");
+    sendUpdateStatus({
+      status: "checking",
+      detail: "Yeni sürüm denetleniyor...",
+      ...(mandatoryUpdateVersion ? { version: mandatoryUpdateVersion, mandatory: true } : { mandatory: false }),
+    });
   });
 
   autoUpdater.on("update-available", (info) => {
-    sendUpdateStatus("available", `v${info.version} bulundu, indiriliyor...`);
+    mandatoryUpdateVersion = info.version;
+    sendUpdateStatus({
+      status: "available",
+      detail: `v${info.version} bulundu, indiriliyor...`,
+      version: info.version,
+      percent: 0,
+      mandatory: true,
+    });
+  });
+
+  autoUpdater.on("download-progress", (progress) => {
+    const pct = Math.max(0, Math.min(100, Math.round(progress.percent)));
+    const ver = mandatoryUpdateVersion ?? "";
+    sendUpdateStatus({
+      status: "available",
+      detail: ver ? `v${ver} indiriliyor... %${pct}` : `Güncelleme indiriliyor... %${pct}`,
+      ...(ver ? { version: ver } : {}),
+      percent: pct,
+      mandatory: true,
+    });
   });
 
   autoUpdater.on("update-not-available", () => {
-    sendUpdateStatus("idle", `Güncel sürüm (v${app.getVersion()})`);
+    mandatoryUpdateVersion = null;
+    sendUpdateStatus({
+      status: "idle",
+      detail: `Güncel sürüm (v${app.getVersion()})`,
+      mandatory: false,
+    });
   });
 
   autoUpdater.on("update-downloaded", (info) => {
-    sendUpdateStatus("downloaded", `v${info.version} kuruluma hazır`);
+    mandatoryUpdateVersion = info.version;
+    sendUpdateStatus({
+      status: "downloaded",
+      detail: `v${info.version} kuruluma hazır`,
+      version: info.version,
+      percent: 100,
+      mandatory: true,
+    });
   });
 
   autoUpdater.on("error", (err) => {
-    sendUpdateStatus("error", err.message || "Güncelleme kontrol edilemedi.");
+    sendUpdateStatus({
+      status: "error",
+      detail: err.message || "Güncelleme kontrol edilemedi.",
+      ...(mandatoryUpdateVersion ? { version: mandatoryUpdateVersion, mandatory: true } : { mandatory: false }),
+    });
   });
 }
 
@@ -147,9 +202,17 @@ ipcMain.handle("auth:clearRemembered", async (): Promise<{ readonly ok: boolean 
   }
 });
 
+ipcMain.handle("updater:getStatus", () => {
+  return lastUpdateStatus;
+});
+
 ipcMain.handle("updater:check", async () => {
   if (!app.isPackaged) {
-    sendUpdateStatus("idle", "Auto-update checks run in packaged GitHub release builds.");
+    sendUpdateStatus({
+      status: "idle",
+      detail: "Auto-update checks run in packaged GitHub release builds.",
+      mandatory: false,
+    });
     return { ok: true };
   }
   await autoUpdater.checkForUpdates();
@@ -157,7 +220,7 @@ ipcMain.handle("updater:check", async () => {
 });
 
 ipcMain.handle("updater:install", () => {
-  autoUpdater.quitAndInstall();
+  autoUpdater.quitAndInstall(false, true);
   return { ok: true };
 });
 
@@ -850,7 +913,7 @@ void app.whenReady().then(() => {
     void autoUpdater.checkForUpdatesAndNotify();
     setInterval(() => {
       void autoUpdater.checkForUpdatesAndNotify();
-    }, 30 * 60 * 1000);
+    }, 15 * 60 * 1000);
   }
 
   app.on("activate", () => {

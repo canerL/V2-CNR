@@ -107,6 +107,7 @@ declare global {
         readonly dataUrl?: string;
         readonly error?: string;
       }>;
+      getUpdateStatus?(): Promise<UpdateState>;
       onUpdateStatus(cb: (payload: UpdateState) => void): () => void;
     };
   }
@@ -273,6 +274,9 @@ export function App() {
   useEffect(() => {
     if (!window.desktopBridge) return;
     void window.desktopBridge.getVersion().then(setVersion);
+    void window.desktopBridge.getUpdateStatus?.().then((st) => {
+      if (st && st.status) setUpdateState(st);
+    });
     const unsubUpdate = window.desktopBridge.onUpdateStatus(setUpdateState);
     const unsubClick = window.desktopBridge.onNotificationClicked?.(() => {
       setActiveSection("orders");
@@ -536,27 +540,192 @@ export function App() {
     }
   }
 
-  if (restoringSession && !currentUser) {
-    return (
+  const isMandatoryUpdateActive =
+    Boolean(updateState.mandatory) ||
+    updateState.status === "available" ||
+    updateState.status === "downloaded";
+
+  const mandatoryUpdateOverlay = isMandatoryUpdateActive ? (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Zorunlu Güncelleme"
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 99999,
+        background: "rgba(7, 11, 22, 0.88)",
+        backdropFilter: "blur(10px)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: "24px",
+      }}
+    >
       <div
+        className="card"
         style={{
-          minHeight: "100vh",
+          width: "100%",
+          maxWidth: "460px",
+          padding: "28px",
           display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          background: "var(--bg-app)",
-          color: "var(--text-secondary)",
-          fontSize: "14px",
+          flexDirection: "column",
+          gap: "16px",
+          border: "1px solid rgba(99, 102, 241, 0.35)",
+          boxShadow: "0 24px 64px rgba(0, 0, 0, 0.55)",
+          textAlign: "center",
         }}
       >
-        Oturum doğrulanıyor...
+        <div
+          style={{
+            width: "52px",
+            height: "52px",
+            borderRadius: "14px",
+            margin: "0 auto",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            background:
+              updateState.status === "downloaded"
+                ? "rgba(34, 197, 94, 0.16)"
+                : updateState.status === "error"
+                  ? "rgba(239, 68, 68, 0.16)"
+                  : "rgba(99, 102, 241, 0.18)",
+            color:
+              updateState.status === "downloaded"
+                ? "#4ade80"
+                : updateState.status === "error"
+                  ? "#f87171"
+                  : "#818cf8",
+            fontSize: "24px",
+            fontWeight: 700,
+          }}
+        >
+          {updateState.status === "downloaded" ? "✓" : updateState.status === "error" ? "!" : "↓"}
+        </div>
+
+        <div>
+          <h2 style={{ margin: "0 0 6px", fontSize: "19px", fontWeight: 700 }}>
+            Zorunlu Güncelleme Mevcut
+          </h2>
+          <p style={{ margin: 0, fontSize: "13px", color: "var(--text-secondary)", lineHeight: 1.5 }}>
+            Uygulamayı kullanmaya devam edebilmek için yeni sürümü kurmanız gerekiyor.
+          </p>
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "center",
+            alignItems: "center",
+            gap: "10px",
+            fontSize: "13px",
+            padding: "10px 14px",
+            borderRadius: "10px",
+            background: "rgba(255, 255, 255, 0.04)",
+            border: "1px solid var(--border)",
+          }}
+        >
+          <span style={{ color: "var(--text-muted)" }}>Mevcut: v{version}</span>
+          {updateState.version && (
+            <>
+              <span style={{ color: "var(--text-muted)" }}>→</span>
+              <strong style={{ color: "#86efac" }}>Yeni: v{updateState.version}</strong>
+            </>
+          )}
+        </div>
+
+        {updateState.status === "available" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+            <div
+              style={{
+                width: "100%",
+                height: "10px",
+                borderRadius: "999px",
+                background: "rgba(255, 255, 255, 0.08)",
+                overflow: "hidden",
+              }}
+            >
+              <div
+                style={{
+                  width: `${Math.max(4, Math.min(100, updateState.percent ?? 0))}%`,
+                  height: "100%",
+                  borderRadius: "999px",
+                  background: "linear-gradient(90deg, #6366f1, #22c55e)",
+                  transition: "width 0.25s ease",
+                }}
+              />
+            </div>
+            <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+              {updateState.detail ?? "Güncelleme indiriliyor..."}
+            </div>
+          </div>
+        )}
+
+        {updateState.status === "downloaded" && (
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{
+              width: "100%",
+              padding: "12px 18px",
+              fontSize: "14px",
+              fontWeight: 700,
+              background: "linear-gradient(135deg, #16a34a, #15803d)",
+              borderColor: "rgba(34, 197, 94, 0.5)",
+            }}
+            onClick={() => void window.desktopBridge?.installUpdate()}
+          >
+            Güncellemeyi Kur ve Yeniden Başlat
+          </button>
+        )}
+
+        {(updateState.status === "error" || updateState.status === "checking") && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+            <div style={{ fontSize: "12px", color: updateState.status === "error" ? "#fca5a5" : "var(--text-secondary)" }}>
+              {updateState.detail ?? "Güncelleme durumu kontrol ediliyor..."}
+            </div>
+            {updateState.status === "error" && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ width: "100%", padding: "11px 16px", fontWeight: 600 }}
+                onClick={() => void window.desktopBridge?.checkForUpdates()}
+              >
+                İndirmeyi Tekrar Dene
+              </button>
+            )}
+          </div>
+        )}
       </div>
+    </div>
+  ) : null;
+
+  if (restoringSession && !currentUser) {
+    return (
+      <>
+        <div
+          style={{
+            minHeight: "100vh",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            background: "var(--bg-app)",
+            color: "var(--text-secondary)",
+            fontSize: "14px",
+          }}
+        >
+          Oturum doğrulanıyor...
+        </div>
+        {mandatoryUpdateOverlay}
+      </>
     );
   }
 
   if (!currentUser) {
     return (
-      <LoginView
+      <>
+        <LoginView
         users={users}
         gatewayUrl={gatewayUrl}
         initialRemembered={rememberedLogin}
@@ -587,6 +756,8 @@ export function App() {
           }
         }}
       />
+        {mandatoryUpdateOverlay}
+      </>
     );
   }
 
@@ -999,6 +1170,7 @@ export function App() {
           )}
         </main>
       </div>
+      {mandatoryUpdateOverlay}
     </div>
   );
 }

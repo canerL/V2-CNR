@@ -52,6 +52,9 @@ export interface ProductRowView {
 export interface UpdateState {
   readonly status: string;
   readonly detail?: string;
+  readonly version?: string;
+  readonly percent?: number;
+  readonly mandatory?: boolean;
 }
 
 export interface GatewayStatus {

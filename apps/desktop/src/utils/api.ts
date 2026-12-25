@@ -390,6 +390,7 @@ export async function apiConnectRunAutoDrafts(
   token: string,
   connectionId: string,
   maxModels = 5,
+  searchQuery?: string,
 ): Promise<
   ApiCallResult<{
     readonly checked: number;
@@ -406,7 +407,10 @@ export async function apiConnectRunAutoDrafts(
     `/api/v1/connect/connections/${encodeURIComponent(connectionId)}/auto-drafts`,
     {
       method: "POST",
-      body: JSON.stringify({ maxModels }),
+      body: JSON.stringify({
+        maxModels,
+        ...(searchQuery?.trim() ? { searchQuery: searchQuery.trim() } : {}),
+      }),
     },
     60000,
   );
@@ -726,6 +730,42 @@ export async function apiConnectPullStorefrontProducts(
       body: JSON.stringify({ startPage, maxPages }),
     },
     60000,
+  );
+}
+
+export interface StorefrontSlugCheckResult {
+  readonly normalizedSlug: string;
+  readonly formatValid: boolean;
+  readonly available: boolean;
+  readonly checkedLive: boolean;
+  readonly conflictTitle?: string;
+  readonly conflictCode?: string;
+  readonly conflictProductId?: string;
+  readonly suggestedSlug?: string;
+  readonly message: string;
+}
+
+export async function apiConnectCheckStorefrontSlug(
+  gatewayUrl: string,
+  token: string,
+  storefrontId: string,
+  slug: string,
+  currentGroupKey?: string,
+  currentExternalProductId?: string,
+): Promise<ApiCallResult<StorefrontSlugCheckResult>> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/storefronts/${encodeURIComponent(storefrontId)}/check-slug`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        slug,
+        ...(currentGroupKey ? { currentGroupKey } : {}),
+        ...(currentExternalProductId ? { currentExternalProductId } : {}),
+      }),
+    },
+    20000,
   );
 }
 

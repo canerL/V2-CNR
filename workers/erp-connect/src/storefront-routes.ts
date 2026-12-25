@@ -29,9 +29,12 @@ import {
   tsoftFetchProductsDealerSpecialPricesBatch,
   tsoftFetchProductsPage,
   tsoftFetchSingleProduct,
+  tsoftFetchVariantsByProductId,
   tsoftFindProductByCode,
+  tsoftFindProductBySlug,
   tsoftFindVariantByBarcode,
   tsoftPatchProduct,
+  tsoftPatchVariant,
   tsoftRequestAccessToken,
   tsoftResolveProductCodesByIds,
   tsoftResolveReachableImageUrls,
@@ -1608,15 +1611,16 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
 
     if (body.flags?.pushStockPrices) {
       const erpAgg = await c.env.DB.prepare(
-        `SELECT SUM(stock_quantity) AS total_stock, MAX(site_list_minor) AS list_m, MAX(site_sale_minor) AS sale_m
+        `SELECT SUM(stock_quantity) AS total_stock, MAX(site_list_minor) AS list_m, MAX(site_sale_minor) AS sale_m, MAX(vat_rate_bps) AS vat_bps
          FROM erp_sku_state WHERE tenant_id = ? AND connection_id = ? AND (product_code || '::' || COALESCE(NULLIF(color_code, ''), NULLIF(color_name, ''), 'STD')) = ?`,
       )
         .bind(tenantId, body.connectionId, body.groupKey)
-        .first<{ total_stock: number | null; list_m: number | null; sale_m: number | null }>();
+        .first<{ total_stock: number | null; list_m: number | null; sale_m: number | null; vat_bps: number | null }>();
       if (erpAgg) {
+        const vatDiv = 1 + ((erpAgg.vat_bps && erpAgg.vat_bps > 0 ? erpAgg.vat_bps : 1000) / 10000);
         patchAttrs.stock = Number(erpAgg.total_stock ?? 0);
-        if (erpAgg.list_m && erpAgg.list_m > 0) patchAttrs.price = Number((erpAgg.list_m / 100).toFixed(2));
-        if (erpAgg.sale_m && erpAgg.sale_m > 0) patchAttrs.discountPrice = Number((erpAgg.sale_m / 100).toFixed(2));
+        if (erpAgg.list_m && erpAgg.list_m > 0) patchAttrs.price = Number(((erpAgg.list_m / 100) / vatDiv).toFixed(4));
+        if (erpAgg.sale_m && erpAgg.sale_m > 0) patchAttrs.discountPrice = Number(((erpAgg.sale_m / 100) / vatDiv).toFixed(4));
       }
     }
 
@@ -1647,6 +1651,51 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         if (pushedRelatedViaV3) {
           tsoftRelatedStep = { ok: false, error: errMsg };
         }
+      }
+    }
+
+    // 1b. When pushStockPrices is enabled, also sync each variant's VAT-excluded price & stock on T-Soft v3
+    if (body.flags?.pushStockPrices) {
+      try {
+        const [skuRowsRes, liveVariants] = await Promise.all([
+          c.env.DB.prepare(
+            `SELECT barcode, stock_quantity, site_list_minor, site_sale_minor, vat_rate_bps
+             FROM erp_sku_state
+             WHERE tenant_id = ? AND connection_id = ?
+               AND (product_code || '::' || COALESCE(NULLIF(color_code, ''), NULLIF(color_name, ''), 'STD')) = ?`,
+          )
+            .bind(tenantId, body.connectionId, body.groupKey)
+            .all<{
+              barcode: string;
+              stock_quantity: number;
+              site_list_minor: number;
+              site_sale_minor: number;
+              vat_rate_bps: number;
+            }>(),
+          tsoftFetchVariantsByProductId(sfRow.store_domain, sfRow.api_version, token, externalId),
+        ]);
+        const skuByBarcode = new Map(skuRowsRes.results.map((s) => [s.barcode.trim(), s]));
+        let updatedVariants = 0;
+        for (const lv of liveVariants) {
+          const sku = skuByBarcode.get(lv.barcode.trim()) ?? skuByBarcode.get(lv.code.trim());
+          if (!sku) continue;
+          const vatDiv = 1 + ((sku.vat_rate_bps > 0 ? sku.vat_rate_bps : 1000) / 10000);
+          const listTl = sku.site_list_minor > 0 ? Number(((sku.site_list_minor / 100) / vatDiv).toFixed(4)) : 0;
+          const saleTl = sku.site_sale_minor > 0 ? Number(((sku.site_sale_minor / 100) / vatDiv).toFixed(4)) : 0;
+          const vAttrs: Record<string, unknown> = { stock: Math.max(0, Math.round(sku.stock_quantity)) };
+          if (listTl > 0) vAttrs.salePrice = listTl;
+          if (saleTl > 0) {
+            vAttrs.salePriceDiscount = saleTl;
+            if (!vAttrs.salePrice) vAttrs.salePrice = saleTl;
+          }
+          await tsoftPatchVariant(sfRow.store_domain, sfRow.api_version, token, lv.id, vAttrs);
+          updatedVariants += 1;
+        }
+        if (updatedVariants > 0) {
+          actionsApplied.push(`${updatedVariants} varyant stok & KDV hariç fiyatı güncellendi`);
+        }
+      } catch {
+        // Best-effort variant sync; parent product price/stock was already updated
       }
     }
 
@@ -2666,4 +2715,163 @@ storefrontRoutes.post("/:id/toggle-active", async (c) => {
     const msg = err instanceof Error ? err.message : "T-Soft ürün durumu güncellenemedi.";
     return c.json({ ok: false, error: { code: "TSOFT_ACTIVE_TOGGLE_FAILED", message: msg, retryable: true } }, 502);
   }
+});
+
+function normalizeTurkishSeoSlug(raw: string): string {
+  const trMap: Record<string, string> = {
+    ç: "c",
+    Ç: "c",
+    ğ: "g",
+    Ğ: "g",
+    ı: "i",
+    İ: "i",
+    I: "i",
+    ö: "o",
+    Ö: "o",
+    ş: "s",
+    Ş: "s",
+    ü: "u",
+    Ü: "u",
+  };
+  return raw
+    .trim()
+    .replace(/^\/+/, "")
+    .replace(/[çÇğĞıİIöÖşŞüÜ]/g, (ch) => trMap[ch] ?? ch)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+
+storefrontRoutes.post("/:id/check-slug", async (c) => {
+  if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
+    return c.json({ ok: false, error: { code: "SERVER_MISCONFIGURED", message: "DB eksik.", retryable: true } }, 503);
+  }
+  const tenantId = c.get("tenantId");
+  const id = c.req.param("id");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    slug?: string;
+    currentGroupKey?: string;
+    currentExternalProductId?: string;
+  };
+
+  const rawSlug = typeof body.slug === "string" ? body.slug.trim() : "";
+  const normalizedSlug = normalizeTurkishSeoSlug(rawSlug);
+  const formatValid = /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(normalizedSlug);
+  if (!normalizedSlug || !formatValid) {
+    return c.json({
+      ok: true,
+      data: {
+        normalizedSlug,
+        formatValid: false,
+        available: false,
+        checkedLive: false,
+        message: "Geçersiz link formatı. Sadece küçük İngilizce harf, rakam ve tire (-) kullanılabilir.",
+      },
+    });
+  }
+
+  const sfRow = await c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
+    .bind(tenantId, id)
+    .first<StorefrontDbRow>();
+  if (!sfRow) {
+    return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Mağaza bağlantısı bulunamadı.", retryable: false } }, 404);
+  }
+
+  const currentGroupKey = (body.currentGroupKey ?? "").trim();
+  const altGroupKey = currentGroupKey.includes("::") ? currentGroupKey.replace("::", "__") : currentGroupKey.replace("__", "::");
+  const currentExtId = (body.currentExternalProductId ?? "").trim();
+
+  // 1. Check local D1 catalog_models first
+  const d1Matches = await c.env.DB.prepare(
+    `SELECT group_key, product_code, custom_title, external_product_id, seo_slug
+     FROM catalog_models
+     WHERE tenant_id = ? AND connection_id = ?
+       AND LOWER(TRIM(REPLACE(seo_slug, '/', ''))) = ?
+     LIMIT 5`,
+  )
+    .bind(tenantId, sfRow.erp_connection_id, normalizedSlug)
+    .all<{
+      group_key: string;
+      product_code: string;
+      custom_title: string;
+      external_product_id: string;
+      seo_slug: string;
+    }>();
+
+  let conflictTitle = "";
+  let conflictCode = "";
+  let conflictProductId = "";
+  for (const m of d1Matches.results) {
+    const isSameGroup = Boolean(currentGroupKey) && (m.group_key === currentGroupKey || m.group_key === altGroupKey);
+    const isSameExt = Boolean(currentExtId) && m.external_product_id.trim() === currentExtId;
+    if (!isSameGroup && !isSameExt) {
+      conflictTitle = m.custom_title || m.product_code || m.group_key;
+      conflictCode = m.product_code || "";
+      conflictProductId = m.external_product_id || "";
+      break;
+    }
+  }
+
+  // 2. Live check on T-Soft v3 if no local conflict found
+  let checkedLive = false;
+  if (!conflictTitle) {
+    try {
+      const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, sfRow);
+      checkedLive = true;
+      const liveMatch = await tsoftFindProductBySlug(sfRow.store_domain, sfRow.api_version, token, normalizedSlug);
+      if (liveMatch && (!currentExtId || liveMatch.id !== currentExtId)) {
+        conflictTitle = liveMatch.name || liveMatch.productCode || `#${liveMatch.id}`;
+        conflictCode = liveMatch.productCode;
+        conflictProductId = liveMatch.id;
+      }
+    } catch {
+      // Keep D1 check result if live T-Soft token/query fails
+    }
+  }
+
+  if (conflictTitle) {
+    let suggestedSlug = `${normalizedSlug}-2`;
+    for (let n = 2; n <= 9; n++) {
+      const cand = `${normalizedSlug}-${n}`;
+      const taken = await c.env.DB.prepare(
+        `SELECT 1 AS hit FROM catalog_models
+         WHERE tenant_id = ? AND connection_id = ? AND LOWER(TRIM(seo_slug)) = ? LIMIT 1`,
+      )
+        .bind(tenantId, sfRow.erp_connection_id, cand)
+        .first<{ hit: number }>()
+        .catch(() => null);
+      if (!taken) {
+        suggestedSlug = cand;
+        break;
+      }
+    }
+    return c.json({
+      ok: true,
+      data: {
+        normalizedSlug,
+        formatValid: true,
+        available: false,
+        checkedLive,
+        conflictTitle,
+        conflictCode,
+        conflictProductId,
+        suggestedSlug,
+        message: `Bu SEO linki başka bir üründe kullanılıyor: ${conflictTitle}`,
+      },
+    });
+  }
+
+  return c.json({
+    ok: true,
+    data: {
+      normalizedSlug,
+      formatValid: true,
+      available: true,
+      checkedLive,
+      message: checkedLive
+        ? "Geçerli link formatı · T-Soft'ta kullanılabilir"
+        : "Geçerli link formatı · Kullanılabilir",
+    },
+  });
 });

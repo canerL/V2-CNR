@@ -14,6 +14,7 @@ import type {
   StorefrontRelatedProduct,
 } from "@omni-commerce/shared-contracts";
 import {
+  apiConnectCheckStorefrontSlug,
   apiConnectGetCatalogModel,
   apiConnectGetLiveStorefrontProduct,
   apiConnectListCategories,
@@ -23,6 +24,7 @@ import {
   apiConnectSearchStorefrontProducts,
   apiConnectSuggestCategories,
   apiConnectSuggestDescription,
+  type StorefrontSlugCheckResult,
 } from "../utils/api";
 
 interface CatalogEditModalProps {
@@ -270,6 +272,39 @@ export function CatalogEditModal({
   const [seoTitle, setSeoTitle] = useState<string>("");
   const [seoDescription, setSeoDescription] = useState<string>("");
   const [seoSlug, setSeoSlug] = useState<string>("");
+  const [slugChecking, setSlugChecking] = useState<boolean>(false);
+  const [slugCheckResult, setSlugCheckResult] = useState<StorefrontSlugCheckResult | null>(null);
+
+  const slugifySeoLink = useCallback((raw: string): string => {
+    const trMap: Record<string, string> = {
+      ç: "c",
+      Ç: "c",
+      ğ: "g",
+      Ğ: "g",
+      ı: "i",
+      İ: "i",
+      I: "i",
+      ö: "o",
+      Ö: "o",
+      ş: "s",
+      Ş: "s",
+      ü: "u",
+      Ü: "u",
+    };
+    return raw
+      .trim()
+      .replace(/^\/+/, "")
+      .replace(/[çÇğĞıİIöÖşŞüÜ]/g, (ch) => trMap[ch] ?? ch)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "");
+  }, []);
+
+  const trimmedSeoSlug = seoSlug.trim();
+  const isSeoSlugFormatValid = /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(trimmedSeoSlug);
+
+
 
   // Related Products (rich cards + search + auto-match)
   const [relatedOpen, setRelatedOpen] = useState<boolean>(false);
@@ -316,6 +351,73 @@ export function CatalogEditModal({
   const [logCopied, setLogCopied] = useState<boolean>(false);
 
   const [resolvedExternalId, setResolvedExternalId] = useState<string>(model.externalProductId ?? "");
+
+  const handleCheckSeoSlug = useCallback(async (overrideRaw?: string): Promise<void> => {
+    const source = (overrideRaw ?? seoSlug).trim() || customTitle.trim() || model.productName || model.productCode;
+    const normalized = slugifySeoLink(source);
+    if (!normalized) {
+      setSlugCheckResult({
+        normalizedSlug: "",
+        formatValid: false,
+        available: false,
+        checkedLive: false,
+        message: "Geçerli bir SEO linki girin veya ürün başlığı yazın.",
+      });
+      return;
+    }
+    if (normalized !== seoSlug) {
+      setSeoSlug(normalized);
+    }
+    if (!storefront) {
+      setSlugCheckResult({
+        normalizedSlug: normalized,
+        formatValid: true,
+        available: true,
+        checkedLive: false,
+        message: "Geçerli link formatı",
+      });
+      return;
+    }
+    setSlugChecking(true);
+    try {
+      const res = await apiConnectCheckStorefrontSlug(
+        gatewayUrl,
+        sessionToken,
+        storefront.id,
+        normalized,
+        model.groupKey,
+        resolvedExternalId || model.externalProductId,
+      );
+      if (!res.ok || !res.data) {
+        setSlugCheckResult({
+          normalizedSlug: normalized,
+          formatValid: true,
+          available: true,
+          checkedLive: false,
+          message: res.errorMessage ?? "Geçerli link formatı (canlı kontrol yapılamadı)",
+        });
+        return;
+      }
+      if (res.data.normalizedSlug && res.data.normalizedSlug !== normalized) {
+        setSeoSlug(res.data.normalizedSlug);
+      }
+      setSlugCheckResult(res.data);
+    } finally {
+      setSlugChecking(false);
+    }
+  }, [
+    customTitle,
+    gatewayUrl,
+    model.externalProductId,
+    model.groupKey,
+    model.productCode,
+    model.productName,
+    resolvedExternalId,
+    seoSlug,
+    sessionToken,
+    slugifySeoLink,
+    storefront,
+  ]);
 
   const hydrateLiveStorefront = useCallback(async () => {
     if (!storefront) return;
@@ -575,8 +677,8 @@ export function CatalogEditModal({
     setErrorMsg(null);
 
     Array.from(files).forEach((file) => {
-      if (file.size > 1_000_000) {
-        setErrorMsg(`"${file.name}" 1 MB sınırını aşıyor. Daha küçük bir görsel seçin.`);
+      if (file.size > 5_000_000) {
+        setErrorMsg(`"${file.name}" 5 MB sınırını aşıyor. Daha küçük bir görsel seçin.`);
         return;
       }
       const reader = new FileReader();
@@ -1605,8 +1707,111 @@ export function CatalogEditModal({
                       />
                     </div>
                     <div>
-                      <label className="field-label" htmlFor="seo-slug">URL Kısa Adı (Slug)</label>
-                      <input id="seo-slug" className="input" value={seoSlug} onChange={(e) => setSeoSlug(e.target.value)} />
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "6px" }}>
+                        <label className="field-label" htmlFor="seo-slug" style={{ marginBottom: 0 }}>SEO Linki</label>
+                        <span
+                          style={{
+                            fontSize: "12px",
+                            fontWeight: 500,
+                            color: slugChecking
+                              ? "var(--text-muted)"
+                              : slugCheckResult
+                                ? slugCheckResult.formatValid && slugCheckResult.available
+                                  ? "var(--success, #22c55e)"
+                                  : "var(--danger, #ef4444)"
+                                : !trimmedSeoSlug
+                                  ? "var(--text-muted)"
+                                  : isSeoSlugFormatValid
+                                    ? "var(--success, #22c55e)"
+                                    : "var(--warning, #f59e0b)",
+                          }}
+                        >
+                          {slugChecking
+                            ? "Kontrol ediliyor..."
+                            : slugCheckResult
+                              ? slugCheckResult.formatValid && slugCheckResult.available
+                                ? `✓ ${slugCheckResult.message}`
+                                : `✕ ${slugCheckResult.message}`
+                              : !trimmedSeoSlug
+                                ? "Kontrol et ile başlıktan oluşturulabilir"
+                                : isSeoSlugFormatValid
+                                  ? "✓ Geçerli link formatı"
+                                  : "⚠ Geçersiz format (boşluk / büyük harf / Türkçe karakter)"}
+                        </span>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "stretch", width: "100%" }}>
+                        <input
+                          id="seo-slug"
+                          className="input"
+                          style={{
+                            flex: 1,
+                            borderTopRightRadius: 0,
+                            borderBottomRightRadius: 0,
+                            borderRight: "none",
+                          }}
+                          placeholder="ornek-urun-seo-linki"
+                          value={seoSlug}
+                          onChange={(e) => {
+                            setSeoSlug(e.target.value);
+                            setSlugCheckResult(null);
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={slugChecking}
+                          onClick={() => void handleCheckSeoSlug()}
+                          style={{
+                            borderTopLeftRadius: 0,
+                            borderBottomLeftRadius: 0,
+                            whiteSpace: "nowrap",
+                            padding: "0 16px",
+                            fontWeight: 600,
+                            borderColor: slugCheckResult && !slugCheckResult.available
+                              ? "var(--danger, #ef4444)"
+                              : "rgba(34, 197, 94, 0.35)",
+                            background: slugCheckResult && !slugCheckResult.available
+                              ? "rgba(239, 68, 68, 0.14)"
+                              : "rgba(34, 197, 94, 0.14)",
+                            color: slugCheckResult && !slugCheckResult.available
+                              ? "#fca5a5"
+                              : "#86efac",
+                          }}
+                          title="SEO link formatını düzeltir ve T-Soft / katalogda çakışma olup olmadığını kontrol eder"
+                        >
+                          {slugChecking ? "Kontrol..." : "✓ Kontrol et"}
+                        </button>
+                      </div>
+                      {slugCheckResult && !slugCheckResult.available && slugCheckResult.suggestedSlug && (
+                        <div
+                          style={{
+                            marginTop: "6px",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: "8px",
+                            fontSize: "12px",
+                            color: "var(--text-muted)",
+                          }}
+                        >
+                          <span>
+                            Önerilen boş link: <strong style={{ color: "var(--text-primary)" }}>{slugCheckResult.suggestedSlug}</strong>
+                          </span>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "3px 10px", fontSize: "11px" }}
+                            onClick={() => {
+                              const next = slugCheckResult.suggestedSlug ?? "";
+                              setSeoSlug(next);
+                              setSlugCheckResult(null);
+                              void handleCheckSeoSlug(next);
+                            }}
+                          >
+                            Öneriyi Uygula
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}

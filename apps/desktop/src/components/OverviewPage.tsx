@@ -3,7 +3,6 @@ import type {
   AllOrdersCounts,
   ConnectOverviewStats,
   OrderChannelConnectionSummary,
-  UnifiedOrderRow,
 } from "@omni-commerce/shared-contracts";
 import type {
   ChannelConnectionSummary,
@@ -40,26 +39,6 @@ interface OverviewPageProps {
   readonly onNavigate: (section: NavSection) => void;
 }
 
-function getStatusTone(status: string, isCancelled: boolean): "success" | "warn" | "danger" | "info" {
-  const s = status.toLocaleLowerCase("tr-TR");
-  if (isCancelled || s.includes("iptal") || s.includes("iade")) return "danger";
-  if (s.includes("tamamlanmad") || s.includes("ödeme") || s.includes("beklen") || s.includes("onay")) return "warn";
-  if (s.includes("teslim") || s.includes("tamamland") || s.includes("kargoya verildi") || s.includes("kargoda")) {
-    return "success";
-  }
-  return "info";
-}
-
-function formatPrice(amount?: number, currency?: string): string {
-  if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) return "—";
-  const cur = (currency || "TRY").toUpperCase();
-  const formatted = amount.toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  if (cur === "TRY" || cur === "TL") return `${formatted} TL`;
-  if (cur === "USD") return `$${formatted}`;
-  if (cur === "EUR") return `€${formatted}`;
-  return `${formatted} ${cur}`;
-}
-
 export function OverviewPage({
   gatewayUrl,
   sessionToken,
@@ -71,7 +50,7 @@ export function OverviewPage({
   const cachedCh = getCachedOrderChannels();
   const cachedOrd = getCachedAllOrders(30, "");
   const [liveChannels, setLiveChannels] = useState<readonly OrderChannelConnectionSummary[]>(cachedCh?.data ?? []);
-  const [liveOrders, setLiveOrders] = useState<readonly UnifiedOrderRow[]>(cachedOrd?.data.rows ?? []);
+  const [liveOrderCount, setLiveOrderCount] = useState<number>(cachedOrd?.data.rows.length ?? 0);
   const [orderCounts, setOrderCounts] = useState<AllOrdersCounts | null>(cachedOrd?.data.counts ?? null);
   const [connectStats, setConnectStats] = useState<ConnectOverviewStats | null>(null);
   const [loading, setLoading] = useState(!cachedOrd);
@@ -94,7 +73,7 @@ export function OverviewPage({
         setCachedOrderChannels(chRes.data);
       }
       if (ordRes?.ok && ordRes.data) {
-        setLiveOrders(ordRes.data.rows);
+        setLiveOrderCount(ordRes.data.rows.length);
         setOrderCounts(ordRes.data.counts);
         setCachedAllOrders(30, "", ordRes.data);
       }
@@ -118,7 +97,7 @@ export function OverviewPage({
     ? `${connectStats.inStockSkus.toLocaleString("tr-TR")} stokta · ${connectStats.outOfStockSkus.toLocaleString("tr-TR")} tükenen`
     : "Stoklar dengeli";
 
-  const orderTotal = orderCounts ? orderCounts.total : liveOrders.length;
+  const orderTotal = orderCounts ? orderCounts.total : liveOrderCount;
   const orderHint = orderCounts
     ? `${orderCounts.active} aktif · ${orderCounts.shipped} kargo/teslim · ${orderCounts.cancelled} iptal/iade`
     : "Son 30 gün · tüm süreçler";
@@ -219,110 +198,6 @@ export function OverviewPage({
           </p>
           <p className="kpi-hint">{gatewayStatus.message}</p>
         </div>
-      </div>
-
-      <div className="two-col">
-        <section className="card">
-          <div className="section-header">
-            <h2 className="section-title">Son Siparişler</h2>
-            <button type="button" className="btn" onClick={() => onNavigate("orders")}>
-              Tümünü Gör
-            </button>
-          </div>
-          {loading && liveOrders.length === 0 ? (
-            <div className="empty-state">Canlı siparişler yükleniyor...</div>
-          ) : liveOrders.length === 0 ? (
-            <div className="empty-state">
-              <span>Henüz aktarılmış sipariş yok. Kanal bağladığında siparişler otomatik düşer.</span>
-              <button type="button" className="btn btn-primary" onClick={() => onNavigate("channels")}>
-                Kanal Bağla
-              </button>
-            </div>
-          ) : (
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Sipariş No</th>
-                  <th>Kanal</th>
-                  <th style={{ textAlign: "right" }}>Tutar</th>
-                  <th>Süreç</th>
-                </tr>
-              </thead>
-              <tbody>
-                {liveOrders.slice(0, 6).map((order) => {
-                  const tone = getStatusTone(order.processStatus || "", order.isCancelled);
-                  return (
-                    <tr key={`${order.channelId}-${order.orderCode}`}>
-                      <td className="orders-code-highlight" style={{ fontWeight: 700 }}>
-                        {order.orderCode}
-                      </td>
-                      <td>
-                        <span
-                          className="orders-channel-pill"
-                          style={{
-                            borderColor: order.channelColor || "#10b981",
-                            color: order.channelColor || "#10b981",
-                            backgroundColor: `${order.channelColor || "#10b981"}22`,
-                          }}
-                        >
-                          {order.channelLabel}
-                        </span>
-                      </td>
-                      <td style={{ textAlign: "right", fontWeight: 600, whiteSpace: "nowrap" }}>
-                        {formatPrice(order.totalPrice, order.currency)}
-                      </td>
-                      <td>
-                        <span className={`sales-status-pill tone-${tone}`}>
-                          {order.processStatus || "—"}
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          )}
-        </section>
-
-        <section className="card">
-          <div className="section-header">
-            <h2 className="section-title">Bağlı Kanallar</h2>
-            <button type="button" className="btn" onClick={() => onNavigate("channels")}>
-              Yönet
-            </button>
-          </div>
-          {loading && liveChannels.length === 0 ? (
-            <div className="empty-state">Bağlı kanallar kontrol ediliyor...</div>
-          ) : liveChannels.length === 0 ? (
-            <div className="empty-state">
-              <span>Henüz kanal eklenmedi. T-Soft, Trendyol, Hepsiburada veya N11 bağlantısı ekle.</span>
-            </div>
-          ) : (
-            <div className="channel-list">
-              {liveChannels.map((ch) => (
-                <div key={ch.id} className="channel-row">
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: "13px" }}>{ch.label}</div>
-                    <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-                      {ch.provider} · {ch.source === "storefront_auto" ? "Connect ERP (Otomatik)" : "Kanallar"}
-                    </div>
-                  </div>
-                  <span
-                    className={
-                      ch.lastStatus === "error"
-                        ? "badge badge-danger"
-                        : ch.isEnabled
-                          ? "badge badge-success"
-                          : "badge badge-warning"
-                    }
-                  >
-                    {ch.lastStatus === "error" ? "Hata" : ch.isEnabled ? "Aktif" : "Pasif"}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
       </div>
     </div>
   );

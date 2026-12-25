@@ -901,7 +901,13 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
     setErrorMsg(null);
     setNotice(null);
     try {
-      const res = await apiConnectRunAutoDrafts(gatewayUrl, sessionToken, selectedConnId, 5);
+      const res = await apiConnectRunAutoDrafts(
+        gatewayUrl,
+        sessionToken,
+        selectedConnId,
+        5,
+        productQuery.trim() || undefined,
+      );
       if (!res.ok || !res.data) {
         setErrorMsg(res.errorMessage ?? "T-Soft pasif taslak aktarımı başarısız oldu.");
         return;

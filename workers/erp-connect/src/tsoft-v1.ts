@@ -746,7 +746,7 @@ function extractV1ProductImages(storeDomain: string, product: Record<string, unk
       const rec = asRecord(entry);
       if (!rec) return;
       const urlCandidate =
-        rec.ImageUrl ?? rec.ImageUrls ?? rec.Url ?? rec.url ?? rec.Path ?? rec.path ?? rec.Original ?? rec.Big;
+        rec.Original ?? rec.Big ?? rec.Large ?? rec.ImageUrl ?? rec.ImageUrls ?? rec.Url ?? rec.url ?? rec.Path ?? rec.path;
       const listNo = Number(rec.ListNo ?? rec.listNo ?? rec.Order ?? rec.order ?? idx);
       pushUrl(urlCandidate, Number.isFinite(listNo) ? listNo : idx);
     });
@@ -759,7 +759,7 @@ function extractV1ProductImages(storeDomain: string, product: Record<string, unk
           else {
             const rec = asRecord(entry);
             if (rec) {
-              const urlCandidate = rec.ImageUrl ?? rec.ImageUrls ?? rec.Url ?? rec.url ?? rec.Path;
+              const urlCandidate = rec.Original ?? rec.Big ?? rec.Large ?? rec.ImageUrl ?? rec.ImageUrls ?? rec.Url ?? rec.url ?? rec.Path;
               const listNo = Number(rec.ListNo ?? rec.Order ?? idx);
               pushUrl(urlCandidate, Number.isFinite(listNo) ? listNo : idx);
             }
@@ -1865,6 +1865,7 @@ export async function tsoftV1UpdateRelatedProducts(params: {
 export interface TSoftV1DraftVariantInput {
   readonly barcode: string;
   readonly sizeLabel: string;
+  readonly sizeCode?: string;
   readonly stock: number;
   readonly listPrice: number;
   readonly salePrice: number;
@@ -1880,45 +1881,65 @@ export interface TSoftV1CreateDraftResult {
   readonly errorMsg?: string;
 }
 
-const v1SizeGroupIdCache = new Map<string, { readonly groupId: number; readonly expiresAtMs: number }>();
+interface V1PropertyGroupIds {
+  readonly colorGroupId: number;
+  readonly sizeGroupId: number;
+}
 
-async function resolveV1SizePropertyGroupId(
+const v1PropertyGroupCache = new Map<string, { readonly ids: V1PropertyGroupIds; readonly expiresAtMs: number }>();
+
+function formatTurkishTitleCase(raw: string): string {
+  const cleaned = raw.trim().replace(/\s+/g, " ");
+  if (!cleaned) return "";
+  return cleaned
+    .split(" ")
+    .map((word) => {
+      const lower = word.toLocaleLowerCase("tr");
+      const first = lower.charAt(0).toLocaleUpperCase("tr");
+      return `${first}${lower.slice(1)}`;
+    })
+    .join(" ");
+}
+
+async function resolveV1PropertyGroupIds(
   storeDomain: string,
   token: string,
-): Promise<number> {
+): Promise<V1PropertyGroupIds> {
   const domain = normalizeStoreDomain(storeDomain);
-  const cached = v1SizeGroupIdCache.get(domain);
+  const cached = v1PropertyGroupCache.get(domain);
   if (cached && cached.expiresAtMs > Date.now()) {
-    return cached.groupId;
+    return cached.ids;
   }
+  let colorGroupId = 0;
+  let sizeGroupId = 0;
   try {
     const res = await tsoftV1Post(storeDomain, "subProduct/getPropertyGroups", { token });
     const items = Array.isArray(res?.data) ? res.data : res?.data ? [res.data] : [];
-    let fallbackId = 0;
     for (const item of items) {
       const rec = asRecord(item);
       if (!rec) continue;
       const gid = Number(rec.GroupId ?? rec.Id ?? rec.id ?? 0);
       if (!Number.isFinite(gid) || gid <= 0) continue;
-      if (fallbackId === 0) fallbackId = gid;
       const name = String(rec.GroupName ?? rec.Name ?? "").trim().toLocaleLowerCase("tr");
-      if (/(?:beden|numara|size|ölçü|olcu)/.test(name)) {
-        v1SizeGroupIdCache.set(domain, { groupId: gid, expiresAtMs: Date.now() + 30 * 60_000 });
-        return gid;
+      if (colorGroupId === 0 && /(?:renk|color|colour)/.test(name)) {
+        colorGroupId = gid;
+      } else if (sizeGroupId === 0 && /(?:beden|numara|size|ölçü|olcu)/.test(name)) {
+        sizeGroupId = gid;
       }
-    }
-    if (fallbackId > 0) {
-      v1SizeGroupIdCache.set(domain, { groupId: fallbackId, expiresAtMs: Date.now() + 30 * 60_000 });
-      return fallbackId;
     }
   } catch {
     // fallback below
   }
-  return 1;
+  const ids: V1PropertyGroupIds = {
+    colorGroupId: colorGroupId > 0 ? colorGroupId : 1,
+    sizeGroupId: sizeGroupId > 0 ? sizeGroupId : 2,
+  };
+  v1PropertyGroupCache.set(domain, { ids, expiresAtMs: Date.now() + 30 * 60_000 });
+  return ids;
 }
 
 /**
- * Creates a passive (IsActive=0) draft product and its size/barcode sub-products via T-Soft REST v1.
+ * Creates a passive (IsActive=0) draft product and its color/size/barcode sub-products via T-Soft REST v1.
  * Includes a strict pre-flight check so existing products are linked rather than duplicated.
  */
 export async function tsoftV1CreatePassiveDraftProduct(params: {
@@ -1927,6 +1948,7 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
   readonly password: string;
   readonly productCode: string;
   readonly colorCode?: string;
+  readonly colorName?: string;
   readonly productName: string;
   readonly sellingPrice: number;
   readonly discountedPrice?: number;
@@ -2001,7 +2023,7 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
     }
 
     const currencyCode = params.currency.toUpperCase() === "TRY" ? "TL" : params.currency.toUpperCase();
-    const salePrice = Number((params.discountedPrice && params.discountedPrice > 0 ? params.discountedPrice : params.sellingPrice).toFixed(2));
+    const salePrice = Number((params.discountedPrice && params.discountedPrice > 0 ? params.discountedPrice : params.sellingPrice).toFixed(4));
     const mainBarcode = params.variants[0]?.barcode ?? wsCode;
 
     const productPayload = [
@@ -2053,18 +2075,27 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
     let variantsCreated = 0;
     const validVariants = params.variants.filter((v) => v.barcode.trim().length > 0);
     if (validVariants.length > 0) {
-      const sizeGroupId = await resolveV1SizePropertyGroupId(params.storeDomain, token);
-      const subRows = validVariants.map((v) => ({
-        MainProductCode: wsCode,
-        SubProductCode: v.barcode.trim().slice(0, 30),
-        Barcode: v.barcode.trim(),
-        Property1GroupId: sizeGroupId,
-        Property1: v.sizeLabel.trim() || "STD",
-        SellingPrice: Number((v.listPrice > 0 ? v.listPrice : salePrice).toFixed(2)),
-        DiscountedSellingPrice: Number((v.salePrice > 0 ? v.salePrice : salePrice).toFixed(2)),
-        Stock: Math.max(0, Math.round(v.stock)),
-        IsActive: 1,
-      }));
+      const { colorGroupId, sizeGroupId } = await resolveV1PropertyGroupIds(params.storeDomain, token);
+      const colorLabel = formatTurkishTitleCase(params.colorName?.trim() || color || "Standart") || "Standart";
+      const subRows = validVariants.map((v) => {
+        const sizeLabel = v.sizeLabel.trim() || "STD";
+        const sizeSuffix = (v.sizeCode ?? "").trim() || sizeLabel;
+        const subCode = `${wsCode}-${sizeSuffix}`.slice(0, 30);
+        const stockInt = Math.max(0, Math.round(v.stock));
+        return {
+          MainProductCode: wsCode,
+          SubProductCode: subCode,
+          Barcode: v.barcode.trim(),
+          Property1GroupId: colorGroupId,
+          Property1: colorLabel,
+          Property2GroupId: sizeGroupId,
+          Property2: sizeLabel,
+          SellingPrice: Number((v.listPrice > 0 ? v.listPrice : salePrice).toFixed(4)),
+          DiscountedSellingPrice: Number((v.salePrice > 0 ? v.salePrice : salePrice).toFixed(4)),
+          Stock: stockInt,
+          IsActive: stockInt > 0 ? 1 : 0,
+        };
+      });
       const subRes = await tsoftV1Post(params.storeDomain, "subProduct/addSubProducts", {
         token,
         data: JSON.stringify(subRows),

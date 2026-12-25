@@ -268,7 +268,7 @@ export async function drainOutboxToStorefronts(
   const skuMetaRes = await db
     .prepare(
       `SELECT s.barcode, s.product_code, s.color_code, s.color_name, s.stock_quantity,
-              s.site_list_minor, s.site_sale_minor,
+              s.site_list_minor, s.site_sale_minor, s.vat_rate_bps,
               (s.product_code || '::' || COALESCE(NULLIF(s.color_code, ''), NULLIF(s.color_name, ''), 'STD')) AS group_key,
               m.external_product_id
        FROM erp_sku_state s
@@ -287,6 +287,7 @@ export async function drainOutboxToStorefronts(
       stock_quantity: number;
       site_list_minor: number;
       site_sale_minor: number;
+      vat_rate_bps: number;
       group_key: string;
       external_product_id: string | null;
     }>();
@@ -377,8 +378,10 @@ export async function drainOutboxToStorefronts(
         };
 
         if (item.change_type !== "stock_zeroed") {
-          const listTl = siteListMinor > 0 ? Number((siteListMinor / 100).toFixed(2)) : 0;
-          const saleTl = siteSaleMinor > 0 ? Number((siteSaleMinor / 100).toFixed(2)) : 0;
+          // T-Soft stores product & variant prices VAT-excluded and adds VAT on storefront display
+          const vatDiv = 1 + ((skuMeta?.vat_rate_bps && skuMeta.vat_rate_bps > 0 ? skuMeta.vat_rate_bps : 1000) / 10000);
+          const listTl = siteListMinor > 0 ? Number(((siteListMinor / 100) / vatDiv).toFixed(4)) : 0;
+          const saleTl = siteSaleMinor > 0 ? Number(((siteSaleMinor / 100) / vatDiv).toFixed(4)) : 0;
           if (!protectZeroPrice || listTl > 0) {
             if (listTl > 0) variantAttrs.salePrice = listTl;
           }
@@ -435,19 +438,20 @@ export async function drainOutboxToStorefronts(
       try {
         const agg = await db
           .prepare(
-            `SELECT SUM(stock_quantity) AS total_stock, MAX(site_list_minor) AS list_m, MAX(site_sale_minor) AS sale_m
+            `SELECT SUM(stock_quantity) AS total_stock, MAX(site_list_minor) AS list_m, MAX(site_sale_minor) AS sale_m, MAX(vat_rate_bps) AS vat_bps
              FROM erp_sku_state
              WHERE tenant_id = ? AND connection_id = ?
                AND (product_code || '::' || COALESCE(NULLIF(color_code, ''), NULLIF(color_name, ''), 'STD')) = ?`,
           )
           .bind(tenantId, connectionId, groupKey)
-          .first<{ total_stock: number | null; list_m: number | null; sale_m: number | null }>();
+          .first<{ total_stock: number | null; list_m: number | null; sale_m: number | null; vat_bps: number | null }>();
         if (agg) {
+          const vatDiv = 1 + ((agg.vat_bps && agg.vat_bps > 0 ? agg.vat_bps : 1000) / 10000);
           const parentAttrs: Record<string, unknown> = {
             stock: Math.max(0, Math.round(Number(agg.total_stock ?? 0))),
           };
-          if (agg.list_m && agg.list_m > 0) parentAttrs.price = Number((agg.list_m / 100).toFixed(2));
-          if (agg.sale_m && agg.sale_m > 0) parentAttrs.discountPrice = Number((agg.sale_m / 100).toFixed(2));
+          if (agg.list_m && agg.list_m > 0) parentAttrs.price = Number(((agg.list_m / 100) / vatDiv).toFixed(4));
+          if (agg.sale_m && agg.sale_m > 0) parentAttrs.discountPrice = Number(((agg.sale_m / 100) / vatDiv).toFixed(4));
           await tsoftPatchProduct(sf.store_domain, sf.api_version, token, productId, parentAttrs);
         }
       } catch {
@@ -544,8 +548,12 @@ export async function autoCreateMissingDraftProducts(
   tenantId: string,
   connectionId: string,
   maxModels = 3,
+  searchQuery = "",
 ): Promise<AutoDraftCronResult> {
   const startedAt = Date.now();
+  const trimmedSearch = searchQuery.trim();
+  const normalizedSearchTr = trimmedSearch.toLocaleLowerCase("tr");
+  const normalizedSearchAscii = trimmedSearch.toLowerCase();
   const storefrontsRes = await db
     .prepare(
       `SELECT id, tenant_id, erp_connection_id, label, store_domain, api_version,
@@ -587,7 +595,7 @@ export async function autoCreateMissingDraftProducts(
          WHERE tenant_id = ? AND connection_id = ?
            AND product_code != ''
          GROUP BY product_code, color_code
-         HAVING SUM(stock_quantity) > 0 AND MAX(site_sale_minor) > 0
+         HAVING SUM(stock_quantity) > 0 AND (MAX(site_sale_minor) > 0 OR MAX(site_list_minor) > 0)
          ORDER BY MAX(last_synced_at) DESC`,
       )
       .bind(tenantId, connectionId)
@@ -632,9 +640,19 @@ export async function autoCreateMissingDraftProducts(
     if (!pc) continue;
     const rawColor = (row.color_code ?? "").trim();
     const normColor = rawColor || "STD";
-    const key1 = `${pc}::${rawColor || (row.color_name ?? "").trim() || "STD"}`.toUpperCase();
-    const key2 = `${pc}::${normColor}`.toUpperCase();
-    if (linkedKeySet.has(key1) || linkedKeySet.has(key2)) continue;
+    if (trimmedSearch) {
+      const hayTr = `${pc} ${row.product_name ?? ""} ${row.color_name ?? ""} ${rawColor}`.toLocaleLowerCase("tr");
+      const hayAscii = `${pc} ${row.product_name ?? ""} ${row.color_name ?? ""} ${rawColor}`.toLowerCase();
+      if (!hayTr.includes(normalizedSearchTr) && !hayAscii.includes(normalizedSearchAscii)) {
+        continue;
+      }
+      // When searching a specific product, always re-verify live against T-Soft so products
+      // deleted on T-Soft (whose stale external_product_id remained in D1) can be recreated.
+    } else {
+      const key1 = `${pc}::${rawColor || (row.color_name ?? "").trim() || "STD"}`.toUpperCase();
+      const key2 = `${pc}::${normColor}`.toUpperCase();
+      if (linkedKeySet.has(key1) || linkedKeySet.has(key2)) continue;
+    }
     candidates.push({
       product_code: pc,
       norm_color_code: normColor,
@@ -651,7 +669,16 @@ export async function autoCreateMissingDraftProducts(
   }
 
   if (candidates.length === 0) {
-    return { checked: 0, created: 0, linked: 0, failed: 0, createdCodes: [], message: "T-Soft'ta eksik stoklu yeni ERP ürünü bulunamadı." };
+    return {
+      checked: 0,
+      created: 0,
+      linked: 0,
+      failed: 0,
+      createdCodes: [],
+      message: trimmedSearch
+        ? `"${trimmedSearch}" araması için stoklu ve fiyatlı ERP ürünü bulunamadı.`
+        : "T-Soft'ta eksik stoklu yeni ERP ürünü bulunamadı.",
+    };
   }
 
   const defaultCatRow = await db
@@ -707,7 +734,7 @@ export async function autoCreateMissingDraftProducts(
                (? = 1 AND (color_code IS NULL OR TRIM(color_code) = '' OR UPPER(TRIM(color_code)) = 'STD'))
                OR (? = 0 AND UPPER(TRIM(color_code)) = UPPER(?))
              )
-           ORDER BY stock_quantity DESC`,
+           ORDER BY CAST(size_name AS REAL) ASC, size_name ASC, barcode ASC`,
         )
         .bind(tenantId, connectionId, productCode, isStdColor ? 1 : 0, isStdColor ? 1 : 0, colorCode)
         .all<{
@@ -784,9 +811,10 @@ export async function autoCreateMissingDraftProducts(
       const displayTitle = cand.color_name?.trim()
         ? `${cand.product_name.trim()} - ${cand.color_name.trim()}`
         : cand.product_name.trim();
-      const listPriceTl = cand.site_list_minor > 0 ? cand.site_list_minor / 100 : cand.site_sale_minor / 100;
-      const salePriceTl = cand.site_sale_minor / 100;
       const vatPct = cand.vat_rate_bps > 0 ? Math.round(cand.vat_rate_bps / 100) : 10;
+      const vatDiv = 1 + vatPct / 100;
+      const listPriceTl = Number((((cand.site_list_minor > 0 ? cand.site_list_minor : cand.site_sale_minor) / 100) / vatDiv).toFixed(4));
+      const salePriceTl = cand.site_sale_minor > 0 ? Number(((cand.site_sale_minor / 100) / vatDiv).toFixed(4)) : listPriceTl;
 
       const draftRes = await tsoftV1CreatePassiveDraftProduct({
         storeDomain: sf.store_domain,
@@ -794,6 +822,7 @@ export async function autoCreateMissingDraftProducts(
         password: v1Pass,
         productCode,
         ...(isStdColor ? {} : { colorCode }),
+        ...(cand.color_name?.trim() ? { colorName: cand.color_name.trim() } : {}),
         productName: displayTitle,
         sellingPrice: listPriceTl,
         discountedPrice: salePriceTl,
@@ -804,9 +833,10 @@ export async function autoCreateMissingDraftProducts(
         variants: variants.map((v) => ({
           barcode: v.barcode,
           sizeLabel: v.size_name || v.size_code || "STD",
+          ...(v.size_code?.trim() ? { sizeCode: v.size_code.trim() } : {}),
           stock: v.stock_quantity,
-          listPrice: v.site_list_minor > 0 ? v.site_list_minor / 100 : listPriceTl,
-          salePrice: v.site_sale_minor > 0 ? v.site_sale_minor / 100 : salePriceTl,
+          listPrice: v.site_list_minor > 0 ? Number(((v.site_list_minor / 100) / vatDiv).toFixed(4)) : listPriceTl,
+          salePrice: v.site_sale_minor > 0 ? Number(((v.site_sale_minor / 100) / vatDiv).toFixed(4)) : salePriceTl,
         })),
       });
 
@@ -818,6 +848,7 @@ export async function autoCreateMissingDraftProducts(
                is_published, external_product_id, external_product_code, external_synced_at, updated_by, updated_at
              ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 'tsoft_auto_draft', ?)
              ON CONFLICT(tenant_id, connection_id, group_key) DO UPDATE SET
+               is_published = 0,
                external_product_id = excluded.external_product_id,
                external_product_code = CASE WHEN excluded.external_product_code != '' THEN excluded.external_product_code ELSE catalog_models.external_product_code END,
                external_synced_at = excluded.external_synced_at,

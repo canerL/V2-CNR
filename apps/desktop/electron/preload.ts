@@ -3,6 +3,9 @@ import { contextBridge, ipcRenderer } from "electron";
 export interface UpdateStatusPayload {
   readonly status: string;
   readonly detail?: string;
+  readonly version?: string;
+  readonly percent?: number;
+  readonly mandatory?: boolean;
 }
 
 export interface PrintLabelResult {
@@ -73,6 +76,7 @@ const desktopBridge = {
       ipcRenderer.removeListener("notification:clicked", listener);
     };
   },
+  getUpdateStatus: (): Promise<UpdateStatusPayload> => ipcRenderer.invoke("updater:getStatus"),
   checkForUpdates: (): Promise<{ readonly ok: boolean }> => ipcRenderer.invoke("updater:check"),
   installUpdate: (): Promise<{ readonly ok: boolean }> => ipcRenderer.invoke("updater:install"),
   listPrinters: (): Promise<ListPrintersResult> => ipcRenderer.invoke("printer:list"),

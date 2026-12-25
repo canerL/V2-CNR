@@ -561,8 +561,9 @@ app.post("/internal/connections/:id/auto-drafts", async (c) => {
   }
   const tenantId = c.get("tenantId");
   const connectionId = c.req.param("id");
-  const body = (await c.req.json().catch(() => ({}))) as { maxModels?: number };
+  const body = (await c.req.json().catch(() => ({}))) as { maxModels?: number; searchQuery?: string };
   const maxModels = Math.min(10, Math.max(1, Number(body.maxModels ?? 5) || 5));
+  const searchQuery = typeof body.searchQuery === "string" ? body.searchQuery.trim() : "";
 
   try {
     const result = await autoCreateMissingDraftProducts(
@@ -571,6 +572,7 @@ app.post("/internal/connections/:id/auto-drafts", async (c) => {
       tenantId,
       connectionId,
       maxModels,
+      searchQuery,
     );
     return c.json({ ok: true, data: result });
   } catch (err) {

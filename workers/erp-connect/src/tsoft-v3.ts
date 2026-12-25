@@ -91,31 +91,31 @@ function findAbsoluteUrlRecursive(obj: unknown, depth = 0): string {
   }
   if (typeof obj === "object") {
     const rec = obj as Record<string, unknown>;
-    // Prefer high-res / standard keys first
+    // Always prefer full-resolution / original / big URLs before generic 'url' (which T-Soft often returns as /Data/K/ thumbnail)
     const priorityKeys = [
-      "url",
       "originalUrl",
       "largeUrl",
       "bigImageUrl",
       "bigUrl",
-      "mediumUrl",
-      "mediumImageUrl",
-      "imageUrl",
-      "image",
-      "cdnUrl",
       "fullUrl",
-      "smallUrl",
-      "thumbUrl",
       "original",
       "large",
       "big",
+      "url",
+      "imageUrl",
+      "image",
+      "cdnUrl",
+      "mediumUrl",
+      "mediumImageUrl",
       "medium",
-      "small",
       "urls",
       "sizes",
       "src",
       "path",
       "imagePath",
+      "smallUrl",
+      "thumbUrl",
+      "small",
     ];
     for (const k of priorityKeys) {
       if (k in rec) {
@@ -969,6 +969,20 @@ export async function tsoftResolveReachableImageUrls(
   if (images.length > 0) {
     const first = images[0]!;
     if (first.url.startsWith("data:")) return images;
+    // Upgrade T-Soft /Data/K/ (small thumbnail) or /Data/O/ (medium) URLs to /Data/B/ (full-res) when reachable
+    const upgradedFirst = first.url.replace(/\/Data\/[KO]\//i, "/Data/B/").replace(/\/Data\/UrunResimleri\/kucuk\//i, "/Data/UrunResimleri/buyuk/");
+    if (upgradedFirst !== first.url && (await probeImageReachable(upgradedFirst, referer))) {
+      return images.map((img) =>
+        img.url.startsWith("data:")
+          ? img
+          : {
+              ...img,
+              url: img.url
+                .replace(/\/Data\/[KO]\//i, "/Data/B/")
+                .replace(/\/Data\/UrunResimleri\/kucuk\//i, "/Data/UrunResimleri/buyuk/"),
+            },
+      );
+    }
     const directOk = await probeImageReachable(first.url, referer);
     if (directOk) return images;
 
@@ -1262,12 +1276,17 @@ export async function tsoftUploadProductImage(
     ext = decoded.ext;
   } else if (/^https?:\/\//i.test(trimmed)) {
     const domain = normalizeStoreDomain(storeDomain);
-    const dl = await fetch(trimmed, {
-      headers: {
-        Referer: `https://${domain}/`,
-        "User-Agent": "Mozilla/5.0",
-      },
-    });
+    const reqHeaders = {
+      Referer: `https://${domain}/`,
+      "User-Agent": "Mozilla/5.0",
+    };
+    const hiResUrl = trimmed
+      .replace(/\/Data\/[KO]\//i, "/Data/B/")
+      .replace(/\/Data\/UrunResimleri\/kucuk\//i, "/Data/UrunResimleri/buyuk/");
+    let dl = hiResUrl !== trimmed ? await fetch(hiResUrl, { headers: reqHeaders }) : null;
+    if (!dl || !dl.ok) {
+      dl = await fetch(trimmed, { headers: reqHeaders });
+    }
     if (!dl.ok) throw new Error(`Görsel indirilemedi (HTTP ${dl.status})`);
     const ct = (dl.headers.get("content-type") ?? "").toLowerCase();
     if (ct.includes("png")) {
@@ -1582,6 +1601,46 @@ export async function tsoftFindProductByCode(
             id,
             productCode: String(attrs.productCode ?? attrs.wsProductCode ?? attrs.code ?? base).trim(),
             visibility: attrs.visibility === undefined ? true : Number(attrs.visibility) !== 0,
+          };
+        }
+      }
+    } catch {
+      // Try next query variant
+    }
+  }
+
+  return null;
+}
+
+export async function tsoftFindProductBySlug(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  slug: string,
+): Promise<{ id: string; productCode: string; name: string; slug: string } | null> {
+  const target = slug.trim().replace(/^\/+/, "").toLowerCase();
+  if (!target) return null;
+
+  const paths = [
+    `/catalog/products?filter[slug]=${encodeURIComponent(target)}&page[size]=10`,
+    `/catalog/products?filter[search]=${encodeURIComponent(target)}&filter[searchFields]=slug&page[size]=20`,
+  ];
+
+  for (const path of paths) {
+    try {
+      const json = await tsoftGetJson(storeDomain, apiVersion, accessToken, path);
+      const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+      for (const item of items) {
+        const id = String(item.id ?? "").trim();
+        if (!id) continue;
+        const attrs = (item.attributes ?? {}) as Record<string, unknown>;
+        const itemSlug = String(attrs.slug ?? "").trim().replace(/^\/+/, "").toLowerCase();
+        if (itemSlug === target) {
+          return {
+            id,
+            productCode: String(attrs.productCode ?? attrs.wsProductCode ?? attrs.code ?? "").trim(),
+            name: String(attrs.name ?? "").trim(),
+            slug: itemSlug,
           };
         }
       }
