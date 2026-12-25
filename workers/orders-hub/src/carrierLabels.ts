@@ -137,7 +137,7 @@ function parseDhlCreds(channel: ResolvedChannelConfig): {
   return { clientId, clientSecret, customerNumber, password, fallbackPhone, marketplaceDesi };
 }
 
-function extractDhlError(data: unknown, status: number | null): string {
+function extractDhlError(data: unknown, status: number | null, rawText?: string): string {
   const item = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
   const errObj = (item?.error && typeof item.error === "object" ? item.error : null) as Record<string, unknown> | null;
   const msg = String(
@@ -151,7 +151,9 @@ function extractDhlError(data: unknown, status: number | null): string {
   );
   const code = String(errObj?.Code || errObj?.code || item?.code || "");
   const combined = [code, msg].filter(Boolean).join(" — ").slice(0, 220);
-  return combined || `HTTP ${status ?? "baglanti_hatasi"}`;
+  if (combined) return combined;
+  if (status === 0 && rawText?.trim()) return rawText.trim().slice(0, 220);
+  return `HTTP ${status ?? "baglanti_hatasi"}`;
 }
 
 function isRetryableDhlError(txt: string): boolean {
@@ -160,12 +162,20 @@ function isRetryableDhlError(txt: string): boolean {
   );
 }
 
+const DHL_JWT_CACHE_TTL_MS = 25 * 60 * 1000;
+const dhlJwtCache = new Map<string, { jwt: string; expiresAtMs: number }>();
+
+function dhlJwtCacheKey(creds: { clientId: string; customerNumber: string }): string {
+  return `${creds.clientId}|${creds.customerNumber}`;
+}
+
 async function dhlRequest(
   creds: { clientId: string; clientSecret: string },
   path: string,
   method: "GET" | "POST" | "PUT",
   jwt: string | null,
   body?: unknown,
+  timeoutMs = 15000,
 ): Promise<{ status: number; data: unknown; rawText: string; durationMs: number }> {
   const url = `${DHL_API_BASE}${path}`;
   const t0 = Date.now();
@@ -180,7 +190,7 @@ async function dhlRequest(
         ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
       },
       ...(body !== undefined && body !== null ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const rawText = await res.text().catch(() => "");
     let data: unknown = null;
@@ -191,10 +201,17 @@ async function dhlRequest(
     }
     return { status: res.status, data, rawText, durationMs: Date.now() - t0 };
   } catch (err) {
+    const isTimeout =
+      err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError" || /timed?\s*out/i.test(err.message));
+    const friendlyErr = isTimeout
+      ? `DHL / MNG sunucusu ${Math.round(timeoutMs / 1000)} sn içinde yanıt vermedi (zaman aşımı)`
+      : err instanceof Error
+        ? err.message
+        : String(err);
     return {
       status: 0,
       data: null,
-      rawText: err instanceof Error ? err.message : String(err),
+      rawText: friendlyErr,
       durationMs: Date.now() - t0,
     };
   }
@@ -203,19 +220,68 @@ async function dhlRequest(
 async function dhlGetJwt(
   creds: { clientId: string; clientSecret: string; customerNumber: string; password: string },
   steps?: CargoQueryStep[],
+  bypassCache = false,
 ): Promise<{ jwt?: string; error?: string }> {
   if (!creds.clientId || !creds.clientSecret || !creds.customerNumber || !creds.password) {
     return { error: "DHL / MNG API bilgileri eksik (Client ID, Client Secret, Müşteri No ve Şifre gerekli)." };
   }
-  const res = await dhlRequest(creds, "/token", "POST", null, {
-    customerNumber: creds.customerNumber,
-    password: creds.password,
-    identityType: 1,
-  });
-  const jwt =
+  const cacheKey = dhlJwtCacheKey(creds);
+  if (!bypassCache) {
+    const cached = dhlJwtCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > Date.now()) {
+      steps?.push({
+        title: "DHL / MNG Token Al (Önbellek)",
+        method: "POST",
+        url: `${DHL_API_BASE}/token`,
+        status: 200,
+        ok: true,
+        durationMs: 0,
+        requestPreview: `customerNumber=${creds.customerNumber}, identityType=1`,
+        responsePreview: "Önbellekten geçerli JWT token kullanıldı",
+      });
+      return { jwt: cached.jwt };
+    }
+  }
+
+  let res = await dhlRequest(
+    creds,
+    "/token",
+    "POST",
+    null,
+    {
+      customerNumber: creds.customerNumber,
+      password: creds.password,
+      identityType: 1,
+    },
+    12000,
+  );
+  let jwt =
     res.data && typeof res.data === "object" && typeof (res.data as Record<string, unknown>).jwt === "string"
       ? String((res.data as Record<string, unknown>).jwt)
       : "";
+
+  // Transient timeout or 5xx on DHL token endpoint: retry once after a short backoff
+  if ((!jwt || res.status !== 200) && (res.status === 0 || res.status >= 500)) {
+    await new Promise((r) => setTimeout(r, 500));
+    res = await dhlRequest(
+      creds,
+      "/token",
+      "POST",
+      null,
+      {
+        customerNumber: creds.customerNumber,
+        password: creds.password,
+        identityType: 1,
+      },
+      15000,
+    );
+    jwt =
+      res.data && typeof res.data === "object" && typeof (res.data as Record<string, unknown>).jwt === "string"
+        ? String((res.data as Record<string, unknown>).jwt)
+        : "";
+  }
+
+  const errText = extractDhlError(res.data, res.status, res.rawText);
   steps?.push({
     title: "DHL / MNG Token Al (POST /token)",
     method: "POST",
@@ -224,11 +290,12 @@ async function dhlGetJwt(
     ok: res.status === 200 && Boolean(jwt),
     durationMs: res.durationMs,
     requestPreview: `customerNumber=${creds.customerNumber}, identityType=1`,
-    responsePreview: jwt ? "JWT token alındı" : extractDhlError(res.data, res.status),
+    responsePreview: jwt ? "JWT token alındı" : errText,
   });
   if (res.status !== 200 || !jwt) {
-    return { error: `DHL / MNG oturum açılamadı: ${extractDhlError(res.data, res.status)}` };
+    return { error: `DHL / MNG oturum açılamadı: ${errText}` };
   }
+  dhlJwtCache.set(cacheKey, { jwt, expiresAtMs: Date.now() + DHL_JWT_CACHE_TTL_MS });
   return { jwt };
 }
 
@@ -319,16 +386,33 @@ export async function fetchDhlMngOfficialLabel(
   channel: ResolvedChannelConfig,
   order: AdapterOrderRecord,
   steps?: CargoQueryStep[],
+  options?: { readonly readOnly?: boolean; readonly preRegisterOnly?: boolean },
 ): Promise<OfficialCarrierLabelResult> {
   const creds = parseDhlCreds(channel);
-  const mpShort = order.channelProvider === "n11" ? "N11" : "";
+  const mpShort =
+    order.channelProvider === "trendyol"
+      ? "TRND"
+      : order.channelProvider === "n11"
+        ? "N11"
+        : "";
   const mpSale =
-    order.channelProvider === "n11" &&
+    Boolean(mpShort) &&
     order.trackingNumber &&
     order.trackingNumber.toUpperCase() !== order.rawOrderCode.toUpperCase() &&
-    /^[A-Za-z0-9_-]{4,20}$/.test(order.trackingNumber)
+    /^[A-Za-z0-9_-]{4,24}$/.test(order.trackingNumber)
       ? order.trackingNumber
       : "";
+  if (mpShort && !mpSale) {
+    return {
+      ok: false,
+      carrier: "dhl",
+      reference: "",
+      barcode: "",
+      zplSize: "4x4",
+      zplRotation: 270,
+      error: `${mpShort} kampanya / kargo takip kodu henüz oluşmadığı için DHL etiketi alınamadı.`,
+    };
+  }
   const rawRef = mpSale || order.rawOrderCode || order.orderCode;
   const reference = rawRef.toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 20);
   if (!reference) {
@@ -386,6 +470,30 @@ export async function fetchDhlMngOfficialLabel(
     // CBS lookup optional; fall back to plain cityName / districtName
   }
 
+  if (options?.readOnly) {
+    const queryPath = `/standardqueryapi/getorder/${encodeURIComponent(reference)}`;
+    const getOrderRes = await dhlRequest(creds, queryPath, "GET", jwt);
+    steps?.push({
+      title: "DHL Salt-Okunur Sipariş Sorgusu (GET /standardqueryapi/getorder)",
+      method: "GET",
+      url: `${DHL_API_BASE}${queryPath}`,
+      status: getOrderRes.status,
+      ok: getOrderRes.status === 200,
+      durationMs: getOrderRes.durationMs,
+      requestPreview: `referenceId=${reference}, cityCode=${cityCode}, districtCode=${districtCode}${mpShort ? `, mp=${mpShort}` : ""}`,
+      responsePreview: getOrderRes.rawText.slice(0, 1200) || extractDhlError(getOrderRes.data, getOrderRes.status),
+    });
+    return {
+      ok: getOrderRes.status === 200,
+      carrier: "dhl",
+      reference,
+      barcode: reference,
+      zplSize: "4x4",
+      zplRotation: 270,
+      ...(getOrderRes.status === 200 ? {} : { error: "Salt-okunur sorguda mevcut DHL kaydı bulunamadı (yeni gönderi açılmadı)." }),
+    };
+  }
+
   const isMarketplace =
     order.channelProvider === "trendyol" ||
     order.channelProvider === "hepsiburada" ||
@@ -436,7 +544,10 @@ export async function fetchDhlMngOfficialLabel(
   };
 
   const createRes = await dhlRequest(creds, "/standardcmdapi/createOrder", "POST", jwt, orderPayload);
-  const createErrText = extractDhlError(createRes.data, createRes.status);
+  if (createRes.status === 401) {
+    dhlJwtCache.delete(dhlJwtCacheKey(creds));
+  }
+  const createErrText = extractDhlError(createRes.data, createRes.status, createRes.rawText);
   const alreadyExists = /\b3002\b|zaten\s+var|zaten\s+mevcut|duplicate|already\s+exists|daha\s+[oö]nce\s+kay[iı]tl[iı]/i.test(
     createErrText,
   );
@@ -460,6 +571,17 @@ export async function fetchDhlMngOfficialLabel(
       zplSize: "4x4",
       zplRotation: 270,
       error: `DHL sipariş kaydı açılamadı: ${createErrText}`,
+    };
+  }
+
+  if (options?.preRegisterOnly) {
+    return {
+      ok: true,
+      carrier: "dhl",
+      reference,
+      barcode: reference,
+      zplSize: "4x4",
+      zplRotation: 270,
     };
   }
 
@@ -525,10 +647,10 @@ export async function fetchDhlMngOfficialLabel(
 
   let parsed = parseBc(bcRes);
 
-  // N11 order stuck with isVerifiedOnMarketPlace=-1 -> cancel and re-create once
+  // Marketplace (N11/TRND) order stuck with isVerifiedOnMarketPlace=-1 -> cancel and re-create once
   if (
     ((bcRes.status !== 200 && bcRes.status !== 201) || !parsed.zpl) &&
-    mpShort === "N11" &&
+    (mpShort === "N11" || mpShort === "TRND") &&
     /20001|PLATFORM\s+SATI[SŞ]\s+KODU|UYGUN\s+STATUDE\s+DEGIL/i.test(extractDhlError(bcRes.data, bcRes.status))
   ) {
     const qRes = await dhlRequest(creds, `/standardqueryapi/getorder/${encodeURIComponent(reference)}`, "GET", jwt);
@@ -599,11 +721,26 @@ export async function fetchDhlMngOfficialLabel(
 
 // ---------- HEPSIJET OFFICIAL ZPL ----------
 
+function resolveSafeHepsijetBaseUrl(raw?: string): string {
+  const trimmed = (raw || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return DEFAULT_HEPSIJET_BASE;
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol === "https:" && (host === "hepsijet.com" || host.endsWith(".hepsijet.com"))) {
+      return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+    }
+  } catch {
+    // fall back to official base URL
+  }
+  return DEFAULT_HEPSIJET_BASE;
+}
+
 function parseHepsijetCreds(channel: ResolvedChannelConfig) {
   const c = channel.credentials;
-  const baseUrl = (c.apiBaseUrl || DEFAULT_HEPSIJET_BASE).trim().replace(/\/+$/, "");
   return {
-    baseUrl: /^https?:\/\//i.test(baseUrl) ? baseUrl : `https://${baseUrl}`,
+    baseUrl: resolveSafeHepsijetBaseUrl(c.apiBaseUrl),
     username: (c.username || "").trim(),
     password: (c.password || "").trim(),
     companyName: (c.companyName || "").trim(),
@@ -783,6 +920,7 @@ export async function fetchHepsijetOfficialLabel(
   channel: ResolvedChannelConfig,
   order: AdapterOrderRecord,
   steps?: CargoQueryStep[],
+  options?: { readonly readOnly?: boolean },
 ): Promise<OfficialCarrierLabelResult> {
   const creds = parseHepsijetCreds(channel);
   const primaryRef = cleanText(order.trackingNumber || order.rawOrderCode || order.orderCode, 40);
@@ -841,6 +979,18 @@ export async function fetchHepsijetOfficialLabel(
         zplRotation: 270,
       };
     }
+  }
+
+  if (options?.readOnly) {
+    return {
+      ok: false,
+      carrier: "hepsijet",
+      reference: primaryRef,
+      barcode: primaryRef,
+      zplSize: "4x3.1",
+      zplRotation: 270,
+      error: "Salt-okunur sorguda mevcut HepsiJet ZPL bulunamadı (yeni gönderi açılmadı).",
+    };
   }
 
   // 2. If sender depot config exists on channel, create shipment via sendDeliveryOrderEnhanced

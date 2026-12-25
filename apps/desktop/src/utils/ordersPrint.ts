@@ -148,7 +148,7 @@ export async function printCargoLabel100x150(
     transform: translate(${offsetXMm}mm, ${offsetYMm}mm) scale(${scalePct / 100});
     transform-origin: top left;
   }
-  .label-img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .label-img { width: 100%; height: 100%; object-fit: contain; display: block; image-rendering: -webkit-optimize-contrast; image-rendering: crisp-edges; }
   .fb-card { border: 1.5px solid #000; border-radius: 2mm; padding: 3mm; height: 144mm; display: flex; flex-direction: column; gap: 2.5mm; }
   .fb-head { display: flex; justify-content: space-between; align-items: center; border-bottom: 1.5px solid #000; padding-bottom: 2mm; }
   .fb-carrier { font-size: 16pt; font-weight: 800; }

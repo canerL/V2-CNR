@@ -1617,7 +1617,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         .bind(tenantId, body.connectionId, body.groupKey)
         .first<{ total_stock: number | null; list_m: number | null; sale_m: number | null; vat_bps: number | null }>();
       if (erpAgg) {
-        const vatDiv = 1 + ((erpAgg.vat_bps && erpAgg.vat_bps > 0 ? erpAgg.vat_bps : 1000) / 10000);
+        const vatDiv = 1 + ((erpAgg.vat_bps !== null && erpAgg.vat_bps !== undefined && erpAgg.vat_bps >= 0 ? erpAgg.vat_bps : 1000) / 10000);
         patchAttrs.stock = Number(erpAgg.total_stock ?? 0);
         if (erpAgg.list_m && erpAgg.list_m > 0) patchAttrs.price = Number(((erpAgg.list_m / 100) / vatDiv).toFixed(4));
         if (erpAgg.sale_m && erpAgg.sale_m > 0) patchAttrs.discountPrice = Number(((erpAgg.sale_m / 100) / vatDiv).toFixed(4));
@@ -1679,7 +1679,11 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         for (const lv of liveVariants) {
           const sku = skuByBarcode.get(lv.barcode.trim()) ?? skuByBarcode.get(lv.code.trim());
           if (!sku) continue;
-          const vatDiv = 1 + ((sku.vat_rate_bps > 0 ? sku.vat_rate_bps : 1000) / 10000);
+          const vatRateBps =
+            typeof sku.vat_rate_bps === "number" && sku.vat_rate_bps >= 0
+              ? sku.vat_rate_bps
+              : 1000;
+          const vatDiv = 1 + vatRateBps / 10000;
           const listTl = sku.site_list_minor > 0 ? Number(((sku.site_list_minor / 100) / vatDiv).toFixed(4)) : 0;
           const saleTl = sku.site_sale_minor > 0 ? Number(((sku.site_sale_minor / 100) / vatDiv).toFixed(4)) : 0;
           const vAttrs: Record<string, unknown> = { stock: Math.max(0, Math.round(sku.stock_quantity)) };

@@ -26,6 +26,7 @@ export interface RawErpProductRow {
   readonly sizeCode: string;
   readonly sizeName: string;
   readonly stockQuantity: number;
+  readonly hasStockField: boolean;
   readonly vatRatePercent: number | null;
   readonly lastMovementAt: string | null;
   readonly fields: Readonly<Record<string, string>>;
@@ -365,7 +366,9 @@ function normalizeRecord(record: Readonly<Record<string, string>>): RawErpProduc
   const rawStock = pickField(record, ["Miktar", "Mevcut", "Stok", "StokMiktari", "Bakiye"]);
   const rawVat = pickField(record, ["KdvOran", "KdvOrani", "KDV", "Kdv"]);
 
-  const stockFloat = parseTurkishNumber(rawStock);
+  const rawStockTrimmed = rawStock.trim();
+  const hasStockField = rawStockTrimmed !== "" && /[0-9]/.test(rawStockTrimmed);
+  const stockFloat = hasStockField ? parseTurkishNumber(rawStockTrimmed) : 0;
   const stockQuantity = Math.max(0, Math.floor(stockFloat));
   const vatRatePercent = rawVat ? parseTurkishNumber(rawVat) : null;
   const lastMovementAt = extractMovementDateFromRecord(record);
@@ -379,6 +382,7 @@ function normalizeRecord(record: Readonly<Record<string, string>>): RawErpProduc
     sizeCode,
     sizeName,
     stockQuantity,
+    hasStockField,
     vatRatePercent,
     lastMovementAt,
     fields: record,
@@ -427,6 +431,10 @@ export async function invokeKorgunOperation(
     const faultMatch = /<faultstring[^>]*>([\s\S]*?)<\/faultstring>/i.exec(xmlText);
     const faultMsg = faultMatch?.[1] ? unescapeXml(faultMatch[1]).trim() : "SOAP Fault yanıtı alındı.";
     throw new Error(`ERP SOAP Hatası: ${faultMsg}`);
+  }
+  if (!/<(?:[a-z0-9_-]+:)?Envelope\b/i.test(xmlText)) {
+    const preview = xmlText.replace(/\s+/g, " ").trim().slice(0, 120);
+    throw new Error(`Geçersiz ERP SOAP yanıtı alındı (Envelope eksik): ${preview || "boş yanıt"}`);
   }
 
   const rawRows = parseXmlRows(xmlText);
@@ -882,6 +890,30 @@ export async function fetchKorgunInventory(
   }
 
   const opParams = paramMap[config.stockOperation] ?? [];
+function isMeaningfulFieldValue(val: string | undefined): boolean {
+  if (typeof val !== "string") return false;
+  const trimmed = val.trim();
+  if (trimmed === "") return false;
+  const normalizedNum = Number(trimmed.replace(",", "."));
+  if (Number.isFinite(normalizedNum) && normalizedNum === 0) return false;
+  return true;
+}
+
+function mergeNonEmptyFields(
+  existing: Record<string, string>,
+  incoming: Record<string, string>,
+): Record<string, string> {
+  const merged: Record<string, string> = { ...existing };
+  for (const [key, val] of Object.entries(incoming)) {
+    if (!(key in merged)) {
+      merged[key] = val;
+    } else if (!isMeaningfulFieldValue(merged[key]) && isMeaningfulFieldValue(val)) {
+      merged[key] = val;
+    }
+  }
+  return merged;
+}
+
   const locations = config.locations.length > 0 ? config.locations : [""];
 
   // Aggregate by barcode across locations (sum stock, keep latest non-zero prices & latest movement date)
@@ -909,10 +941,12 @@ export async function fetchKorgunInventory(
           colorName: existing.colorName || row.colorName,
           sizeCode: existing.sizeCode || row.sizeCode,
           sizeName: existing.sizeName || row.sizeName,
-          stockQuantity: existing.stockQuantity + row.stockQuantity,
+          stockQuantity:
+            (existing.hasStockField ? existing.stockQuantity : 0) + (row.hasStockField ? row.stockQuantity : 0),
+          hasStockField: existing.hasStockField || row.hasStockField,
           vatRatePercent: existing.vatRatePercent ?? row.vatRatePercent,
           lastMovementAt: pickLaterDate(existing.lastMovementAt, row.lastMovementAt),
-          fields: { ...existing.fields, ...row.fields },
+          fields: mergeNonEmptyFields(existing.fields, row.fields),
         });
       }
     }

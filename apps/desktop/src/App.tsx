@@ -98,15 +98,6 @@ declare global {
         readonly printer?: string;
         readonly error?: string;
       }>;
-      renderZplPng?(
-        zpl: string,
-        size?: string,
-        rotation?: number,
-      ): Promise<{
-        readonly ok: boolean;
-        readonly dataUrl?: string;
-        readonly error?: string;
-      }>;
       getUpdateStatus?(): Promise<UpdateState>;
       onUpdateStatus(cb: (payload: UpdateState) => void): () => void;
     };
@@ -1159,6 +1150,8 @@ export function App() {
               isSuperAdmin={currentUser.role === "super_admin"}
               gatewayUrl={gatewayUrl}
               gatewayStatus={gatewayStatus}
+              sessionToken={sessionToken}
+              isLiveMode={isLiveMode}
               onGatewayUrlChange={setGatewayUrl}
               onCheckGateway={checkGateway}
               tenants={tenants}

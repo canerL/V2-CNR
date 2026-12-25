@@ -545,8 +545,13 @@ async function handleProvision() {
       console.log(`   Olusturuldu: ${databaseName} (${databaseId})`);
     }
 
-    const encryptionKey = randomBase64Url(32);
-    const jwtSecret = randomBase64Url(48);
+    const encryptionKey = existedBefore ? "" : randomBase64Url(32);
+    const jwtSecret = existedBefore ? "" : randomBase64Url(48);
+    if (existedBefore) {
+      console.log(
+        "   [KORUMA] Mevcut D1 veritabani tespit edildi — mevcut ENCRYPTION_KEY ve JWT_SECRET uzerine YAZILMAYACAK.",
+      );
+    }
     const target = {
       id: slugifyId(label),
       label,
@@ -556,6 +561,7 @@ async function handleProvision() {
       databaseId,
       encryptionKey,
       jwtSecret,
+      preserveEnvironment: existedBefore,
       appliedMigrations: [],
       deployedWorkers: [],
       gatewayUrl: "",
@@ -593,7 +599,16 @@ async function handleProvision() {
     const store = loadTargetsFile();
     const existingIdx = store.targets.findIndex((t) => t.accountId === accountId || t.id === target.id);
     if (existingIdx >= 0) {
-      store.targets[existingIdx] = target;
+      const prev = store.targets[existingIdx];
+      store.targets[existingIdx] = {
+        ...target,
+        encryptionKey: target.encryptionKey || prev.encryptionKey || "",
+        jwtSecret: target.jwtSecret || prev.jwtSecret || "",
+        appliedMigrations: Array.from(
+          new Set([...(Array.isArray(prev.appliedMigrations) ? prev.appliedMigrations : []), ...target.appliedMigrations]),
+        ),
+        createdAt: prev.createdAt || target.createdAt,
+      };
     } else {
       store.targets.push(target);
     }

@@ -2003,6 +2003,33 @@ textarea {
   opacity: 0.92;
 }
 
+.orders-barcode-btn-pending {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+}
+
+.orders-barcode-btn-pending:hover {
+  background: rgba(245, 158, 11, 0.24);
+  color: #92400e;
+}
+
+[data-theme="dark"] .orders-barcode-btn-pending {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
+
+[data-theme="dark"] .orders-barcode-btn-pending:hover {
+  background: rgba(245, 158, 11, 0.3);
+  border-color: #fcd34d;
+  color: #fef3c7;
+}
+
+.orders-barcode-spinner {
+  animation: spin 0.9s linear infinite;
+}
+
 .orders-printed-tick-wrap {
   position: relative;
   display: inline-flex;

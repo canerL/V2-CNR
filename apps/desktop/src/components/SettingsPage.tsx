@@ -12,11 +12,20 @@ import {
   type NotificationThemeStyle,
 } from "../utils/notificationPrefs";
 import {
+  DEFAULT_ZPL_QUALITY,
   loadPrinterPreferences,
   savePrinterPreferences,
   type PicklistPaperMode,
   type PrinterPreferences,
+  type ZplPrintQualitySettings,
+  type ZplRenderScale,
 } from "../utils/printerPrefs";
+import { clearZplRenderCache } from "../utils/zplRenderer";
+import {
+  apiOrdersGetN11AutoApprove,
+  apiOrdersSetN11AutoApprove,
+  type N11AutoApproveSetting,
+} from "../utils/api";
 
 interface SystemPrinterOption {
   readonly name: string;
@@ -28,6 +37,8 @@ interface SettingsPageProps {
   readonly isSuperAdmin: boolean;
   readonly gatewayUrl: string;
   readonly gatewayStatus: GatewayStatus;
+  readonly sessionToken: string | null;
+  readonly isLiveMode: boolean;
   readonly onGatewayUrlChange: (url: string) => void;
   readonly onCheckGateway: () => Promise<void>;
   readonly tenants: readonly TenantProfile[];
@@ -41,6 +52,8 @@ export function SettingsPage({
   isSuperAdmin,
   gatewayUrl,
   gatewayStatus,
+  sessionToken,
+  isLiveMode,
   onGatewayUrlChange,
   onCheckGateway,
   tenants,
@@ -56,6 +69,52 @@ export function SettingsPage({
   const [printerSavedMsg, setPrinterSavedMsg] = useState<string | null>(null);
   const [notifPrefs, setNotifPrefs] = useState<DesktopNotificationPreferences>(() => loadNotificationPreferences());
   const [notifSavedMsg, setNotifSavedMsg] = useState<string | null>(null);
+  const [n11AutoApprove, setN11AutoApprove] = useState<N11AutoApproveSetting | null>(null);
+  const [n11AutoLoading, setN11AutoLoading] = useState<boolean>(false);
+  const [n11AutoSaving, setN11AutoSaving] = useState<boolean>(false);
+  const [n11AutoMsg, setN11AutoMsg] = useState<string | null>(null);
+  const [n11AutoErr, setN11AutoErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isLiveMode || !sessionToken) return;
+    let cancelled = false;
+    setN11AutoLoading(true);
+    setN11AutoErr(null);
+    void apiOrdersGetN11AutoApprove(gatewayUrl, sessionToken).then((res) => {
+      if (cancelled) return;
+      setN11AutoLoading(false);
+      if (res.ok && res.data) {
+        setN11AutoApprove(res.data);
+      } else {
+        setN11AutoErr(res.errorMessage ?? "N11 otomasyon ayarı okunamadı.");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [gatewayUrl, isLiveMode, sessionToken]);
+
+  async function handleToggleN11AutoApprove(nextEnabled: boolean): Promise<void> {
+    if (!isLiveMode || !sessionToken || n11AutoSaving) return;
+    setN11AutoSaving(true);
+    setN11AutoErr(null);
+    setN11AutoMsg(null);
+    try {
+      const res = await apiOrdersSetN11AutoApprove(gatewayUrl, sessionToken, nextEnabled);
+      if (res.ok && res.data) {
+        setN11AutoApprove(res.data);
+        setN11AutoMsg(
+          nextEnabled
+            ? "N11 hafta içi otomatik onaylama açıldı (Cumartesi–Pazar hariç)."
+            : "N11 otomatik onaylama kapatıldı.",
+        );
+      } else {
+        setN11AutoErr(res.errorMessage ?? "Ayar kaydedilemedi.");
+      }
+    } finally {
+      setN11AutoSaving(false);
+    }
+  }
 
   const refreshPrinters = useCallback(async (): Promise<void> => {
     if (!window.desktopBridge?.listPrinters) return;
@@ -80,6 +139,17 @@ export function SettingsPage({
     savePrinterPreferences(next);
     setPrinterSavedMsg("Yazıcı tercihi bu bilgisayar için kaydedildi.");
     window.setTimeout(() => setPrinterSavedMsg(null), 2500);
+  }
+
+  function updateZplQuality(patch: Partial<ZplPrintQualitySettings>): void {
+    const nextQuality: ZplPrintQualitySettings = { ...printerPrefs.zplQuality, ...patch };
+    clearZplRenderCache();
+    updatePrinterPrefs({ zplQuality: nextQuality });
+  }
+
+  function resetZplQuality(): void {
+    clearZplRenderCache();
+    updatePrinterPrefs({ zplQuality: DEFAULT_ZPL_QUALITY });
   }
 
   function updateNotifPrefs(patch: Partial<DesktopNotificationPreferences>): void {
@@ -180,9 +250,177 @@ export function SettingsPage({
             </select>
           </label>
         </div>
+
+        <div
+          style={{
+            marginTop: "18px",
+            paddingTop: "16px",
+            borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+          }}
+        >
+          <div className="section-header" style={{ marginBottom: "8px" }}>
+            <h3 style={{ margin: 0, fontSize: "14px", fontWeight: 700 }}>
+              Termal Barkod Çizim &amp; Kalite Ayarları (ZPL)
+            </h3>
+            <button type="button" className="btn btn-secondary" onClick={resetZplQuality}>
+              Varsayılana Sıfırla
+            </button>
+          </div>
+          <p style={{ margin: "0 0 12px", fontSize: "12px", color: "var(--text-secondary)" }}>
+            Değişiklikler anında kaydedilir; Siparişler ekranında barkodu tekrar açıp yazdırarak termal
+            yazıcın için en net ayarı test edebilirsin.
+          </p>
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "18px", marginBottom: "14px" }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer", fontSize: "13px" }}>
+              <input
+                type="checkbox"
+                checked={printerPrefs.zplQuality.autoCrop}
+                onChange={(e) => updateZplQuality({ autoCrop: e.target.checked })}
+              />
+              <span>Otomatik boşluk kırpma (etiketi büyüt)</span>
+            </label>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer", fontSize: "13px" }}>
+              <input
+                type="checkbox"
+                checked={printerPrefs.zplQuality.monochrome1Bit}
+                onChange={(e) => updateZplQuality({ monochrome1Bit: e.target.checked })}
+              />
+              <span>1-bit termal keskinleştirme (sıfır gri)</span>
+            </label>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer", fontSize: "13px" }}>
+              <input
+                type="checkbox"
+                checked={printerPrefs.zplQuality.boldText}
+                onChange={(e) => updateZplQuality({ boldText: e.target.checked })}
+              />
+              <span>Küçük yazıları kalın (Bold) bas</span>
+            </label>
+          </div>
+
+          <div className="orders-form-grid">
+            <label>
+              <span>Koyuluk / Siyah Eşiği ({printerPrefs.zplQuality.darknessThreshold})</span>
+              <input
+                type="range"
+                min={120}
+                max={235}
+                step={5}
+                disabled={!printerPrefs.zplQuality.monochrome1Bit}
+                value={printerPrefs.zplQuality.darknessThreshold}
+                onChange={(e) => updateZplQuality({ darknessThreshold: Number(e.target.value) })}
+              />
+            </label>
+
+            <label>
+              <span>Yazı Boyutu (%{printerPrefs.zplQuality.fontScalePct})</span>
+              <input
+                type="range"
+                min={80}
+                max={120}
+                step={2}
+                value={printerPrefs.zplQuality.fontScalePct}
+                onChange={(e) => updateZplQuality({ fontScalePct: Number(e.target.value) })}
+              />
+            </label>
+
+            <label>
+              <span>Yazı Yatay Genişliği (%{printerPrefs.zplQuality.fontWidthPct})</span>
+              <input
+                type="range"
+                min={50}
+                max={85}
+                step={2}
+                value={printerPrefs.zplQuality.fontWidthPct}
+                onChange={(e) => updateZplQuality({ fontWidthPct: Number(e.target.value) })}
+              />
+            </label>
+
+            <label>
+              <span>Kenar Boşluğu / Quiet Zone ({printerPrefs.zplQuality.quietZoneDots} dot)</span>
+              <input
+                type="range"
+                min={6}
+                max={32}
+                step={2}
+                disabled={!printerPrefs.zplQuality.autoCrop}
+                value={printerPrefs.zplQuality.quietZoneDots}
+                onChange={(e) => updateZplQuality({ quietZoneDots: Number(e.target.value) })}
+              />
+            </label>
+
+            <label>
+              <span>Çizim Çözünürlüğü</span>
+              <select
+                className="input"
+                value={printerPrefs.zplQuality.renderScale}
+                onChange={(e) => updateZplQuality({ renderScale: Number(e.target.value) as ZplRenderScale })}
+              >
+                <option value={2}>2x (~406 DPI — Hızlı)</option>
+                <option value={3}>3x (~609 DPI — Önerilen)</option>
+                <option value={4}>4x (~812 DPI — Maksimum Keskinlik)</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
         {printerSavedMsg && (
           <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#4ade80" }}>
             ✓ {printerSavedMsg}
+          </p>
+        )}
+      </section>
+
+      <section className="card">
+        <div className="section-header">
+          <h2 className="section-title">Pazaryeri Sipariş Otomasyonu (N11)</h2>
+          <span className="badge">
+            {n11AutoApprove
+              ? n11AutoApprove.isWeekdayNow
+                ? "Hafta İçi (Aktif Gün)"
+                : "Hafta Sonu (Duraklatıldı)"
+              : "Cumartesi & Pazar Hariç"}
+          </span>
+        </div>
+        <p style={{ margin: "0 0 12px", fontSize: "13px", color: "var(--text-secondary)" }}>
+          N11&apos;den yeni düşen (<code>Created</code>) siparişleri hafta içi (Pazartesi–Cuma, İstanbul saati)
+          otomatik olarak <code>Picking</code> (Onaylandı) durumuna geçirir. Böylece N11 DHL barkodlarında
+          <code> 20107 </code> doğrulama hatası alınmaz. Cumartesi ve Pazar günleri siparişlere dokunulmaz.
+        </p>
+        {!isLiveMode || !sessionToken ? (
+          <p style={{ margin: 0, fontSize: "12.5px", color: "var(--text-secondary)" }}>
+            Bu ayar canlı Cloudflare Gateway oturumu açıkken yönetilir.
+          </p>
+        ) : (
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "10px",
+              cursor: n11AutoLoading || n11AutoSaving ? "wait" : "pointer",
+              fontSize: "13.5px",
+              fontWeight: 600,
+            }}
+          >
+            <input
+              type="checkbox"
+              disabled={n11AutoLoading || n11AutoSaving}
+              checked={n11AutoApprove?.enabled ?? true}
+              onChange={(e) => void handleToggleN11AutoApprove(e.target.checked)}
+            />
+            <span>
+              N11 yeni siparişlerini hafta içi otomatik onayla (Cumartesi &amp; Pazar hariç)
+            </span>
+          </label>
+        )}
+        {n11AutoMsg && (
+          <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#4ade80" }}>
+            ✓ {n11AutoMsg}
+          </p>
+        )}
+        {n11AutoErr && (
+          <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#f87171" }}>
+            {n11AutoErr}
           </p>
         )}
       </section>

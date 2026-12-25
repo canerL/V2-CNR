@@ -16,11 +16,6 @@ export interface PrintLabelResult {
   readonly error?: string;
 }
 
-export interface RenderZplPngResult {
-  readonly ok: boolean;
-  readonly dataUrl?: string;
-  readonly error?: string;
-}
 
 export interface SystemPrinterInfo {
   readonly name: string;
@@ -91,8 +86,6 @@ const desktopBridge = {
       ...(opts?.deviceName ? { deviceName: opts.deviceName } : {}),
       ...(opts?.paperMode ? { paperMode: opts.paperMode } : {}),
     }),
-  renderZplPng: (zpl: string, size?: string, rotation?: number): Promise<RenderZplPngResult> =>
-    ipcRenderer.invoke("zpl:renderPng", { zpl, size, rotation }),
   onUpdateStatus: (callback: (payload: UpdateStatusPayload) => void): (() => void) => {
     const listener = (_event: Electron.IpcRendererEvent, payload: UpdateStatusPayload) => {
       callback(payload);

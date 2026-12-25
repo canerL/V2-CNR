@@ -243,8 +243,11 @@ export async function runErpConnectionSync(
           ? Math.round(row.vatRatePercent * 100)
           : (prev?.vat_rate_bps ?? config.defaultVatRateBps);
 
+      const effectiveStockQuantity = row.hasStockField ? row.stockQuantity : (prev?.stock_quantity ?? 0);
+
       const hashInput = [
-        row.stockQuantity,
+        row.productName,
+        effectiveStockQuantity,
         siteListMinor,
         siteSaleMinor,
         marketplaceListMinor,
@@ -254,11 +257,9 @@ export async function runErpConnectionSync(
       ].join("|");
       const payloadHash = await sha256Hex(hashInput);
       // When stock increases, clear cached stock-in date so the next open fetches the exact Alış İrsaliye Dahili date from ERP
-      const stockIncreased = prev !== undefined && row.stockQuantity > prev.stock_quantity;
-      const hasStockInCache =
-        !stockIncreased && prev?.last_movement_source === "erp_stock_in_v2" && Boolean(prev.last_movement_at);
-      const effectiveLastMovementAt = hasStockInCache ? prev!.last_movement_at : null;
-      const effectiveLastMovementSource = hasStockInCache ? "erp_stock_in_v2" : null;
+      const stockIncreased = prev !== undefined && effectiveStockQuantity > prev.stock_quantity;
+      const effectiveLastMovementAt = stockIncreased ? null : (prev?.last_movement_at ?? null);
+      const effectiveLastMovementSource = stockIncreased ? null : (prev?.last_movement_source ?? null);
 
       if (!prev || prev.payload_hash !== payloadHash) {
         changedRows += 1;
@@ -291,8 +292,8 @@ export async function runErpConnectionSync(
                  payload_hash = excluded.payload_hash,
                  is_active = 1,
                  last_synced_at = excluded.last_synced_at,
-                 last_movement_at = COALESCE(excluded.last_movement_at, erp_sku_state.last_movement_at),
-                 last_movement_source = COALESCE(excluded.last_movement_source, erp_sku_state.last_movement_source),
+                 last_movement_at = excluded.last_movement_at,
+                 last_movement_source = excluded.last_movement_source,
                  updated_at = excluded.updated_at`,
             )
             .bind(
@@ -305,7 +306,7 @@ export async function runErpConnectionSync(
               row.colorName,
               row.sizeCode,
               row.sizeName,
-              row.stockQuantity,
+              effectiveStockQuantity,
               siteListMinor,
               siteSaleMinor,
               marketplaceListMinor,
@@ -336,7 +337,7 @@ export async function runErpConnectionSync(
               prev ? "sku_updated" : "sku_created",
               JSON.stringify({
                 barcode: row.barcode,
-                stockQuantity: row.stockQuantity,
+                stockQuantity: effectiveStockQuantity,
                 siteListMinor,
                 siteSaleMinor,
                 marketplaceListMinor,
@@ -352,11 +353,12 @@ export async function runErpConnectionSync(
       }
     }
 
-    // Zero-stock protection guard: only zero out missing SKUs when catalog count meets minimum threshold
+    // Zero-stock protection guard: only zero out missing SKUs when catalog count meets minimum threshold (at least 1)
     let zeroedRows = 0;
     let guardNote = "";
+    const effectiveMinCatalog = Math.max(1, config.zeroStockMinCatalogCount);
 
-    if (fetched.rows.length >= config.zeroStockMinCatalogCount) {
+    if (fetched.rows.length >= effectiveMinCatalog) {
       for (const [barcode, prev] of existingMap.entries()) {
         if (!seenBarcodes.has(barcode) && prev.stock_quantity > 0) {
           zeroedRows += 1;
@@ -401,8 +403,8 @@ export async function runErpConnectionSync(
           );
         }
       }
-    } else if (existingMap.size > 0 && config.zeroStockMinCatalogCount > 0) {
-      guardNote = ` (Sıfır stok koruması devrede: gelen ${fetched.rows.length} satır < eşik ${config.zeroStockMinCatalogCount})`;
+    } else if (existingMap.size > 0 && effectiveMinCatalog > 0) {
+      guardNote = ` (Sıfır stok koruması devrede: gelen ${fetched.rows.length} satır < eşik ${effectiveMinCatalog})`;
     }
 
     await runBatchedStatements(db, writeStatements, 50);

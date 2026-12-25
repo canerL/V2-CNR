@@ -105,6 +105,19 @@ export async function ensureOrdersHubSchema(db: D1Database): Promise<void> {
        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
        PRIMARY KEY (tenant_id, lookup_key)
      )`,
+    `CREATE TABLE IF NOT EXISTS orders_dhl_prereg (
+       tenant_id TEXT NOT NULL,
+       order_code TEXT NOT NULL,
+       registered_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+       PRIMARY KEY (tenant_id, order_code)
+     )`,
+    `CREATE TABLE IF NOT EXISTS orders_hub_settings (
+       tenant_id TEXT NOT NULL,
+       setting_key TEXT NOT NULL,
+       setting_value TEXT NOT NULL,
+       updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+       PRIMARY KEY (tenant_id, setting_key)
+     )`,
     `CREATE INDEX IF NOT EXISTS idx_orders_packing_tenant_packed ON orders_packing (tenant_id, packed_at DESC)`,
     `CREATE INDEX IF NOT EXISTS idx_orders_scan_errors_tenant_created ON orders_scan_errors (tenant_id, created_at DESC)`,
     `CREATE INDEX IF NOT EXISTS idx_orders_cancellations_tenant_detected ON orders_cancellations (tenant_id, detected_at DESC)`,

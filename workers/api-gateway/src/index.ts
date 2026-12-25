@@ -272,10 +272,12 @@ async function requireAuth(
   }
 
   const tokenHash = await sha256Hex(rawToken);
+  let liveSession: SessionClaims = parsed.data;
   if (c.env.DB) {
     await ensureSaasPlatformSchema(c.env.DB);
     const sessionRow = await c.env.DB.prepare(
-      `SELECT s.revoked_at, u.is_active, u.is_platform_admin, t.status AS tenant_status, t.license_expires_at
+      `SELECT s.revoked_at, u.id AS user_id, u.role, u.is_active, u.is_platform_admin,
+              t.status AS tenant_status, t.license_expires_at, t.enabled_modules_json
        FROM auth_sessions s
        INNER JOIN users u ON u.id = s.user_id AND u.tenant_id = s.tenant_id
        INNER JOIN tenants t ON t.id = u.tenant_id
@@ -284,10 +286,13 @@ async function requireAuth(
       .bind(tokenHash, parsed.data.tenantId)
       .first<{
         revoked_at: string | null;
+        user_id: string;
+        role: SessionClaims["role"];
         is_active: number;
         is_platform_admin: number;
         tenant_status: string;
         license_expires_at: string | null;
+        enabled_modules_json: string | null;
       }>();
 
     if (!sessionRow || sessionRow.revoked_at !== null || sessionRow.is_active !== 1) {
@@ -296,7 +301,8 @@ async function requireAuth(
         401,
       );
     }
-    if (sessionRow.is_platform_admin !== 1) {
+    const isPlatformAdmin = sessionRow.is_platform_admin === 1;
+    if (!isPlatformAdmin) {
       if (sessionRow.tenant_status !== "active") {
         return c.json(
           { ok: false, error: { code: "TENANT_SUSPENDED", message: "Firma hesabı askıya alınmış. Platform yöneticisiyle iletişime geçin.", retryable: false } },
@@ -310,9 +316,31 @@ async function requireAuth(
         );
       }
     }
+
+    const enabledModules = parseEnabledModules(sessionRow.enabled_modules_json);
+    let rawDepts: DepartmentCode[];
+    if (sessionRow.role === "super_admin") {
+      rawDepts = [...ALL_SUPER_ADMIN_DEPARTMENTS];
+    } else {
+      const permRows = await c.env.DB.prepare(
+        `SELECT department_code FROM user_department_permissions WHERE tenant_id = ? AND user_id = ?`,
+      )
+        .bind(parsed.data.tenantId, sessionRow.user_id)
+        .all<{ department_code: DepartmentCode }>();
+      rawDepts = permRows.results.map((r) => r.department_code);
+    }
+    const effectiveDepartments = isPlatformAdmin
+      ? rawDepts
+      : rawDepts.filter((d) => enabledModules.includes(d));
+    liveSession = {
+      ...parsed.data,
+      role: sessionRow.role,
+      isPlatformAdmin,
+      departments: effectiveDepartments.length > 0 ? effectiveDepartments : ["overview"],
+    };
   }
 
-  c.set("session", parsed.data);
+  c.set("session", liveSession);
   c.set("tokenHash", tokenHash);
   await next();
 }

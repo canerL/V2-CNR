@@ -16,6 +16,7 @@ import type {
   ErpSyncErrorRow,
   ErpSyncLogRow,
   FetchLastMovementsInput,
+  MarketplaceToggleActiveResponse,
   OutboxClearResult,
   OutboxDrainResult,
   SaveCatalogCategoryInput,
@@ -940,6 +941,27 @@ export async function apiConnectToggleStorefrontActive(
   );
 }
 
+export async function apiConnectToggleMarketplaceActive(
+  gatewayUrl: string,
+  token: string,
+  payload: {
+    readonly connectionId: string;
+    readonly groupKey: string;
+    readonly marketplaceActive: boolean;
+  },
+): Promise<ApiCallResult<MarketplaceToggleActiveResponse>> {
+  return requestGateway<MarketplaceToggleActiveResponse>(
+    gatewayUrl,
+    token,
+    "/api/v1/connect/marketplace/toggle-active",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    30000,
+  );
+}
+
 export async function apiPlatformListTenants(
   gatewayUrl: string,
   token: string,
@@ -989,6 +1011,33 @@ export async function apiOrdersListChannels(
   token: string,
 ): Promise<ApiCallResult<readonly OrderChannelConnectionSummary[]>> {
   return requestGateway<readonly OrderChannelConnectionSummary[]>(gatewayUrl, token, "/api/v1/orders/channels");
+}
+
+export interface N11AutoApproveSetting {
+  readonly enabled: boolean;
+  readonly excludeWeekends: boolean;
+  readonly isWeekdayNow: boolean;
+}
+
+export async function apiOrdersGetN11AutoApprove(
+  gatewayUrl: string,
+  token: string,
+): Promise<ApiCallResult<N11AutoApproveSetting>> {
+  return requestGateway<N11AutoApproveSetting>(gatewayUrl, token, "/api/v1/orders/settings/n11-auto-approve");
+}
+
+export async function apiOrdersSetN11AutoApprove(
+  gatewayUrl: string,
+  token: string,
+  enabled: boolean,
+): Promise<ApiCallResult<N11AutoApproveSetting>> {
+  return requestGateway<N11AutoApproveSetting>(
+    gatewayUrl,
+    token,
+    "/api/v1/orders/settings/n11-auto-approve",
+    { method: "PUT", body: JSON.stringify({ enabled }) },
+    15000,
+  );
 }
 
 export async function apiOrdersSaveChannel(

@@ -15,6 +15,7 @@ import {
   type ErpSkuStateRow,
   type ErpSyncErrorRow,
   type ErpSyncLogRow,
+  type MarketplaceToggleActiveResponse,
   type VariantLastMovementInfo,
 } from "@omni-commerce/shared-contracts";
 import { createMaskedLogger, decryptAesGcm, encryptAesGcm } from "@omni-commerce/core-security";
@@ -29,6 +30,11 @@ import {
   type ErpConnectionDbRow,
   type StoredConnectionConfig,
 } from "./delta-engine.js";
+import {
+  ensureMarketplaceActiveColumn,
+  pushMarketplaceActiveToggle,
+  type MarketplaceSkuInput,
+} from "./marketplace-sync.js";
 import { autoCreateMissingDraftProducts, clearPendingOutbox, drainOutboxToStorefronts } from "./outbox-drainer.js";
 import { storefrontRoutes } from "./storefront-routes.js";
 import { tsoftV1FetchSubProductMovements } from "./tsoft-v1.js";
@@ -816,6 +822,7 @@ app.get("/internal/models", async (c) => {
       customTitle: string;
       isPublished: boolean;
       dealerActive: boolean;
+      marketplaceActive: boolean | null;
       images: readonly CatalogImageItem[];
       categoryIds: readonly string[];
       primaryCategoryId: string;
@@ -828,6 +835,7 @@ app.get("/internal/models", async (c) => {
   let allModels: ErpGroupedModelRow[] = [];
 
   try {
+    await ensureMarketplaceActiveColumn(c.env.DB);
     const [catRows, overrideRows] = await Promise.all([
       c.env.DB.prepare(
         `SELECT category_id, name FROM catalog_categories WHERE tenant_id = ? AND connection_id = ?`,
@@ -845,6 +853,7 @@ app.get("/internal/models", async (c) => {
           custom_title: string;
           is_published: number;
           dealer_active: number;
+          marketplace_active?: number | null;
           dealer_price_minor?: number;
           images_json: string;
           category_ids_json: string;
@@ -876,6 +885,8 @@ app.get("/internal/models", async (c) => {
         customTitle: ov.custom_title,
         isPublished: ov.is_published === 1,
         dealerActive: ov.dealer_active === 1,
+        marketplaceActive:
+          ov.marketplace_active === 1 ? true : ov.marketplace_active === 0 ? false : null,
         images,
         categoryIds,
         primaryCategoryId: ov.primary_category_id,
@@ -922,6 +933,10 @@ app.get("/internal/models", async (c) => {
         ...(coverImg?.url ? { coverImageUrl: coverImg.url } : {}),
         isPublished: ov ? ov.isPublished : g.totalStock > 0,
         dealerActive: g.dealerMinor > 0 ? (ov ? ov.dealerActive : false) : false,
+        marketplaceActive:
+          ov && ov.marketplaceActive !== null
+            ? ov.marketplaceActive
+            : g.totalStock > 0 && g.marketplaceSaleMinor > 0,
         ...(primaryCatName ? { primaryCategoryName: primaryCatName } : {}),
         categoryCount: ov?.categoryIds.length ?? 0,
         ...(ov?.externalProductId ? { externalProductId: ov.externalProductId } : {}),
@@ -958,6 +973,7 @@ app.get("/internal/models", async (c) => {
         imageCount: 0,
         isPublished: g.totalStock > 0,
         dealerActive: false,
+        marketplaceActive: g.totalStock > 0 && g.marketplaceSaleMinor > 0,
         categoryCount: 0,
       };
     });
@@ -2411,6 +2427,160 @@ app.get("/internal/barcode/:code", async (c) => {
   }));
 
   return c.json({ ok: true, data: { matches } });
+});
+
+/**
+ * Toggle active/passive status for a model+color group directly across connected marketplaces
+ * (Trendyol, Hepsiburada, N11) and persist the state in catalog_models.
+ */
+app.post("/internal/marketplace/toggle-active", async (c) => {
+  if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
+    return c.json(
+      { ok: false, error: { code: "CONFIG_ERROR", message: "DB veya şifreleme anahtarı eksik.", retryable: false } },
+      503,
+    );
+  }
+
+  const tenantId = c.get("tenantId");
+  const body = (await c.req.json().catch(() => null)) as {
+    connectionId?: string;
+    groupKey?: string;
+    marketplaceActive?: boolean;
+  } | null;
+
+  if (!body?.connectionId || !body.groupKey || typeof body.marketplaceActive !== "boolean") {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "INVALID_PAYLOAD",
+          message: "connectionId, groupKey ve marketplaceActive alanları gereklidir.",
+          retryable: false,
+        },
+      },
+      400,
+    );
+  }
+
+  await ensureMarketplaceActiveColumn(c.env.DB);
+
+  const skuRows = await c.env.DB.prepare(
+    `SELECT barcode, product_code, color_code, stock_quantity, marketplace_list_minor, marketplace_sale_minor
+     FROM erp_sku_state
+     WHERE tenant_id = ? AND connection_id = ?
+       AND (product_code || '::' || COALESCE(NULLIF(color_code, ''), NULLIF(color_name, ''), 'STD')) = ?`,
+  )
+    .bind(tenantId, body.connectionId, body.groupKey)
+    .all<{
+      barcode: string;
+      product_code: string;
+      color_code: string;
+      stock_quantity: number;
+      marketplace_list_minor: number;
+      marketplace_sale_minor: number;
+    }>();
+
+  if (skuRows.results.length === 0) {
+    return c.json(
+      { ok: false, error: { code: "NOT_FOUND", message: "Bu model + renk için ERP varyantı bulunamadı.", retryable: false } },
+      404,
+    );
+  }
+
+  const skus: MarketplaceSkuInput[] = skuRows.results.map((r) => ({
+    barcode: r.barcode,
+    stockQuantity: r.stock_quantity,
+    marketplaceListMinor: r.marketplace_list_minor,
+    marketplaceSaleMinor: r.marketplace_sale_minor,
+  }));
+
+  if (body.marketplaceActive && !skus.some((s) => s.marketplaceSaleMinor > 0)) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "ZERO_MARKETPLACE_PRICE",
+          message: "Pazaryeri satış fiyatı 0 TL olan ürün pazaryerlerinde aktif edilemez.",
+          retryable: false,
+        },
+      },
+      400,
+    );
+  }
+
+  const pushOutcome = await pushMarketplaceActiveToggle(
+    c.env.DB,
+    c.env.ENCRYPTION_KEY,
+    tenantId,
+    skus,
+    body.marketplaceActive,
+  );
+
+  if (pushOutcome.channelCount === 0) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "NO_MARKETPLACE_CHANNELS",
+          message: "Bağlı aktif pazaryeri kanalı (Trendyol, Hepsiburada, N11) bulunamadı. Önce Kanallar & Entegrasyonlar ekranından ekleyin.",
+          retryable: false,
+        },
+      },
+      400,
+    );
+  }
+
+  const succeeded = pushOutcome.results.filter((r) => r.ok);
+  const failed = pushOutcome.results.filter((r) => !r.ok);
+
+  if (succeeded.length === 0) {
+    const detail = failed.map((f) => `${f.label}: ${f.message}`).join(" | ");
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "MARKETPLACE_TOGGLE_FAILED",
+          message: `Pazaryeri güncellemesi başarısız oldu — ${detail}`,
+          retryable: true,
+        },
+      },
+      502,
+    );
+  }
+
+  const firstSku = skuRows.results[0];
+  const nowIso = new Date().toISOString();
+  await c.env.DB.prepare(
+    `INSERT INTO catalog_models (
+       tenant_id, connection_id, group_key, product_code, color_code, marketplace_active, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(tenant_id, connection_id, group_key) DO UPDATE SET
+       marketplace_active = excluded.marketplace_active,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(
+      tenantId,
+      body.connectionId,
+      body.groupKey,
+      firstSku?.product_code ?? "",
+      firstSku?.color_code ?? "",
+      body.marketplaceActive ? 1 : 0,
+      nowIso,
+    )
+    .run()
+    .catch(() => null);
+
+  const okSummary = succeeded.map((s) => `${s.label} (${s.message})`).join(", ");
+  const failSummary = failed.length > 0 ? ` · Hata: ${failed.map((f) => `${f.label}: ${f.message}`).join(", ")}` : "";
+  const data: MarketplaceToggleActiveResponse = {
+    groupKey: body.groupKey,
+    marketplaceActive: body.marketplaceActive,
+    variantCount: skus.length,
+    results: pushOutcome.results,
+    message: `${body.marketplaceActive ? "Pazaryeri Aktif" : "Pazaryeri Pasif"}: ${okSummary}${failSummary}`,
+  };
+
+  return c.json({ ok: true, data });
 });
 
 /**

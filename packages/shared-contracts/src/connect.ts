@@ -204,11 +204,30 @@ export interface ErpGroupedModelRow {
   readonly coverImageUrl?: string;
   readonly isPublished: boolean;
   readonly dealerActive: boolean;
+  readonly marketplaceActive: boolean;
   readonly primaryCategoryName?: string;
   readonly categoryCount: number;
   readonly externalProductId?: string;
   readonly externalProductCode?: string;
   readonly seoSlug?: string;
+}
+
+export interface MarketplaceChannelToggleResult {
+  readonly channelId: string;
+  readonly provider: "trendyol" | "hepsiburada" | "n11";
+  readonly label: string;
+  readonly ok: boolean;
+  readonly status: number;
+  readonly message: string;
+  readonly batchId?: string;
+}
+
+export interface MarketplaceToggleActiveResponse {
+  readonly groupKey: string;
+  readonly marketplaceActive: boolean;
+  readonly variantCount: number;
+  readonly results: readonly MarketplaceChannelToggleResult[];
+  readonly message: string;
 }
 
 export const CatalogImageItemSchema = z.object({

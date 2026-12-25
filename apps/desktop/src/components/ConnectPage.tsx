@@ -30,6 +30,7 @@ import {
   apiConnectSaveConnection,
   apiConnectSetAutoSync,
   apiConnectTestConnection,
+  apiConnectToggleMarketplaceActive,
   apiConnectToggleStorefrontActive,
   apiConnectToggleStorefrontDealer,
 } from "../utils/api";
@@ -212,7 +213,8 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
     | "marketplacePrice"
     | "dealerPrice"
     | "status"
-    | "dealer";
+    | "dealer"
+    | "marketplace";
   const [sortBy, setSortBy] = useState<ProductSortKey>("default");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [editingModel, setEditingModel] = useState<ErpGroupedModelRow | null>(null);
@@ -227,6 +229,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
   const [clearingOutbox, setClearingOutbox] = useState<boolean>(false);
   const [togglingActiveKey, setTogglingActiveKey] = useState<string | null>(null);
   const [togglingDealerKey, setTogglingDealerKey] = useState<string | null>(null);
+  const [togglingMarketplaceKey, setTogglingMarketplaceKey] = useState<string | null>(null);
   const [openingSiteKey, setOpeningSiteKey] = useState<string | null>(null);
   const [deletingModelKey, setDeletingModelKey] = useState<string | null>(null);
   const [runningAutoDrafts, setRunningAutoDrafts] = useState(false);
@@ -481,6 +484,8 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
           return ((a.isPublished ? 1 : 0) - (b.isPublished ? 1 : 0)) * mul;
         case "dealer":
           return ((a.dealerActive ? 1 : 0) - (b.dealerActive ? 1 : 0)) * mul;
+        case "marketplace":
+          return ((a.marketplaceActive ? 1 : 0) - (b.marketplaceActive ? 1 : 0)) * mul;
         default:
           return 0;
       }
@@ -788,6 +793,36 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
       setNotice(res.data.message);
     } finally {
       setTogglingDealerKey(null);
+    }
+  }
+
+  async function handleQuickToggleMarketplace(model: ErpGroupedModelRow): Promise<void> {
+    if (!sessionToken) return;
+    const nextActive = !model.marketplaceActive;
+    if (nextActive && model.marketplaceSaleMinor <= 0) {
+      setErrorMsg("Pazaryeri satış fiyatı 0 TL olan ürün pazaryerlerinde aktif edilemez.");
+      return;
+    }
+    setTogglingMarketplaceKey(model.groupKey);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await apiConnectToggleMarketplaceActive(gatewayUrl, sessionToken, {
+        connectionId: model.connectionId,
+        groupKey: model.groupKey,
+        marketplaceActive: nextActive,
+      });
+      if (!res.ok || !res.data) {
+        setErrorMsg(res.errorMessage ?? "Pazaryeri aktif/pasif durumu güncellenemedi.");
+        return;
+      }
+      const updatedActive = res.data.marketplaceActive;
+      setModels((prev) =>
+        prev.map((m) => (m.groupKey === model.groupKey ? { ...m, marketplaceActive: updatedActive } : m)),
+      );
+      setNotice(res.data.message);
+    } finally {
+      setTogglingMarketplaceKey(null);
     }
   }
 
@@ -2038,6 +2073,13 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                         Bayi
                         <span className="th-sort-icon">{getSortIcon("dealer")}</span>
                       </th>
+                      <th
+                        className={`th-sortable${sortBy === "marketplace" ? " active" : ""}`}
+                        onClick={() => handleSortColumn("marketplace")}
+                      >
+                        Pazaryeri
+                        <span className="th-sort-icon">{getSortIcon("marketplace")}</span>
+                      </th>
                       <th>İşlem</th>
                     </tr>
                   </thead>
@@ -2163,6 +2205,49 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                               </button>
                             </td>
                             <td>
+                              <button
+                                type="button"
+                                className={`badge ${model.marketplaceActive ? "badge-success" : "badge-neutral"}`}
+                                disabled={togglingMarketplaceKey === model.groupKey}
+                                title={
+                                  !model.marketplaceActive && model.marketplaceSaleMinor <= 0
+                                    ? "Pazaryeri satış fiyatı 0 TL olduğu için aktif edilemez"
+                                    : model.marketplaceActive
+                                      ? "Tıklayarak ürünü tüm bağlı pazaryerlerinde (Trendyol, Hepsiburada, N11) satışa kapat"
+                                      : "Tıklayarak ürünü tüm bağlı pazaryerlerinde (Trendyol, Hepsiburada, N11) satışa aç"
+                                }
+                                style={{
+                                  cursor:
+                                    togglingMarketplaceKey === model.groupKey
+                                      ? "wait"
+                                      : !model.marketplaceActive && model.marketplaceSaleMinor <= 0
+                                        ? "not-allowed"
+                                        : "pointer",
+                                  border: model.marketplaceActive
+                                    ? "1px solid rgba(22, 163, 74, 0.35)"
+                                    : "1px solid rgba(100, 116, 139, 0.28)",
+                                  opacity: !model.marketplaceActive && model.marketplaceSaleMinor <= 0 ? 0.65 : 1,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: "5px",
+                                  whiteSpace: "nowrap",
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleQuickToggleMarketplace(model);
+                                }}
+                              >
+                                {togglingMarketplaceKey === model.groupKey && (
+                                  <span className="spinner" style={{ width: "11px", height: "11px", borderWidth: "2px" }} />
+                                )}
+                                {togglingMarketplaceKey === model.groupKey
+                                  ? "Güncelleniyor..."
+                                  : model.marketplaceActive
+                                    ? "Pazaryeri Aktif"
+                                    : "Pazaryeri Pasif"}
+                              </button>
+                            </td>
+                            <td>
                               <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
                                 <button
                                   type="button"
@@ -2212,7 +2297,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                           </tr>
                           {isOpen && (
                             <tr>
-                              <td colSpan={11} style={{ padding: "10px 18px 16px 42px", background: "rgba(128,128,128,0.05)" }}>
+                              <td colSpan={12} style={{ padding: "10px 18px 16px 42px", background: "rgba(128,128,128,0.05)" }}>
                                 <table className="table" style={{ margin: 0 }}>
                                   <thead>
                                     <tr>

@@ -218,6 +218,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   const [marginX, setMarginX] = useState<number>(0);
   const [marginY, setMarginY] = useState<number>(0);
   const [marginScale, setMarginScale] = useState<number>(100);
+  const [pendingBarcodeOrders, setPendingBarcodeOrders] = useState<ReadonlySet<string>>(() => new Set());
 
   // A5 Picklist Preview & Print Modal
   const picklistReqSeqRef = useRef(0);
@@ -366,6 +367,15 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     setMarginX(res.data.margin.offsetXMm);
     setMarginY(res.data.margin.offsetYMm);
     setMarginScale(res.data.margin.scalePct);
+    setPendingBarcodeOrders((prev) => {
+      const next = new Set(prev);
+      if (res.data?.pendingBranch) {
+        next.add(orderCode);
+      } else if (res.data?.official) {
+        next.delete(orderCode);
+      }
+      return next;
+    });
   };
 
   const updateRowLabelPrintState = useCallback(
@@ -783,6 +793,30 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     }, 5000);
     return () => window.clearTimeout(timer);
   }, [labelModalOrder, labelData?.pendingBranch, labelData?.orderCode, labelLoading]);
+
+  // Tabloda 'Barkod oluşturuluyor...' durumundaki siparişleri arka planda kontrol edip resmi barkod çıkınca normal butona çevir
+  useEffect(() => {
+    if (viewMode !== "pending" || !sessionToken || !isLiveMode || labelModalOrder || pendingBarcodeOrders.size === 0) {
+      return;
+    }
+    const codes = Array.from(pendingBarcodeOrders).slice(0, 3);
+    const timer = window.setTimeout(() => {
+      void Promise.all(
+        codes.map(async (code) => {
+          const res = await apiOrdersFetchCargoLabel(gatewayUrl, sessionToken, code, true);
+          if (res.ok && res.data && res.data.official && !res.data.pendingBranch) {
+            setPendingBarcodeOrders((prev) => {
+              if (!prev.has(code)) return prev;
+              const next = new Set(prev);
+              next.delete(code);
+              return next;
+            });
+          }
+        }),
+      );
+    }, 20000);
+    return () => window.clearTimeout(timer);
+  }, [viewMode, sessionToken, isLiveMode, labelModalOrder, pendingBarcodeOrders, gatewayUrl]);
 
   const counts = report?.counts ?? {
     pending: 0,
@@ -1279,26 +1313,52 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                               </div>
                             ) : row.canPrintLabel ? (
                               <div className="orders-barcode-cell">
-                                <button
-                                  type="button"
-                                  className="orders-barcode-btn"
-                                  onClick={() => void handleOpenLabelModal(row.orderCode, false)}
-                                >
-                                  <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    strokeWidth="2"
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                    aria-hidden="true"
-                                  >
-                                    <polyline points="6 9 6 2 18 2 18 9" />
-                                    <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
-                                    <rect x="6" y="14" width="12" height="8" />
-                                  </svg>
-                                  <span>Kargo barkodu</span>
-                                </button>
+                                {(() => {
+                                  const isGenerating =
+                                    (labelLoading && labelModalOrder === row.orderCode) ||
+                                    pendingBarcodeOrders.has(row.orderCode);
+                                  return (
+                                    <button
+                                      type="button"
+                                      className={`orders-barcode-btn${isGenerating ? " orders-barcode-btn-pending" : ""}`}
+                                      title={
+                                        isGenerating
+                                          ? "Resmi kargo barkodu DHL/kargo tarafında hazırlanıyor — durumu görmek için tıklayın"
+                                          : "Resmi kargo barkodunu aç"
+                                      }
+                                      onClick={() => void handleOpenLabelModal(row.orderCode, false)}
+                                    >
+                                      {isGenerating ? (
+                                        <svg
+                                          className="orders-barcode-spinner"
+                                          viewBox="0 0 24 24"
+                                          fill="none"
+                                          stroke="currentColor"
+                                          strokeWidth="2.2"
+                                          strokeLinecap="round"
+                                          aria-hidden="true"
+                                        >
+                                          <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+                                        </svg>
+                                      ) : (
+                                        <svg
+                                          viewBox="0 0 24 24"
+                                          fill="none"
+                                          stroke="currentColor"
+                                          strokeWidth="2"
+                                          strokeLinecap="round"
+                                          strokeLinejoin="round"
+                                          aria-hidden="true"
+                                        >
+                                          <polyline points="6 9 6 2 18 2 18 9" />
+                                          <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
+                                          <rect x="6" y="14" width="12" height="8" />
+                                        </svg>
+                                      )}
+                                      <span>{isGenerating ? "Barkod oluşturuluyor..." : "Kargo barkodu"}</span>
+                                    </button>
+                                  );
+                                })()}
                                 {row.labelPrinted && (
                                   <span className="orders-printed-tick-wrap">
                                     <button
@@ -1401,7 +1461,24 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
 
             <div className="modal-body">
             {labelLoading || !labelData ? (
-              <div className="empty-state">Kargo barkodu hazırlanıyor...</div>
+              <div
+                className="empty-state"
+                style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "10px", width: "100%" }}
+              >
+                <svg
+                  className="orders-barcode-spinner"
+                  style={{ width: "18px", height: "18px" }}
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  aria-hidden="true"
+                >
+                  <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+                </svg>
+                <span>Barkod oluşturuluyor...</span>
+              </div>
             ) : (
               <div className="orders-label-body">
                 {labelData.note && (
@@ -1412,14 +1489,33 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                       padding: "10px 12px",
                       borderRadius: "8px",
                       fontSize: "12.5px",
+                      display: "flex",
+                      alignItems: "flex-start",
+                      gap: "9px",
                       background: labelData.pendingBranch ? "rgba(234,179,8,0.12)" : "rgba(239,68,68,0.08)",
                       border: labelData.pendingBranch
                         ? "1px solid rgba(234,179,8,0.35)"
                         : "1px solid rgba(239,68,68,0.28)",
                     }}
                   >
-                    {labelData.note}
-                    {labelData.pendingBranch ? " (5 sn sonra otomatik tekrar denenecek...)" : ""}
+                    {labelData.pendingBranch && (
+                      <svg
+                        className="orders-barcode-spinner"
+                        style={{ width: "16px", height: "16px", flexShrink: 0, marginTop: "2px" }}
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+                      </svg>
+                    )}
+                    <span>
+                      {labelData.note}
+                      {labelData.pendingBranch ? " (5 sn sonra otomatik tekrar denenecek...)" : ""}
+                    </span>
                   </div>
                 )}
                 <div className="orders-label-preview">

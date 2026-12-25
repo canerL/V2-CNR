@@ -160,6 +160,17 @@ export async function drainOutboxToStorefronts(
   const startedAt = Date.now();
   const nowIso = new Date().toISOString();
 
+  // Recover stale 'processing' rows older than 5 minutes in case a previous worker run timed out
+  const staleBeforeIso = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  await db
+    .prepare(
+      `UPDATE erp_sync_outbox
+       SET status = 'pending', updated_at = ?
+       WHERE tenant_id = ? AND connection_id = ? AND status = 'processing' AND updated_at < ?`,
+    )
+    .bind(nowIso, tenantId, connectionId, staleBeforeIso)
+    .run();
+
   const pendingRowsRes = await db
     .prepare(
       `SELECT id, barcode, change_type, payload_json, retry_count, created_at
@@ -261,7 +272,44 @@ export async function drainOutboxToStorefronts(
     }
   }
 
-  const batchItems = Array.from(latestByBarcode.values()).slice(0, Math.max(1, maxBarcodes));
+  const candidateBatchItems = Array.from(latestByBarcode.values()).slice(0, Math.max(1, maxBarcodes));
+
+  // Atomically claim batch rows as 'processing' so concurrent cron/manual drains cannot double-send
+  const batchItems: OutboxRow[] = [];
+  for (const item of candidateBatchItems) {
+    const claimRes = await db
+      .prepare(
+        `UPDATE erp_sync_outbox
+         SET status = 'processing', updated_at = ?
+         WHERE tenant_id = ? AND connection_id = ? AND id = ? AND status = 'pending'`,
+      )
+      .bind(nowIso, tenantId, connectionId, item.id)
+      .run();
+    if ((claimRes.meta?.changes ?? 0) > 0) {
+      batchItems.push(item);
+    }
+  }
+
+  if (batchItems.length === 0) {
+    const remRow = await db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM erp_sync_outbox
+         WHERE tenant_id = ? AND connection_id = ? AND status = 'pending'`,
+      )
+      .bind(tenantId, connectionId)
+      .first<{ cnt: number }>();
+    return {
+      processed: 0,
+      sent: 0,
+      skipped: 0,
+      failed: 0,
+      zeroed: 0,
+      superseded: supersededIds.length,
+      remainingPending: Number(remRow?.cnt ?? 0),
+      durationMs: Date.now() - startedAt,
+      message: "Bekleyen kayıtlar başka bir aktarım işlemi tarafından işleniyor.",
+    };
+  }
 
   // Fetch local SKU state + mapped external_product_id for the batch
   const barcodePlaceholders = batchItems.map(() => "?").join(",");
@@ -299,8 +347,20 @@ export async function drainOutboxToStorefronts(
   let failed = 0;
   let zeroed = 0;
 
-  // Use the primary active storefront (or iterate all linked enabled storefronts)
+  const itemOutcomes = new Map<
+    string,
+    { sent: number; skipped: number; failed: number; lastError: string | null }
+  >();
+  for (const item of batchItems) {
+    itemOutcomes.set(item.id, { sent: 0, skipped: 0, failed: 0, lastError: null });
+  }
+
+  // Iterate all linked enabled storefronts with isolated per-storefront counters
   for (const sf of storefronts) {
+    let sfSent = 0;
+    let sfSkipped = 0;
+    let sfFailed = 0;
+
     let token: string;
     try {
       token = await getValidStorefrontToken(db, encryptionKey, sf);
@@ -313,7 +373,29 @@ export async function drainOutboxToStorefronts(
         )
         .bind(crypto.randomUUID(), tenantId, connectionId, `${sf.label}: ${errMsg}`, nowIso)
         .run();
+      sfFailed += batchItems.length;
       failed += batchItems.length;
+      for (const item of batchItems) {
+        const outcome = itemOutcomes.get(item.id);
+        if (outcome) {
+          outcome.failed += 1;
+          outcome.lastError = `${sf.label}: ${errMsg}`.slice(0, 500);
+        }
+      }
+      await db
+        .prepare(
+          `UPDATE storefront_connections
+           SET last_sync_at = ?, last_sync_status = 'error', last_sync_message = ?, updated_at = ?
+           WHERE tenant_id = ? AND id = ?`,
+        )
+        .bind(
+          new Date().toISOString(),
+          `Outbox: 0 güncellendi, 0 atlandı, ${sfFailed} hata (${errMsg.slice(0, 120)})`,
+          new Date().toISOString(),
+          tenantId,
+          sf.id,
+        )
+        .run();
       continue;
     }
 
@@ -321,6 +403,7 @@ export async function drainOutboxToStorefronts(
     const touchedParents = new Map<string, string>(); // productId -> groupKey
 
     for (const item of batchItems) {
+      const outcome = itemOutcomes.get(item.id)!;
       let payload: OutboxPayload = {};
       try {
         payload = JSON.parse(item.payload_json) as OutboxPayload;
@@ -361,15 +444,9 @@ export async function drainOutboxToStorefronts(
         }
 
         if (!matchedVariant) {
+          sfSkipped += 1;
           skipped += 1;
-          await db
-            .prepare(
-              `UPDATE erp_sync_outbox
-               SET status = 'skipped', last_error = ?, updated_at = ?
-               WHERE tenant_id = ? AND connection_id = ? AND id = ?`,
-            )
-            .bind("T-Soft mağazasında eşleşen barkod bulunamadı", new Date().toISOString(), tenantId, connectionId, item.id)
-            .run();
+          outcome.skipped += 1;
           continue;
         }
 
@@ -379,7 +456,11 @@ export async function drainOutboxToStorefronts(
 
         if (item.change_type !== "stock_zeroed") {
           // T-Soft stores product & variant prices VAT-excluded and adds VAT on storefront display
-          const vatDiv = 1 + ((skuMeta?.vat_rate_bps && skuMeta.vat_rate_bps > 0 ? skuMeta.vat_rate_bps : 1000) / 10000);
+          const vatRateBps =
+            typeof skuMeta?.vat_rate_bps === "number" && skuMeta.vat_rate_bps >= 0
+              ? skuMeta.vat_rate_bps
+              : 1000;
+          const vatDiv = 1 + vatRateBps / 10000;
           const listTl = siteListMinor > 0 ? Number(((siteListMinor / 100) / vatDiv).toFixed(4)) : 0;
           const saleTl = siteSaleMinor > 0 ? Number(((siteSaleMinor / 100) / vatDiv).toFixed(4)) : 0;
           if (!protectZeroPrice || listTl > 0) {
@@ -395,34 +476,20 @@ export async function drainOutboxToStorefronts(
 
         await tsoftPatchVariant(sf.store_domain, sf.api_version, token, matchedVariant.id, variantAttrs);
 
+        sfSent += 1;
         sent += 1;
+        outcome.sent += 1;
         if (stockQty === 0) zeroed += 1;
         const parentProductId = matchedVariant.productId || mappedProductId;
         if (parentProductId && skuMeta?.group_key) {
           touchedParents.set(parentProductId, skuMeta.group_key);
         }
-
-        await db
-          .prepare(
-            `UPDATE erp_sync_outbox
-             SET status = 'sent', last_error = NULL, updated_at = ?
-             WHERE tenant_id = ? AND connection_id = ? AND id = ?`,
-          )
-          .bind(new Date().toISOString(), tenantId, connectionId, item.id)
-          .run();
       } catch (err) {
+        sfFailed += 1;
         failed += 1;
         const errMsg = err instanceof Error ? err.message : "T-Soft güncelleme hatası";
-        const nextRetry = (item.retry_count ?? 0) + 1;
-        const nextStatus = nextRetry >= 5 ? "failed" : "pending";
-        await db
-          .prepare(
-            `UPDATE erp_sync_outbox
-             SET status = ?, retry_count = ?, last_error = ?, updated_at = ?
-             WHERE tenant_id = ? AND connection_id = ? AND id = ?`,
-          )
-          .bind(nextStatus, nextRetry, errMsg.slice(0, 500), new Date().toISOString(), tenantId, connectionId, item.id)
-          .run();
+        outcome.failed += 1;
+        outcome.lastError = errMsg.slice(0, 500);
         await db
           .prepare(
             `INSERT INTO erp_sync_errors (id, tenant_id, connection_id, barcode, stage, error_code, error_message, created_at)
@@ -446,7 +513,11 @@ export async function drainOutboxToStorefronts(
           .bind(tenantId, connectionId, groupKey)
           .first<{ total_stock: number | null; list_m: number | null; sale_m: number | null; vat_bps: number | null }>();
         if (agg) {
-          const vatDiv = 1 + ((agg.vat_bps && agg.vat_bps > 0 ? agg.vat_bps : 1000) / 10000);
+          const vatBps =
+            typeof agg.vat_bps === "number" && agg.vat_bps >= 0
+              ? agg.vat_bps
+              : 1000;
+          const vatDiv = 1 + vatBps / 10000;
           const parentAttrs: Record<string, unknown> = {
             stock: Math.max(0, Math.round(Number(agg.total_stock ?? 0))),
           };
@@ -459,7 +530,7 @@ export async function drainOutboxToStorefronts(
       }
     }
 
-    const sfStatus = failed > 0 ? (sent > 0 ? "partial" : "error") : "success";
+    const sfStatus = sfFailed > 0 ? (sfSent > 0 ? "partial" : "error") : "success";
     await db
       .prepare(
         `UPDATE storefront_connections
@@ -469,12 +540,49 @@ export async function drainOutboxToStorefronts(
       .bind(
         new Date().toISOString(),
         sfStatus,
-        `Outbox: ${sent} güncellendi, ${skipped} atlandı, ${failed} hata`,
+        `Outbox: ${sfSent} güncellendi, ${sfSkipped} atlandı, ${sfFailed} hata`,
         new Date().toISOString(),
         tenantId,
         sf.id,
       )
       .run();
+  }
+
+  // Finalize each claimed outbox row once based on aggregated outcomes across all linked storefronts
+  const finalizedAt = new Date().toISOString();
+  for (const item of batchItems) {
+    const outcome = itemOutcomes.get(item.id);
+    if (!outcome) continue;
+    if (outcome.failed > 0) {
+      const nextRetry = (item.retry_count ?? 0) + 1;
+      const nextStatus = nextRetry >= 5 ? "failed" : "pending";
+      await db
+        .prepare(
+          `UPDATE erp_sync_outbox
+           SET status = ?, retry_count = ?, last_error = ?, updated_at = ?
+           WHERE tenant_id = ? AND connection_id = ? AND id = ?`,
+        )
+        .bind(nextStatus, nextRetry, outcome.lastError ?? "T-Soft güncelleme hatası", finalizedAt, tenantId, connectionId, item.id)
+        .run();
+    } else if (outcome.sent > 0) {
+      await db
+        .prepare(
+          `UPDATE erp_sync_outbox
+           SET status = 'sent', last_error = NULL, updated_at = ?
+           WHERE tenant_id = ? AND connection_id = ? AND id = ?`,
+        )
+        .bind(finalizedAt, tenantId, connectionId, item.id)
+        .run();
+    } else {
+      await db
+        .prepare(
+          `UPDATE erp_sync_outbox
+           SET status = 'skipped', last_error = ?, updated_at = ?
+           WHERE tenant_id = ? AND connection_id = ? AND id = ?`,
+        )
+        .bind("T-Soft mağazasında eşleşen barkod bulunamadı", finalizedAt, tenantId, connectionId, item.id)
+        .run();
+    }
   }
 
   const remRow = await db
@@ -811,7 +919,10 @@ export async function autoCreateMissingDraftProducts(
       const displayTitle = cand.color_name?.trim()
         ? `${cand.product_name.trim()} - ${cand.color_name.trim()}`
         : cand.product_name.trim();
-      const vatPct = cand.vat_rate_bps > 0 ? Math.round(cand.vat_rate_bps / 100) : 10;
+      const vatPct =
+        typeof cand.vat_rate_bps === "number" && cand.vat_rate_bps >= 0
+          ? Math.round(cand.vat_rate_bps / 100)
+          : 10;
       const vatDiv = 1 + vatPct / 100;
       const listPriceTl = Number((((cand.site_list_minor > 0 ? cand.site_list_minor : cand.site_sale_minor) / 100) / vatDiv).toFixed(4));
       const salePriceTl = cand.site_sale_minor > 0 ? Number(((cand.site_sale_minor / 100) / vatDiv).toFixed(4)) : listPriceTl;

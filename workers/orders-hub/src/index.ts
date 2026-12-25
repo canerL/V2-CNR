@@ -22,6 +22,7 @@ import {
   fetchTsoftOrderLines,
   formatCancelReasonTr,
   formatIstanbulDate,
+  isIstanbulWeekday,
   loadTenantOrderChannels,
   testOrderChannelConnection,
   toOrderLineDetails,
@@ -227,6 +228,105 @@ app.post("/internal/channels/:id/test", async (c) => {
 
 // ---------- LIVE MULTI-CHANNEL AGGREGATION HELPER ----------
 
+const N11_AUTO_APPROVE_SETTING_KEY = "n11_auto_approve_weekdays";
+
+async function loadN11AutoApproveSetting(db: D1Database, tenantId: string): Promise<boolean> {
+  try {
+    const row = await db
+      .prepare(
+        `SELECT setting_value FROM orders_hub_settings
+         WHERE tenant_id = ? AND setting_key = ? LIMIT 1`,
+      )
+      .bind(tenantId, N11_AUTO_APPROVE_SETTING_KEY)
+      .first<{ setting_value: string }>();
+    if (!row) return true;
+    return row.setting_value !== "0" && row.setting_value !== "false";
+  } catch {
+    return true;
+  }
+}
+
+app.get("/internal/settings/n11-auto-approve", async (c) => {
+  const { db } = requireEnv(c);
+  await ensureOrdersHubSchema(db);
+  const tenantId = c.get("tenantId");
+  const enabled = await loadN11AutoApproveSetting(db, tenantId);
+  return c.json({
+    ok: true,
+    data: {
+      enabled,
+      excludeWeekends: true,
+      isWeekdayNow: isIstanbulWeekday(),
+    },
+  });
+});
+
+app.put("/internal/settings/n11-auto-approve", async (c) => {
+  const { db } = requireEnv(c);
+  await ensureOrdersHubSchema(db);
+  const tenantId = c.get("tenantId");
+  const body = (await c.req.json().catch(() => null)) as { enabled?: unknown } | null;
+  if (!body || typeof body.enabled !== "boolean") {
+    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "enabled (boolean) alanı gerekli." } }, 400);
+  }
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO orders_hub_settings (tenant_id, setting_key, setting_value, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(tenant_id, setting_key) DO UPDATE SET
+         setting_value = excluded.setting_value,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(tenantId, N11_AUTO_APPROVE_SETTING_KEY, body.enabled ? "1" : "0", nowIso)
+    .run();
+  return c.json({
+    ok: true,
+    data: {
+      enabled: body.enabled,
+      excludeWeekends: true,
+      isWeekdayNow: isIstanbulWeekday(),
+    },
+  });
+});
+
+async function loadUnpackedRecentLabeledCodes(db: D1Database, tenantId: string): Promise<ReadonlySet<string>> {
+  const cutoffIso = new Date(Date.now() - 3 * DAY_MS).toISOString();
+  try {
+    const [printsRes, cacheRes, packedRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT order_code FROM orders_label_prints
+           WHERE tenant_id = ? AND printed_at >= ?`,
+        )
+        .bind(tenantId, cutoffIso)
+        .all<{ order_code: string }>(),
+      db
+        .prepare(
+          `SELECT order_code FROM orders_label_cache
+           WHERE tenant_id = ? AND created_at >= ?`,
+        )
+        .bind(tenantId, cutoffIso)
+        .all<{ order_code: string }>(),
+      db
+        .prepare(`SELECT order_code FROM orders_packing WHERE tenant_id = ?`)
+        .bind(tenantId)
+        .all<{ order_code: string }>(),
+    ]);
+    const packedSet = new Set(packedRes.results.map((r) => r.order_code));
+    const result = new Set<string>();
+    for (const r of printsRes.results) {
+      if (!packedSet.has(r.order_code)) result.add(r.order_code);
+    }
+    for (const r of cacheRes.results) {
+      if (!packedSet.has(r.order_code)) result.add(r.order_code);
+    }
+    return result;
+  } catch {
+    return new Set<string>();
+  }
+}
+
 async function aggregateLiveOrders(
   db: D1Database,
   tenantId: string,
@@ -238,9 +338,22 @@ async function aggregateLiveOrders(
   liveCancelled: AdapterOrderRecord[];
   warnings: string[];
 }> {
-  const channels = await loadTenantOrderChannels(db, tenantId, encryptionKey);
+  const [channels, autoApproveN11Weekdays] = await Promise.all([
+    loadTenantOrderChannels(db, tenantId, encryptionKey),
+    opts?.includeAllStatuses ? Promise.resolve(false) : loadN11AutoApproveSetting(db, tenantId),
+  ]);
   const activeChannels = channels.filter((c) => c.isEnabled);
-  const results = await Promise.all(activeChannels.map((ch) => fetchOrdersForChannel(ch, opts)));
+  const hasEnabledN11 = activeChannels.some((c) => c.provider === "n11");
+  const includeShippedOrderCodes =
+    !opts?.includeAllStatuses && hasEnabledN11
+      ? await loadUnpackedRecentLabeledCodes(db, tenantId)
+      : undefined;
+  const effectiveOpts: FetchChannelOrdersOptions = {
+    ...opts,
+    autoApproveN11Weekdays,
+    ...(includeShippedOrderCodes && includeShippedOrderCodes.size > 0 ? { includeShippedOrderCodes } : {}),
+  };
+  const results = await Promise.all(activeChannels.map((ch) => fetchOrdersForChannel(ch, effectiveOpts)));
 
   const liveOrders: AdapterOrderRecord[] = [];
   const liveCancelled: AdapterOrderRecord[] = [];
@@ -279,6 +392,118 @@ function resolveEffectiveOrderDesi(order: AdapterOrderRecord, dhlMarketplaceDesi
     return Math.max(dhlMarketplaceDesi, Math.ceil(Number(order.desi) || 0));
   }
   return order.desi;
+}
+
+const dhlPreRegCooldown = new Map<string, number>();
+
+function isEligibleForDhlPreReg(order: AdapterOrderRecord): boolean {
+  if (!order.canPrintLabel) return false;
+  if (detectOfficialCarrier(order.cargo) !== "dhl") return false;
+  if (order.channelProvider === "tsoft_rest") return true;
+  if (order.channelProvider === "trendyol" || order.channelProvider === "n11") {
+    return (
+      Boolean(order.trackingNumber) &&
+      order.trackingNumber.toUpperCase() !== order.rawOrderCode.toUpperCase() &&
+      /^[A-Za-z0-9_-]{4,24}$/.test(order.trackingNumber)
+    );
+  }
+  return false;
+}
+
+async function scheduleDhlPreRegister(
+  db: D1Database,
+  tenantId: string,
+  channels: readonly ResolvedChannelConfig[],
+  pendingOrders: readonly AdapterOrderRecord[],
+): Promise<void> {
+  const dhlChannel = channels.find((ch) => ch.provider === "dhl_mng" && ch.isEnabled);
+  if (!dhlChannel) return;
+
+  const nowMs = Date.now();
+  const candidates = pendingOrders.filter((o) => {
+    if (!isEligibleForDhlPreReg(o)) return false;
+    const exp = dhlPreRegCooldown.get(`${tenantId}:${o.orderCode}`) ?? 0;
+    return exp <= nowMs;
+  });
+  if (candidates.length === 0) return;
+
+  const limitedCandidates = candidates.slice(0, 30);
+  const placeholders = limitedCandidates.map(() => "?").join(",");
+  const codes = limitedCandidates.map((o) => o.orderCode);
+  const alreadyKnown = new Set<string>();
+
+  try {
+    const [preregRes, cacheRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT order_code FROM orders_dhl_prereg
+           WHERE tenant_id = ? AND order_code IN (${placeholders})`,
+        )
+        .bind(tenantId, ...codes)
+        .all<{ order_code: string }>(),
+      db
+        .prepare(
+          `SELECT order_code FROM orders_label_cache
+           WHERE tenant_id = ? AND order_code IN (${placeholders})`,
+        )
+        .bind(tenantId, ...codes)
+        .all<{ order_code: string }>(),
+    ]);
+    for (const r of preregRes.results) alreadyKnown.add(r.order_code);
+    for (const r of cacheRes.results) alreadyKnown.add(r.order_code);
+    for (const code of alreadyKnown) {
+      dhlPreRegCooldown.set(`${tenantId}:${code}`, nowMs + 6 * 60 * 60 * 1000);
+    }
+  } catch {
+    return;
+  }
+
+  const todo = limitedCandidates.filter((o) => !alreadyKnown.has(o.orderCode)).slice(0, 6);
+  if (todo.length === 0) return;
+
+  for (const o of todo) {
+    dhlPreRegCooldown.set(`${tenantId}:${o.orderCode}`, nowMs + 120 * 1000);
+  }
+
+  const okCodes: string[] = [];
+  for (let i = 0; i < todo.length; i += 2) {
+    const batch = todo.slice(i, i + 2);
+    await Promise.all(
+      batch.map(async (order) => {
+        try {
+          const res = await fetchDhlMngOfficialLabel(dhlChannel, order, undefined, { preRegisterOnly: true });
+          if (res.ok) {
+            okCodes.push(order.orderCode);
+            dhlPreRegCooldown.set(`${tenantId}:${order.orderCode}`, Date.now() + 6 * 60 * 60 * 1000);
+          }
+        } catch {
+          // Best-effort background pre-registration
+        }
+      }),
+    );
+  }
+
+  if (okCodes.length > 0) {
+    const nowIso = new Date().toISOString();
+    const cutoffIso = new Date(Date.now() - 14 * DAY_MS).toISOString();
+    try {
+      await db.batch([
+        db
+          .prepare(`DELETE FROM orders_dhl_prereg WHERE tenant_id = ? AND registered_at < ?`)
+          .bind(tenantId, cutoffIso),
+        ...okCodes.map((code) =>
+          db
+            .prepare(
+              `INSERT OR REPLACE INTO orders_dhl_prereg (tenant_id, order_code, registered_at)
+               VALUES (?, ?, ?)`,
+            )
+            .bind(tenantId, code, nowIso),
+        ),
+      ]);
+    } catch {
+      // Ignore transient D1 write failure in background task
+    }
+  }
 }
 
 // ---------- MAIN ORDERS REPORT ----------
@@ -651,8 +876,58 @@ app.get("/internal/report", async (c) => {
     hasMore: false,
   };
 
+  try {
+    c.executionCtx.waitUntil(runKvkkAutoCleanup(db, tenantId));
+  } catch {
+    // Non-blocking background KVKK cleanup
+  }
+
+  if (tab === "pending" && !q) {
+    const pendingOrderCodeSet = new Set(pendingRows.map((r) => r.orderCode));
+    const pendingAdapterOrders = agg.liveOrders.filter((o) => pendingOrderCodeSet.has(o.orderCode));
+    if (pendingAdapterOrders.length > 0) {
+      try {
+        c.executionCtx.waitUntil(scheduleDhlPreRegister(db, tenantId, agg.channels, pendingAdapterOrders));
+      } catch {
+        // Non-blocking background pre-registration
+      }
+    }
+  }
+
   return c.json({ ok: true, data: response });
 });
+
+const kvkkCleanupLastRun = new Map<string, number>();
+const KVKK_CLEANUP_INTERVAL_MS = 30 * 60 * 1000;
+
+async function runKvkkAutoCleanup(db: D1Database, tenantId: string): Promise<void> {
+  const now = Date.now();
+  const lastRun = kvkkCleanupLastRun.get(tenantId) ?? 0;
+  if (now - lastRun < KVKK_CLEANUP_INTERVAL_MS) return;
+  kvkkCleanupLastRun.set(tenantId, now);
+  try {
+    await db.batch([
+      db
+        .prepare(
+          `DELETE FROM orders_label_cache
+           WHERE tenant_id = ? AND created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-3 days')`,
+        )
+        .bind(tenantId),
+      db
+        .prepare(
+          `UPDATE orders_cancellations
+           SET customer_name = '[KVKK Temizlendi]'
+           WHERE tenant_id = ?
+             AND (acknowledged_at IS NOT NULL OR deleted_at IS NOT NULL)
+             AND detected_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-30 days')
+             AND customer_name != '[KVKK Temizlendi]'`,
+        )
+        .bind(tenantId),
+    ]);
+  } catch {
+    // Best-effort KVKK cleanup
+  }
+}
 
 // ---------- ALL-STATUS SALES ORDERS (NON-WAREHOUSE VIEW) ----------
 
@@ -851,7 +1126,10 @@ function getDefaultCarrierMargin(carrierKey: string): CargoLabelMargin {
 
 function getCarrierZplLayout(carrierKey: string, sourceLabel: string): { zplSize: string; zplRotation: number } {
   const lowerSrc = sourceLabel.toLocaleLowerCase("tr-TR");
-  if (lowerSrc.includes("trendyol") || lowerSrc.includes("hepsiburada")) {
+  if (lowerSrc.includes("dhl")) {
+    return { zplSize: "4x4", zplRotation: 270 };
+  }
+  if (lowerSrc.includes("ortak barkod") || lowerSrc.includes("trendyol") || lowerSrc.includes("hepsiburada")) {
     return { zplSize: "4x6", zplRotation: 0 };
   }
   const detected = detectOfficialCarrier(carrierKey);
@@ -922,9 +1200,8 @@ app.get("/internal/cargo-label", async (c) => {
       order.trackingNumber.toUpperCase() !== order.orderCode.toUpperCase();
     const trackingMatches =
       !hasDistinctLiveTracking ||
-      !cached?.tracking_number ||
-      cached.tracking_number.toUpperCase() === order.trackingNumber.toUpperCase() ||
-      (cached.format === "zpl" && cached.payload.toUpperCase().includes(order.trackingNumber.toUpperCase()));
+      (Boolean(cached?.tracking_number) && cached!.tracking_number.toUpperCase() === order.trackingNumber.toUpperCase()) ||
+      (cached?.format === "zpl" && cached.payload.toUpperCase().includes(order.trackingNumber.toUpperCase()));
 
     if (
       cached &&
@@ -969,11 +1246,22 @@ app.get("/internal/cargo-label", async (c) => {
   let note: string | undefined;
   let resolvedTracking = order.trackingNumber;
 
+  const carrierKey = detectOfficialCarrier(order.cargo);
+  const isTrendyolDhl = channel?.provider === "trendyol" && carrierKey === "dhl";
   const isMarketplaceCommonLabel =
-    channel?.provider === "trendyol" || channel?.provider === "hepsiburada";
+    (channel?.provider === "trendyol" && !isTrendyolDhl) ||
+    channel?.provider === "hepsiburada";
 
-  if (channel?.provider === "trendyol") {
-    if (order.trackingNumber) {
+  if (channel?.provider === "trendyol" && !isTrendyolDhl) {
+    const cargoLower = (order.cargo || "").toLocaleLowerCase("tr-TR");
+    const supportsTrendyolCommonLabel =
+      cargoLower.includes("trendyol") ||
+      cargoLower.includes("tex") ||
+      cargoLower.includes("aras");
+
+    if (!order.trackingNumber) {
+      note = "Trendyol kargo takip numarası henüz oluşmadı; takip kodu gelince tekrar deneyin.";
+    } else if (supportsTrendyolCommonLabel) {
       const res = await fetchTrendyolCommonLabel(channel, order.trackingNumber);
       if (res.zpl) {
         format = "zpl";
@@ -986,7 +1274,7 @@ app.get("/internal/cargo-label", async (c) => {
         note = res.error;
       }
     } else {
-      note = "Trendyol kargo takip numarası henüz oluşmadı; takip kodu gelince tekrar deneyin.";
+      source = `Trendyol Kampanya Kargo Etiketi (${order.cargo || "Code128"})`;
     }
   } else if (channel?.provider === "hepsiburada") {
     if (order.shipmentPackageId) {
@@ -1011,17 +1299,18 @@ app.get("/internal/cargo-label", async (c) => {
     }
   }
 
-  // Direct carrier API (DHL eCommerce / MNG or HepsiJet) ONLY for non-common-label channels
-  // Never create a duplicate company-billed shipment when Trendyol/Hepsiburada common-label fails
+  // Direct carrier API (DHL eCommerce / MNG or HepsiJet) for non-common-label channels
+  // and Trendyol + DHL eCommerce (which links to Trendyol via TRND + marketPlaceSaleCode)
   if (format === "fallback" && !isMarketplaceCommonLabel) {
-    const carrierKey = detectOfficialCarrier(order.cargo);
     if (carrierKey === "dhl") {
       const dhlChannel = agg.channels.find((ch) => ch.provider === "dhl_mng" && ch.isEnabled);
       if (dhlChannel) {
         const res = await fetchDhlMngOfficialLabel(dhlChannel, order);
         if (res.ok && res.zpl) {
           format = "zpl";
-          source = "DHL eCommerce Resmi Barkod (ZPL)";
+          source = isTrendyolDhl
+            ? "Trendyol DHL eCommerce Resmi Barkod (ZPL)"
+            : "DHL eCommerce Resmi Barkod (ZPL)";
           zpl = res.zpl;
           zplSize = res.zplSize;
           zplRotation = res.zplRotation;
@@ -1229,16 +1518,17 @@ app.get("/internal/cargo-query", async (c) => {
     },
   ];
 
-  if (channel?.provider === "trendyol") {
-    await fetchTrendyolCommonLabel(channel, order.trackingNumber, steps);
+  const queryCarrierKey = detectOfficialCarrier(order.cargo);
+  if (channel?.provider === "trendyol" && queryCarrierKey !== "dhl") {
+    await fetchTrendyolCommonLabel(channel, order.trackingNumber, steps, { readOnly: true });
   } else if (channel?.provider === "hepsiburada") {
     await fetchHepsiburadaCommonLabel(channel, order.shipmentPackageId, steps);
   } else {
-    const carrierKey = detectOfficialCarrier(order.cargo);
+    const carrierKey = queryCarrierKey;
     if (carrierKey === "dhl") {
       const dhlChannel = agg.channels.find((ch) => ch.provider === "dhl_mng" && ch.isEnabled);
       if (dhlChannel) {
-        await fetchDhlMngOfficialLabel(dhlChannel, order, steps);
+        await fetchDhlMngOfficialLabel(dhlChannel, order, steps, { readOnly: true });
       } else {
         steps.push({
           title: "DHL / MNG Kargo API",
@@ -1254,7 +1544,7 @@ app.get("/internal/cargo-query", async (c) => {
     } else if (carrierKey === "hepsijet") {
       const hjChannel = agg.channels.find((ch) => ch.provider === "hepsijet" && ch.isEnabled);
       if (hjChannel) {
-        await fetchHepsijetOfficialLabel(hjChannel, order, steps);
+        await fetchHepsijetOfficialLabel(hjChannel, order, steps, { readOnly: true });
       } else {
         steps.push({
           title: "HepsiJet Kargo API",
@@ -1320,16 +1610,23 @@ app.get("/internal/picklist", async (c) => {
     return !o.isBayi && (includeAll || (!pickSet.has(o.orderCode) && !labelSet.has(o.orderCode)));
   });
 
-  // Hydrate T-Soft line items for orders that don't have lines yet (capped at 25 concurrent)
-  const hydrated = await Promise.all(
-    targetOrders.slice(0, 40).map(async (o) => {
-      if (o.items.length > 0 || o.channelProvider !== "tsoft_rest") return o;
-      const ch = agg.channels.find((x) => x.id === o.channelId);
-      if (!ch) return o;
-      const lines = await fetchTsoftOrderLines(ch, o.rawOrderCode).catch(() => []);
-      return { ...o, items: lines };
-    }),
-  );
+  // Hydrate T-Soft line items for orders that don't have lines yet in controlled batches (up to 250 orders)
+  const cappedTargets = targetOrders.slice(0, 250);
+  const hydrated: AdapterOrderRecord[] = [];
+  const HYDRATE_BATCH = 15;
+  for (let i = 0; i < cappedTargets.length; i += HYDRATE_BATCH) {
+    const slice = cappedTargets.slice(i, i + HYDRATE_BATCH);
+    const batch = await Promise.all(
+      slice.map(async (o) => {
+        if (o.items.length > 0 || o.channelProvider !== "tsoft_rest") return o;
+        const ch = agg.channels.find((x) => x.id === o.channelId);
+        if (!ch) return o;
+        const lines = await fetchTsoftOrderLines(ch, o.rawOrderCode).catch(() => []);
+        return { ...o, items: lines };
+      }),
+    );
+    hydrated.push(...batch);
+  }
 
   const enriched = await enrichPicklistOrders(db, tenantId, encryptionKey, agg.channels, hydrated);
   const data = scope === "bayi" ? buildBayiPicklist(enriched) : buildNormalPicklist(enriched);

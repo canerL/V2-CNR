@@ -9,6 +9,7 @@
     "dev:gateway": "npm --prefix workers/api-gateway run dev",
     "dev:desktop": "npm --prefix apps/desktop run dev",
     "start:desktop": "npm --prefix apps/desktop run start",
-    "build:desktop": "npm --prefix apps/desktop run build"
+    "build:desktop": "npm --prefix apps/desktop run build",
+    "test:labels": "node scripts/test-cargo-labels.mjs"
   }
 }

@@ -67,6 +67,8 @@ export interface FetchChannelOrdersOptions {
   readonly includeAllStatuses?: boolean;
   readonly daysBack?: number;
   readonly forceRefresh?: boolean;
+  readonly autoApproveN11Weekdays?: boolean;
+  readonly includeShippedOrderCodes?: ReadonlySet<string>;
 }
 
 export interface FetchChannelOrdersResult {
@@ -1020,8 +1022,8 @@ async function fetchTrendyolOrders(
   const startDate = now - daysBack * 24 * 3600 * 1000;
 
   if (opts?.includeAllStatuses) {
-    const allUrl = `${apiBase}/integration/order/sellers/${encodeURIComponent(supplierId)}/orders?startDate=${startDate}&endDate=${now}&size=200&orderByField=PackageLastModifiedDate&orderByDirection=DESC`;
-    const res = await fetch(allUrl, { headers, signal: AbortSignal.timeout(12000) });
+    const allBase = `${apiBase}/integration/order/sellers/${encodeURIComponent(supplierId)}/orders?startDate=${startDate}&endDate=${now}&size=200&orderByField=PackageLastModifiedDate&orderByDirection=DESC`;
+    const res = await fetch(`${allBase}&page=0`, { headers, signal: AbortSignal.timeout(12000) });
     if (!res.ok) {
       return {
         orders: [],
@@ -1030,8 +1032,22 @@ async function fetchTrendyolOrders(
       };
     }
     const json = asRecord(await res.json().catch(() => ({})));
+    const allRaw: unknown[] = [...asArray(json.content)];
+    const totalPages = Math.min(3, Math.max(1, num(json.totalPages, 1)));
+    if (totalPages > 1) {
+      const extraPages = await Promise.all(
+        Array.from({ length: totalPages - 1 }, (_, idx) =>
+          fetch(`${allBase}&page=${idx + 1}`, { headers, signal: AbortSignal.timeout(12000) })
+            .then((r) => (r.ok ? r.json().catch(() => ({})) : {}))
+            .catch(() => ({})),
+        ),
+      );
+      for (const ep of extraPages) {
+        allRaw.push(...asArray(asRecord(ep).content));
+      }
+    }
     const orders = disambiguateMultiPackageOrderCodes(
-      asArray(json.content).map((item) => {
+      allRaw.map((item) => {
         const raw = asRecord(item);
         const st = str(raw.status);
         const isCanc = st === "Cancelled" || st === "Returned";
@@ -1041,11 +1057,11 @@ async function fetchTrendyolOrders(
     return { orders, cancelled: [] };
   }
 
-  const activeUrl = `${apiBase}/integration/order/sellers/${encodeURIComponent(supplierId)}/orders?status=Created,Picking,Invoiced&size=100&orderByField=PackageLastModifiedDate&orderByDirection=DESC`;
+  const activeBase = `${apiBase}/integration/order/sellers/${encodeURIComponent(supplierId)}/orders?status=Created,Picking,Invoiced&size=100&orderByField=PackageLastModifiedDate&orderByDirection=DESC`;
   const cancelUrl = `${apiBase}/integration/order/sellers/${encodeURIComponent(supplierId)}/orders?status=Cancelled&startDate=${startDate}&endDate=${now}&size=50`;
 
   const [activeRes, cancelRes] = await Promise.all([
-    fetch(activeUrl, { headers, signal: AbortSignal.timeout(12000) }),
+    fetch(`${activeBase}&page=0`, { headers, signal: AbortSignal.timeout(12000) }),
     fetch(cancelUrl, { headers, signal: AbortSignal.timeout(12000) }).catch(() => null),
   ]);
 
@@ -1058,8 +1074,22 @@ async function fetchTrendyolOrders(
   }
 
   const activeJson = asRecord(await activeRes.json().catch(() => ({})));
+  const activeRaw: unknown[] = [...asArray(activeJson.content)];
+  const activeTotalPages = Math.min(5, Math.max(1, num(activeJson.totalPages, 1)));
+  if (activeTotalPages > 1) {
+    const extraPages = await Promise.all(
+      Array.from({ length: activeTotalPages - 1 }, (_, idx) =>
+        fetch(`${activeBase}&page=${idx + 1}`, { headers, signal: AbortSignal.timeout(12000) })
+          .then((r) => (r.ok ? r.json().catch(() => ({})) : {}))
+          .catch(() => ({})),
+      ),
+    );
+    for (const ep of extraPages) {
+      activeRaw.push(...asArray(asRecord(ep).content));
+    }
+  }
   const orders = disambiguateMultiPackageOrderCodes(
-    asArray(activeJson.content).map((item) => mapTrendyolPackage(asRecord(item), channel, false)),
+    activeRaw.map((item) => mapTrendyolPackage(asRecord(item), channel, false)),
   );
 
   let cancelled: AdapterOrderRecord[] = [];
@@ -1077,6 +1107,7 @@ export async function fetchTrendyolCommonLabel(
   channel: ResolvedChannelConfig,
   trackingNumber: string,
   steps?: CargoQueryStep[],
+  options?: { readonly readOnly?: boolean },
 ): Promise<{ zpl?: string; error?: string }> {
   const supplierId = (channel.credentials.supplierId || "").trim();
   const apiKey = (channel.credentials.apiKey || "").trim();
@@ -1122,6 +1153,10 @@ export async function fetchTrendyolCommonLabel(
   if (getRes.ok) {
     const zpl = extractZpl(getText);
     if (zpl) return { zpl };
+  }
+
+  if (options?.readOnly) {
+    return { error: "Trendyol resmi barkod henüz oluşturulmamış (salt-okunur sorgu)." };
   }
 
   const t1 = Date.now();
@@ -1295,7 +1330,18 @@ async function fetchHepsiburadaOrders(
   }
 
   const activeJson = await activeRes.json().catch(() => []);
-  const rawList = Array.isArray(activeJson) ? activeJson : asArray(asRecord(activeJson).items);
+  const rawList: unknown[] = [...(Array.isArray(activeJson) ? activeJson : asArray(asRecord(activeJson).items))];
+  if (rawList.length >= 100) {
+    for (let page = 1; page < 5; page += 1) {
+      const pageUrl = `${apiBase}/packages/merchantid/${encodeURIComponent(merchantId)}?offset=${page * 100}&limit=100&timespan=336`;
+      const pageRes = await fetch(pageUrl, { headers, signal: AbortSignal.timeout(12000) }).catch(() => null);
+      if (!pageRes || !pageRes.ok) break;
+      const pageJson = await pageRes.json().catch(() => []);
+      const pageItems = Array.isArray(pageJson) ? pageJson : asArray(asRecord(pageJson).items);
+      rawList.push(...pageItems);
+      if (pageItems.length < 100) break;
+    }
+  }
   const orders = disambiguateMultiPackageOrderCodes(
     rawList.map((item) => mapHepsiburadaPackage(asRecord(item), channel, false)),
   );
@@ -1388,6 +1434,61 @@ export async function fetchHepsiburadaCommonLabel(
 
 // ---------- N11 ADAPTER ----------
 
+export function isIstanbulWeekday(nowMs = Date.now()): boolean {
+  const istanbulDay = new Date(nowMs + 3 * 60 * 60 * 1000).getUTCDay();
+  return istanbulDay >= 1 && istanbulDay <= 5;
+}
+
+async function approveN11CreatedPackages(
+  apiBase: string,
+  headers: Record<string, string>,
+  createdPackages: readonly Record<string, unknown>[],
+): Promise<number> {
+  if (!isIstanbulWeekday() || createdPackages.length === 0) return 0;
+  const lineIds: number[] = [];
+  const seenLineIds = new Set<number>();
+  for (const pkg of createdPackages) {
+    if (str(pkg.shipmentPackageStatus) && str(pkg.shipmentPackageStatus) !== "Created") continue;
+    for (const rawLine of asArray(pkg.lines)) {
+      const line = asRecord(rawLine);
+      const idNum = Number(line.orderLineId ?? line.id);
+      if (Number.isSafeInteger(idNum) && idNum > 0 && !seenLineIds.has(idNum)) {
+        seenLineIds.add(idNum);
+        lineIds.push(idNum);
+      }
+    }
+  }
+  if (lineIds.length === 0) return 0;
+
+  let approvedCount = 0;
+  const batchLimit = Math.min(lineIds.length, 50);
+  const chunk = lineIds.slice(0, batchLimit);
+  try {
+    const res = await fetch(`${apiBase}/rest/order/v1/update`, {
+      method: "PUT",
+      headers: {
+        ...headers,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        lines: chunk.map((lineId) => ({ lineId })),
+        status: "Picking",
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) return 0;
+    const json = asRecord(await res.json().catch(() => ({})));
+    for (const item of asArray(json.content)) {
+      if (str(asRecord(item).status).toUpperCase() === "SUCCESS") {
+        approvedCount += 1;
+      }
+    }
+  } catch {
+    return 0;
+  }
+  return approvedCount;
+}
+
 async function fetchN11Orders(
   channel: ResolvedChannelConfig,
   opts?: FetchChannelOrdersOptions,
@@ -1400,27 +1501,32 @@ async function fetchN11Orders(
   }
 
   const headers = { appKey, appSecret, Accept: "application/json" };
+  const shouldFetchShippedForPacking =
+    !opts?.includeAllStatuses && Boolean(opts?.includeShippedOrderCodes && opts.includeShippedOrderCodes.size > 0);
   const [createdRes, pickingRes, cancelRes, shippedRes, deliveredRes] = await Promise.all([
-    fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Created&size=100`, {
+    fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Created&orderByDirection=DESC&size=100`, {
       headers,
       signal: AbortSignal.timeout(12000),
     }),
-    fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Picking&size=100`, {
+    fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Picking&orderByDirection=DESC&size=100`, {
       headers,
       signal: AbortSignal.timeout(12000),
     }).catch(() => null),
-    fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Cancelled&size=50`, {
+    fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Cancelled&orderByDirection=DESC&size=50`, {
       headers,
       signal: AbortSignal.timeout(12000),
     }).catch(() => null),
-    opts?.includeAllStatuses
-      ? fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Shipped&size=100`, {
-          headers,
-          signal: AbortSignal.timeout(12000),
-        }).catch(() => null)
+    opts?.includeAllStatuses || shouldFetchShippedForPacking
+      ? fetch(
+          `${apiBase}/rest/delivery/v1/shipmentPackages?status=Shipped&orderByDirection=DESC&size=${opts?.includeAllStatuses ? 100 : 50}`,
+          {
+            headers,
+            signal: AbortSignal.timeout(12000),
+          },
+        ).catch(() => null)
       : Promise.resolve(null),
     opts?.includeAllStatuses
-      ? fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Delivered&size=100`, {
+      ? fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Delivered&orderByDirection=DESC&size=100`, {
           headers,
           signal: AbortSignal.timeout(12000),
         }).catch(() => null)
@@ -1453,7 +1559,8 @@ async function fetchN11Orders(
         qty: Math.max(1, num(l.quantity, 1)),
       };
     });
-    const trackingNumber = str(raw.cargoTrackingNumber) || str(raw.cargoSenderNumber);
+    // N11: cargoSenderNumber is the marketplace campaign code required by DHL/MNG (marketPlaceSaleCode)
+    const trackingNumber = str(raw.cargoSenderNumber) || str(raw.cargoTrackingNumber);
     return {
       orderCode: `${prefix}${orderNumber}`,
       rawOrderCode: orderNumber,
@@ -1494,17 +1601,82 @@ async function fetchN11Orders(
   };
 
   const createdJson = asRecord(await createdRes.json().catch(() => ({})));
-  const pickingJson = pickingRes && pickingRes.ok ? asRecord(await pickingRes.json().catch(() => ({}))) : {};
+  let pickingJson = pickingRes && pickingRes.ok ? asRecord(await pickingRes.json().catch(() => ({}))) : {};
   const cancelJson = cancelRes && cancelRes.ok ? asRecord(await cancelRes.json().catch(() => ({}))) : {};
   const shippedJson = shippedRes && shippedRes.ok ? asRecord(await shippedRes.json().catch(() => ({}))) : {};
   const deliveredJson = deliveredRes && deliveredRes.ok ? asRecord(await deliveredRes.json().catch(() => ({}))) : {};
 
+  let createdItems = asArray(createdJson.content).map((item) => asRecord(item));
+  let pickingItems = asArray(pickingJson.content).map((item) => asRecord(item));
+
+  const fetchExtraN11Pages = async (status: string, totalPagesRaw: unknown): Promise<Record<string, unknown>[]> => {
+    const totalPages = Math.min(5, Math.max(1, num(totalPagesRaw, 1)));
+    if (totalPages <= 1) return [];
+    const pages = await Promise.all(
+      Array.from({ length: totalPages - 1 }, (_, idx) =>
+        fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=${status}&orderByDirection=DESC&size=100&page=${idx + 1}`, {
+          headers,
+          signal: AbortSignal.timeout(12000),
+        })
+          .then((r) => (r.ok ? r.json().catch(() => ({})) : {}))
+          .catch(() => ({})),
+      ),
+    );
+    const extra: Record<string, unknown>[] = [];
+    for (const pg of pages) {
+      extra.push(...asArray(asRecord(pg).content).map((item) => asRecord(item)));
+    }
+    return extra;
+  };
+
+  const [extraCreated, extraPicking] = await Promise.all([
+    fetchExtraN11Pages("Created", createdJson.totalPages),
+    fetchExtraN11Pages("Picking", pickingJson.totalPages),
+  ]);
+  if (extraCreated.length > 0) createdItems = [...createdItems, ...extraCreated];
+  if (extraPicking.length > 0) pickingItems = [...pickingItems, ...extraPicking];
+
+  // Weekday-only (Mon-Fri Istanbul) auto-approval: Created -> Picking via N11 UpdateOrder REST API
+  if (!opts?.includeAllStatuses && opts?.autoApproveN11Weekdays && createdItems.length > 0 && isIstanbulWeekday()) {
+    const approvedLines = await approveN11CreatedPackages(apiBase, headers, createdItems);
+    if (approvedLines > 0) {
+      try {
+        const refreshedPicking = await fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Picking&orderByDirection=DESC&size=100`, {
+          headers,
+          signal: AbortSignal.timeout(12000),
+        });
+        if (refreshedPicking.ok) {
+          pickingJson = asRecord(await refreshedPicking.json().catch(() => ({})));
+          pickingItems = asArray(pickingJson.content).map((item) => asRecord(item));
+          const pickingIdSet = new Set(pickingItems.map((p) => str(p.id) || str(p.orderNumber)).filter(Boolean));
+          createdItems = createdItems.filter((c) => !pickingIdSet.has(str(c.id) || str(c.orderNumber)));
+        }
+      } catch {
+        // Keep initial snapshot if refresh fails
+      }
+    }
+  }
+
+  const activeIdSet = new Set(
+    [...createdItems, ...pickingItems].map((p) => str(p.id) || str(p.orderNumber)).filter(Boolean),
+  );
+  const prefix = channel.codePrefix || "N11-";
+  const shippedRawItems = asArray(shippedJson.content).map((item) => asRecord(item));
+  const shippedItems = opts?.includeAllStatuses
+    ? shippedRawItems
+    : shippedRawItems.filter((item) => {
+        const key = str(item.id) || str(item.orderNumber);
+        if (key && activeIdSet.has(key)) return false;
+        const orderNumber = str(item.orderNumber) || str(item.id);
+        return Boolean(opts?.includeShippedOrderCodes?.has(`${prefix}${orderNumber}`));
+      });
+
   const orders = [
-    ...asArray(createdJson.content),
-    ...asArray(pickingJson.content),
-    ...asArray(shippedJson.content),
-    ...asArray(deliveredJson.content),
-  ].map((item) => mapN11(asRecord(item), false));
+    ...createdItems,
+    ...pickingItems,
+    ...shippedItems,
+    ...asArray(deliveredJson.content).map((item) => asRecord(item)),
+  ].map((item) => mapN11(item, false));
   const cancelled = asArray(cancelJson.content).map((item) => mapN11(asRecord(item), true));
 
   if (opts?.includeAllStatuses) {
