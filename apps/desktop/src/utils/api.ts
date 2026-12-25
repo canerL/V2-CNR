@@ -958,7 +958,7 @@ export async function apiConnectToggleMarketplaceActive(
       method: "POST",
       body: JSON.stringify(payload),
     },
-    30000,
+    45000,
   );
 }
 
@@ -1035,6 +1035,31 @@ export async function apiOrdersSetN11AutoApprove(
     gatewayUrl,
     token,
     "/api/v1/orders/settings/n11-auto-approve",
+    { method: "PUT", body: JSON.stringify({ enabled }) },
+    15000,
+  );
+}
+
+export interface MarketplaceToggleSetting {
+  readonly enabled: boolean;
+}
+
+export async function apiConnectGetMarketplaceToggleSetting(
+  gatewayUrl: string,
+  token: string,
+): Promise<ApiCallResult<MarketplaceToggleSetting>> {
+  return requestGateway<MarketplaceToggleSetting>(gatewayUrl, token, "/api/v1/connect/settings/marketplace-toggle");
+}
+
+export async function apiConnectSetMarketplaceToggleSetting(
+  gatewayUrl: string,
+  token: string,
+  enabled: boolean,
+): Promise<ApiCallResult<MarketplaceToggleSetting>> {
+  return requestGateway<MarketplaceToggleSetting>(
+    gatewayUrl,
+    token,
+    "/api/v1/connect/settings/marketplace-toggle",
     { method: "PUT", body: JSON.stringify({ enabled }) },
     15000,
   );

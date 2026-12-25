@@ -22,6 +22,8 @@ import {
 } from "../utils/printerPrefs";
 import { clearZplRenderCache } from "../utils/zplRenderer";
 import {
+  apiConnectGetMarketplaceToggleSetting,
+  apiConnectSetMarketplaceToggleSetting,
   apiOrdersGetN11AutoApprove,
   apiOrdersSetN11AutoApprove,
   type N11AutoApproveSetting,
@@ -75,11 +77,19 @@ export function SettingsPage({
   const [n11AutoMsg, setN11AutoMsg] = useState<string | null>(null);
   const [n11AutoErr, setN11AutoErr] = useState<string | null>(null);
 
+  const [mpToggleEnabled, setMpToggleEnabled] = useState<boolean>(true);
+  const [mpToggleLoading, setMpToggleLoading] = useState<boolean>(false);
+  const [mpToggleSaving, setMpToggleSaving] = useState<boolean>(false);
+  const [mpToggleMsg, setMpToggleMsg] = useState<string | null>(null);
+  const [mpToggleErr, setMpToggleErr] = useState<string | null>(null);
+
   useEffect(() => {
     if (!isLiveMode || !sessionToken) return;
     let cancelled = false;
     setN11AutoLoading(true);
     setN11AutoErr(null);
+    setMpToggleLoading(true);
+    setMpToggleErr(null);
     void apiOrdersGetN11AutoApprove(gatewayUrl, sessionToken).then((res) => {
       if (cancelled) return;
       setN11AutoLoading(false);
@@ -87,6 +97,15 @@ export function SettingsPage({
         setN11AutoApprove(res.data);
       } else {
         setN11AutoErr(res.errorMessage ?? "N11 otomasyon ayarı okunamadı.");
+      }
+    });
+    void apiConnectGetMarketplaceToggleSetting(gatewayUrl, sessionToken).then((res) => {
+      if (cancelled) return;
+      setMpToggleLoading(false);
+      if (res.ok && res.data) {
+        setMpToggleEnabled(res.data.enabled);
+      } else {
+        setMpToggleErr(res.errorMessage ?? "Pazaryeri aktif/pasif ayarı okunamadı.");
       }
     });
     return () => {
@@ -113,6 +132,28 @@ export function SettingsPage({
       }
     } finally {
       setN11AutoSaving(false);
+    }
+  }
+
+  async function handleToggleMarketplaceSetting(nextEnabled: boolean): Promise<void> {
+    if (!isLiveMode || !sessionToken || mpToggleSaving) return;
+    setMpToggleSaving(true);
+    setMpToggleErr(null);
+    setMpToggleMsg(null);
+    try {
+      const res = await apiConnectSetMarketplaceToggleSetting(gatewayUrl, sessionToken, nextEnabled);
+      if (res.ok && res.data) {
+        setMpToggleEnabled(res.data.enabled);
+        setMpToggleMsg(
+          nextEnabled
+            ? "ERP pazaryeri aktif/pasif kontrolü açıldı."
+            : "ERP pazaryeri aktif/pasif kontrolü kapatıldı.",
+        );
+      } else {
+        setMpToggleErr(res.errorMessage ?? "Ayar kaydedilemedi.");
+      }
+    } finally {
+      setMpToggleSaving(false);
     }
   }
 
@@ -421,6 +462,56 @@ export function SettingsPage({
         {n11AutoErr && (
           <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#f87171" }}>
             {n11AutoErr}
+          </p>
+        )}
+      </section>
+
+      <section className="card">
+        <div className="section-header">
+          <h2 className="section-title">ERP Pazaryeri Aktif / Pasif Kontrolü</h2>
+          <span className={`badge ${mpToggleEnabled ? "badge-success" : "badge-neutral"}`}>
+            {mpToggleEnabled ? "Aktif" : "Pasif"}
+          </span>
+        </div>
+        <p style={{ margin: "0 0 12px", fontSize: "13px", color: "var(--text-secondary)" }}>
+          ERP ürün tablosundaki <strong>Pazaryeri</strong> butonundan Model + Renk bazında bağlı pazaryerlerine
+          (Trendyol, Hepsiburada, N11) doğrudan satışa açma ve kapatma (stok=0) isteği gönderilmesini kontrol eder.
+          Varsayılan olarak aktiftir.
+        </p>
+        {!isLiveMode || !sessionToken ? (
+          <p style={{ margin: 0, fontSize: "12.5px", color: "var(--text-secondary)" }}>
+            Bu ayar canlı Cloudflare Gateway oturumu açıkken yönetilir.
+          </p>
+        ) : (
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "10px",
+              cursor: mpToggleLoading || mpToggleSaving ? "wait" : "pointer",
+              fontSize: "13.5px",
+              fontWeight: 600,
+            }}
+          >
+            <input
+              type="checkbox"
+              disabled={mpToggleLoading || mpToggleSaving}
+              checked={mpToggleEnabled}
+              onChange={(e) => void handleToggleMarketplaceSetting(e.target.checked)}
+            />
+            <span>
+              ERP üzerinden pazaryerlerine (Trendyol, Hepsiburada, N11) doğrudan aktif/pasif gönderimini aç
+            </span>
+          </label>
+        )}
+        {mpToggleMsg && (
+          <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#4ade80" }}>
+            ✓ {mpToggleMsg}
+          </p>
+        )}
+        {mpToggleErr && (
+          <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#f87171" }}>
+            {mpToggleErr}
           </p>
         )}
       </section>

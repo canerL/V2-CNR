@@ -32,7 +32,9 @@ import {
 } from "./delta-engine.js";
 import {
   ensureMarketplaceActiveColumn,
+  getMarketplaceToggleSetting,
   pushMarketplaceActiveToggle,
+  setMarketplaceToggleSetting,
   type MarketplaceSkuInput,
 } from "./marketplace-sync.js";
 import { autoCreateMissingDraftProducts, clearPendingOutbox, drainOutboxToStorefronts } from "./outbox-drainer.js";
@@ -2433,6 +2435,37 @@ app.get("/internal/barcode/:code", async (c) => {
  * Toggle active/passive status for a model+color group directly across connected marketplaces
  * (Trendyol, Hepsiburada, N11) and persist the state in catalog_models.
  */
+app.get("/internal/settings/marketplace-toggle", async (c) => {
+  if (!c.env.DB) {
+    return c.json(
+      { ok: false, error: { code: "DB_UNAVAILABLE", message: "D1 veritabanı bağlı değil.", retryable: true } },
+      503,
+    );
+  }
+  const tenantId = c.get("tenantId");
+  const enabled = await getMarketplaceToggleSetting(c.env.DB, tenantId);
+  return c.json({ ok: true, data: { enabled } });
+});
+
+app.put("/internal/settings/marketplace-toggle", async (c) => {
+  if (!c.env.DB) {
+    return c.json(
+      { ok: false, error: { code: "DB_UNAVAILABLE", message: "D1 veritabanı bağlı değil.", retryable: true } },
+      503,
+    );
+  }
+  const tenantId = c.get("tenantId");
+  const body = (await c.req.json().catch(() => null)) as { enabled?: unknown } | null;
+  if (!body || typeof body.enabled !== "boolean") {
+    return c.json(
+      { ok: false, error: { code: "INVALID_PAYLOAD", message: "enabled (boolean) alanı gereklidir.", retryable: false } },
+      400,
+    );
+  }
+  const enabled = await setMarketplaceToggleSetting(c.env.DB, tenantId, body.enabled);
+  return c.json({ ok: true, data: { enabled } });
+});
+
 app.post("/internal/marketplace/toggle-active", async (c) => {
   if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
     return c.json(
@@ -2442,6 +2475,20 @@ app.post("/internal/marketplace/toggle-active", async (c) => {
   }
 
   const tenantId = c.get("tenantId");
+  const settingEnabled = await getMarketplaceToggleSetting(c.env.DB, tenantId);
+  if (!settingEnabled) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "MARKETPLACE_TOGGLE_DISABLED",
+          message: "Pazaryeri aktif/pasif kontrolü Ayarlar ekranından kapatılmış. İşlem yapmak için önce Ayarlar'dan açın.",
+          retryable: false,
+        },
+      },
+      403,
+    );
+  }
   const body = (await c.req.json().catch(() => null)) as {
     connectionId?: string;
     groupKey?: string;
@@ -2489,6 +2536,8 @@ app.post("/internal/marketplace/toggle-active", async (c) => {
 
   const skus: MarketplaceSkuInput[] = skuRows.results.map((r) => ({
     barcode: r.barcode,
+    productCode: r.product_code,
+    colorCode: r.color_code,
     stockQuantity: r.stock_quantity,
     marketplaceListMinor: r.marketplace_list_minor,
     marketplaceSaleMinor: r.marketplace_sale_minor,

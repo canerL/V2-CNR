@@ -22,6 +22,7 @@ import {
   apiConnectListLogs,
   apiConnectListModels,
   apiConnectListProducts,
+  apiConnectGetMarketplaceToggleSetting,
   apiConnectListStorefronts,
   apiConnectLookupBarcode,
   apiConnectOverview,
@@ -230,6 +231,7 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
   const [togglingActiveKey, setTogglingActiveKey] = useState<string | null>(null);
   const [togglingDealerKey, setTogglingDealerKey] = useState<string | null>(null);
   const [togglingMarketplaceKey, setTogglingMarketplaceKey] = useState<string | null>(null);
+  const [marketplaceToggleEnabled, setMarketplaceToggleEnabled] = useState<boolean>(true);
   const [openingSiteKey, setOpeningSiteKey] = useState<string | null>(null);
   const [deletingModelKey, setDeletingModelKey] = useState<string | null>(null);
   const [runningAutoDrafts, setRunningAutoDrafts] = useState(false);
@@ -262,9 +264,15 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
 
   const loadStorefronts = useCallback(async (): Promise<void> => {
     if (!isLiveMode || !sessionToken) return;
-    const res = await apiConnectListStorefronts(gatewayUrl, sessionToken);
+    const [res, mpSetting] = await Promise.all([
+      apiConnectListStorefronts(gatewayUrl, sessionToken),
+      apiConnectGetMarketplaceToggleSetting(gatewayUrl, sessionToken),
+    ]);
     if (res.ok && res.data) {
       setStorefronts(res.data);
+    }
+    if (mpSetting.ok && mpSetting.data) {
+      setMarketplaceToggleEnabled(mpSetting.data.enabled);
     }
   }, [gatewayUrl, isLiveMode, sessionToken]);
 
@@ -798,6 +806,10 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
 
   async function handleQuickToggleMarketplace(model: ErpGroupedModelRow): Promise<void> {
     if (!sessionToken) return;
+    if (!marketplaceToggleEnabled) {
+      setErrorMsg("Pazaryeri aktif/pasif kontrolü Ayarlar ekranından kapatılmış. İşlem yapmak için önce Ayarlar'dan açın.");
+      return;
+    }
     const nextActive = !model.marketplaceActive;
     if (nextActive && model.marketplaceSaleMinor <= 0) {
       setErrorMsg("Pazaryeri satış fiyatı 0 TL olan ürün pazaryerlerinde aktif edilemez.");
@@ -2210,23 +2222,25 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                                 className={`badge ${model.marketplaceActive ? "badge-success" : "badge-neutral"}`}
                                 disabled={togglingMarketplaceKey === model.groupKey}
                                 title={
-                                  !model.marketplaceActive && model.marketplaceSaleMinor <= 0
-                                    ? "Pazaryeri satış fiyatı 0 TL olduğu için aktif edilemez"
-                                    : model.marketplaceActive
-                                      ? "Tıklayarak ürünü tüm bağlı pazaryerlerinde (Trendyol, Hepsiburada, N11) satışa kapat"
-                                      : "Tıklayarak ürünü tüm bağlı pazaryerlerinde (Trendyol, Hepsiburada, N11) satışa aç"
+                                  !marketplaceToggleEnabled
+                                    ? "Ayarlar ekranından kapatılmış — açmak için Ayarlar'a gidin"
+                                    : !model.marketplaceActive && model.marketplaceSaleMinor <= 0
+                                      ? "Pazaryeri satış fiyatı 0 TL olduğu için aktif edilemez"
+                                      : model.marketplaceActive
+                                        ? "Tıklayarak ürünü tüm bağlı pazaryerlerinde (Trendyol, Hepsiburada, N11) satışa kapat"
+                                        : "Tıklayarak ürünü tüm bağlı pazaryerlerinde (Trendyol, Hepsiburada, N11) satışa aç"
                                 }
                                 style={{
                                   cursor:
                                     togglingMarketplaceKey === model.groupKey
                                       ? "wait"
-                                      : !model.marketplaceActive && model.marketplaceSaleMinor <= 0
+                                      : !marketplaceToggleEnabled || (!model.marketplaceActive && model.marketplaceSaleMinor <= 0)
                                         ? "not-allowed"
                                         : "pointer",
                                   border: model.marketplaceActive
                                     ? "1px solid rgba(22, 163, 74, 0.35)"
                                     : "1px solid rgba(100, 116, 139, 0.28)",
-                                  opacity: !model.marketplaceActive && model.marketplaceSaleMinor <= 0 ? 0.65 : 1,
+                                  opacity: !marketplaceToggleEnabled || (!model.marketplaceActive && model.marketplaceSaleMinor <= 0) ? 0.65 : 1,
                                   display: "inline-flex",
                                   alignItems: "center",
                                   gap: "5px",
