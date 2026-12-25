@@ -1,0 +1,14 @@
+{
+  "targets": [
+    {
+      "id": "ana-saas",
+      "label": "Ana Cloudflare Hesabim (SaaS)",
+      "accountId": "BURAYA_32_KARAKTERLIK_ACCOUNT_ID",
+      "apiToken": "BURAYA_CLOUDFLARE_API_TOKEN",
+      "databaseName": "omni-commerce-core",
+      "databaseId": "BURAYA_D1_DATABASE_UUID",
+      "gatewayUrl": "",
+      "enabled": true
+    }
+  ]
+}

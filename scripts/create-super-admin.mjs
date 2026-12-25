@@ -39,6 +39,7 @@ async function hashPasswordPbkdf2(password) {
 
 const ALL_DEPARTMENTS = [
   "overview",
+  "connect",
   "channels",
   "orders",
   "products",
@@ -84,7 +85,7 @@ async function main() {
 
     const sql = [
       `INSERT INTO tenants (id, code, display_name, status) VALUES ('${escapeSql(tenantId)}', '${escapeSql(tenantCode)}', '${escapeSql(tenantName)}', 'active');`,
-      `INSERT INTO users (id, tenant_id, username, password_hash, password_salt, full_name, email, phone_e164, role, is_active, created_by_user_id) VALUES ('${escapeSql(userId)}', '${escapeSql(tenantId)}', '${escapeSql(username)}', '${hashHex}', '${saltHex}', '${escapeSql(fullName)}', ${email ? `'${escapeSql(email)}'` : "NULL"}, ${phone ? `'${escapeSql(phone)}'` : "NULL"}, 'super_admin', 1, '${escapeSql(userId)}');`,
+      `INSERT INTO users (id, tenant_id, username, password_hash, password_salt, full_name, email, phone_e164, role, is_active, is_platform_admin, created_by_user_id) VALUES ('${escapeSql(userId)}', '${escapeSql(tenantId)}', '${escapeSql(username)}', '${hashHex}', '${saltHex}', '${escapeSql(fullName)}', ${email ? `'${escapeSql(email)}'` : "NULL"}, ${phone ? `'${escapeSql(phone)}'` : "NULL"}, 'super_admin', 1, 1, '${escapeSql(userId)}');`,
       permStatements,
     ].join("\n");
 

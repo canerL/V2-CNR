@@ -15,3 +15,6 @@ release/
 *.sqlite-wal
 .DS_Store
 Thumbs.db
+scripts/deploy-targets.local.json
+**/wrangler.deploy.tmp.toml
+**/admin-seed.tmp.sql
