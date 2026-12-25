@@ -969,39 +969,51 @@ app.get("/internal/cargo-label", async (c) => {
   let note: string | undefined;
   let resolvedTracking = order.trackingNumber;
 
-  if (channel?.provider === "trendyol" && order.trackingNumber) {
-    const res = await fetchTrendyolCommonLabel(channel, order.trackingNumber);
-    if (res.zpl) {
-      format = "zpl";
-      source = "Trendyol Ortak Barkod (ZPL)";
-      zpl = res.zpl;
-      zplSize = "4x6";
-      zplRotation = 0;
-      official = true;
-    } else if (res.error) {
-      note = res.error;
+  const isMarketplaceCommonLabel =
+    channel?.provider === "trendyol" || channel?.provider === "hepsiburada";
+
+  if (channel?.provider === "trendyol") {
+    if (order.trackingNumber) {
+      const res = await fetchTrendyolCommonLabel(channel, order.trackingNumber);
+      if (res.zpl) {
+        format = "zpl";
+        source = "Trendyol Ortak Barkod (ZPL)";
+        zpl = res.zpl;
+        zplSize = "4x6";
+        zplRotation = 0;
+        official = true;
+      } else if (res.error) {
+        note = res.error;
+      }
+    } else {
+      note = "Trendyol kargo takip numarası henüz oluşmadı; takip kodu gelince tekrar deneyin.";
     }
-  } else if (channel?.provider === "hepsiburada" && order.shipmentPackageId) {
-    const res = await fetchHepsiburadaCommonLabel(channel, order.shipmentPackageId);
-    if (res.imageDataUrl) {
-      format = "png";
-      source = "Hepsiburada Ortak Barkod (PNG)";
-      imageDataUrl = res.imageDataUrl;
-      official = true;
-    } else if (res.zpl) {
-      format = "zpl";
-      source = "Hepsiburada Ortak Barkod (ZPL)";
-      zpl = res.zpl;
-      zplSize = "4x6";
-      zplRotation = 0;
-      official = true;
-    } else if (res.error) {
-      note = res.error;
+  } else if (channel?.provider === "hepsiburada") {
+    if (order.shipmentPackageId) {
+      const res = await fetchHepsiburadaCommonLabel(channel, order.shipmentPackageId);
+      if (res.imageDataUrl) {
+        format = "png";
+        source = "Hepsiburada Ortak Barkod (PNG)";
+        imageDataUrl = res.imageDataUrl;
+        official = true;
+      } else if (res.zpl) {
+        format = "zpl";
+        source = "Hepsiburada Ortak Barkod (ZPL)";
+        zpl = res.zpl;
+        zplSize = "4x6";
+        zplRotation = 0;
+        official = true;
+      } else if (res.error) {
+        note = res.error;
+      }
+    } else {
+      note = "Hepsiburada paket numarası henüz oluşmadı; paket kodu gelince tekrar deneyin.";
     }
   }
 
-  // Direct carrier API (DHL eCommerce / MNG or HepsiJet) from tenant's Kanallar config
-  if (format === "fallback") {
+  // Direct carrier API (DHL eCommerce / MNG or HepsiJet) ONLY for non-common-label channels
+  // Never create a duplicate company-billed shipment when Trendyol/Hepsiburada common-label fails
+  if (format === "fallback" && !isMarketplaceCommonLabel) {
     const carrierKey = detectOfficialCarrier(order.cargo);
     if (carrierKey === "dhl") {
       const dhlChannel = agg.channels.find((ch) => ch.provider === "dhl_mng" && ch.isEnabled);

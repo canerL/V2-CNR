@@ -323,7 +323,10 @@ export async function fetchDhlMngOfficialLabel(
   const creds = parseDhlCreds(channel);
   const mpShort = order.channelProvider === "n11" ? "N11" : "";
   const mpSale =
-    order.channelProvider === "n11" && order.trackingNumber && /^[A-Za-z0-9_-]{4,20}$/.test(order.trackingNumber)
+    order.channelProvider === "n11" &&
+    order.trackingNumber &&
+    order.trackingNumber.toUpperCase() !== order.rawOrderCode.toUpperCase() &&
+    /^[A-Za-z0-9_-]{4,20}$/.test(order.trackingNumber)
       ? order.trackingNumber
       : "";
   const rawRef = mpSale || order.rawOrderCode || order.orderCode;

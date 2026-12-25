@@ -907,6 +907,21 @@ const TRENDYOL_STATUS_MAP: Record<string, string> = {
   Cancelled: "İptal Edildi",
 };
 
+function disambiguateMultiPackageOrderCodes(list: readonly AdapterOrderRecord[]): AdapterOrderRecord[] {
+  const counts = new Map<string, number>();
+  for (const o of list) {
+    counts.set(o.orderCode, (counts.get(o.orderCode) ?? 0) + 1);
+  }
+  const seen = new Map<string, number>();
+  return list.map((o) => {
+    if ((counts.get(o.orderCode) ?? 0) <= 1) return o;
+    const idx = (seen.get(o.orderCode) ?? 0) + 1;
+    seen.set(o.orderCode, idx);
+    const suffix = o.shipmentPackageId ? o.shipmentPackageId.slice(-6) : `P${idx}`;
+    return { ...o, orderCode: `${o.orderCode}#${suffix}` };
+  });
+}
+
 function mapTrendyolPackage(
   raw: Record<string, unknown>,
   channel: ResolvedChannelConfig,
@@ -927,7 +942,7 @@ function mapTrendyolPackage(
   const cityDistrict = [str(ship.district), str(ship.city)].filter(Boolean).join(" / ");
   const addressSummary = [str(ship.fullAddress || ship.address1), cityDistrict].filter(Boolean).join(" - ");
   const cargo = normalizeCarrierName(str(raw.cargoProviderName));
-  const trackingNumber = str(raw.cargoTrackingNumber) || orderNumber;
+  const trackingNumber = str(raw.cargoTrackingNumber);
   const rawStatus = str(raw.status);
 
   const lines = asArray(raw.lines).map((line): AdapterOrderLine => {
@@ -1015,12 +1030,14 @@ async function fetchTrendyolOrders(
       };
     }
     const json = asRecord(await res.json().catch(() => ({})));
-    const orders = asArray(json.content).map((item) => {
-      const raw = asRecord(item);
-      const st = str(raw.status);
-      const isCanc = st === "Cancelled" || st === "Returned";
-      return mapTrendyolPackage(raw, channel, isCanc);
-    });
+    const orders = disambiguateMultiPackageOrderCodes(
+      asArray(json.content).map((item) => {
+        const raw = asRecord(item);
+        const st = str(raw.status);
+        const isCanc = st === "Cancelled" || st === "Returned";
+        return mapTrendyolPackage(raw, channel, isCanc);
+      }),
+    );
     return { orders, cancelled: [] };
   }
 
@@ -1041,12 +1058,16 @@ async function fetchTrendyolOrders(
   }
 
   const activeJson = asRecord(await activeRes.json().catch(() => ({})));
-  const orders = asArray(activeJson.content).map((item) => mapTrendyolPackage(asRecord(item), channel, false));
+  const orders = disambiguateMultiPackageOrderCodes(
+    asArray(activeJson.content).map((item) => mapTrendyolPackage(asRecord(item), channel, false)),
+  );
 
   let cancelled: AdapterOrderRecord[] = [];
   if (cancelRes && cancelRes.ok) {
     const cancelJson = asRecord(await cancelRes.json().catch(() => ({})));
-    cancelled = asArray(cancelJson.content).map((item) => mapTrendyolPackage(asRecord(item), channel, true));
+    cancelled = disambiguateMultiPackageOrderCodes(
+      asArray(cancelJson.content).map((item) => mapTrendyolPackage(asRecord(item), channel, true)),
+    );
   }
 
   return { orders, cancelled };
@@ -1126,24 +1147,27 @@ export async function fetchTrendyolCommonLabel(
   if (postRes.ok) {
     const zplImmediate = extractZpl(postText);
     if (zplImmediate) return { zpl: zplImmediate };
-    const t2 = Date.now();
-    const retryRes = await fetch(`${baseUrl}?format=ZPL`, { headers, signal: AbortSignal.timeout(12000) });
-    const retryText = await retryRes.text();
-    steps?.push({
-      title: "Trendyol Common Label Tekrar Oku (GET)",
-      method: "GET",
-      url: `${baseUrl}?format=ZPL`,
-      status: retryRes.status,
-      ok: retryRes.ok,
-      durationMs: Date.now() - t2,
-      requestPreview: `trackingNumber=${trackingNumber}`,
-      responsePreview: retryText.slice(0, 600),
-    });
-    const zpl = extractZpl(retryText);
-    if (zpl) return { zpl };
+    for (const delayMs of [1200, 1500]) {
+      await new Promise((r) => setTimeout(r, delayMs));
+      const t2 = Date.now();
+      const retryRes = await fetch(`${baseUrl}?format=ZPL`, { headers, signal: AbortSignal.timeout(12000) });
+      const retryText = await retryRes.text();
+      steps?.push({
+        title: `Trendyol Common Label Tekrar Oku (GET, ${delayMs}ms)`,
+        method: "GET",
+        url: `${baseUrl}?format=ZPL`,
+        status: retryRes.status,
+        ok: retryRes.ok,
+        durationMs: Date.now() - t2,
+        requestPreview: `trackingNumber=${trackingNumber}`,
+        responsePreview: retryText.slice(0, 600),
+      });
+      const zpl = extractZpl(retryText);
+      if (zpl) return { zpl };
+    }
   }
 
-  return { error: `Trendyol ortak barkod alınamadı (HTTP ${getRes.status})` };
+  return { error: `Trendyol ortak barkod alınamadı (GET HTTP ${getRes.status}, POST HTTP ${postRes.status})` };
 }
 
 // ---------- HEPSIBURADA ADAPTER ----------
@@ -1272,17 +1296,21 @@ async function fetchHepsiburadaOrders(
 
   const activeJson = await activeRes.json().catch(() => []);
   const rawList = Array.isArray(activeJson) ? activeJson : asArray(asRecord(activeJson).items);
-  const orders = rawList.map((item) => mapHepsiburadaPackage(asRecord(item), channel, false));
+  const orders = disambiguateMultiPackageOrderCodes(
+    rawList.map((item) => mapHepsiburadaPackage(asRecord(item), channel, false)),
+  );
 
   let cancelled: AdapterOrderRecord[] = [];
   if (cancelRes && cancelRes.ok) {
     const cancelJson = await cancelRes.json().catch(() => []);
     const cancelList = Array.isArray(cancelJson) ? cancelJson : asArray(asRecord(cancelJson).items);
-    cancelled = cancelList.map((item) => mapHepsiburadaPackage(asRecord(item), channel, true));
+    cancelled = disambiguateMultiPackageOrderCodes(
+      cancelList.map((item) => mapHepsiburadaPackage(asRecord(item), channel, true)),
+    );
   }
 
   if (opts?.includeAllStatuses) {
-    return { orders: [...orders, ...cancelled], cancelled: [] };
+    return { orders: disambiguateMultiPackageOrderCodes([...orders, ...cancelled]), cancelled: [] };
   }
 
   return { orders, cancelled };
@@ -1425,7 +1453,7 @@ async function fetchN11Orders(
         qty: Math.max(1, num(l.quantity, 1)),
       };
     });
-    const trackingNumber = str(raw.cargoTrackingNumber) || str(raw.cargoSenderNumber) || orderNumber;
+    const trackingNumber = str(raw.cargoTrackingNumber) || str(raw.cargoSenderNumber);
     return {
       orderCode: `${prefix}${orderNumber}`,
       rawOrderCode: orderNumber,
@@ -1458,7 +1486,7 @@ async function fetchN11Orders(
           })()
         : {}),
       canPrintLabel: !isCancelled && Boolean(trackingNumber),
-      labelBlockedReason: "",
+      labelBlockedReason: !trackingNumber ? "Gönderi kodu bekleniyor" : "",
       totalPrice: num(raw.totalAmount, 0),
       currency: "TRY",
       items: lines,
