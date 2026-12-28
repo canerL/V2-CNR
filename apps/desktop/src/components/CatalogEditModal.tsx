@@ -677,14 +677,20 @@ export function CatalogEditModal({
     setErrorMsg(null);
 
     Array.from(files).forEach((file) => {
-      if (file.size > 5_000_000) {
-        setErrorMsg(`"${file.name}" 5 MB sınırını aşıyor. Daha küçük bir görsel seçin.`);
+      if (file.size > 10_000_000) {
+        setErrorMsg(`"${file.name}" 10 MB sınırını aşıyor. Daha küçük bir görsel seçin.`);
         return;
       }
       const reader = new FileReader();
+      reader.onerror = () => {
+        setErrorMsg(`"${file.name}" okunamadı.`);
+      };
       reader.onload = () => {
         const dataUrl = typeof reader.result === "string" ? reader.result : "";
-        if (!dataUrl) return;
+        if (!dataUrl) {
+          setErrorMsg(`"${file.name}" boş görsel verisi döndürdü.`);
+          return;
+        }
         setImages((prev) =>
           normalizeImageOrder([
             ...prev,
@@ -1089,6 +1095,28 @@ export function CatalogEditModal({
         setPrimaryCategoryId(effectivePrimaryCategoryId);
       }
 
+      const willPushImagesDirectly = Boolean(storefront) && pushImages;
+      const hasInlineDataImages = images.some((img) => img.url.startsWith("data:"));
+      if (!willPushImagesDirectly && hasInlineDataImages && JSON.stringify(images).length > 900_000) {
+        const errText =
+          "Büyük görselleri sıkıştırmadan yüklemek için 'Görselleri & Sırasını Gönder' seçeneğini açık bırakın.";
+        setErrorMsg(errText);
+        setSaveLog({
+          ok: false,
+          status: "error",
+          timestamp: nowTime,
+          summary: errText,
+          errors: [errText],
+          rawJson: { ok: false, error: errText, results: { dbSaved: false } },
+        });
+        setLogExpanded(true);
+        return;
+      }
+
+      const imagesForDb = willPushImagesDirectly
+        ? normalizeImageOrder(images.filter((img) => !img.url.startsWith("data:")))
+        : [...images];
+
       const res = await apiConnectSaveCatalogModel(gatewayUrl, sessionToken, {
         connectionId: model.connectionId,
         groupKey: model.groupKey,
@@ -1101,7 +1129,7 @@ export function CatalogEditModal({
         dealerActive,
         dealerGroupCode: dealerGroupCode.trim() || defaultDealerId || "",
         dealerPriceMinor,
-        images: [...images],
+        images: [...imagesForDb],
         categoryIds: [...selectedCategoryIds],
         primaryCategoryId: effectivePrimaryCategoryId,
         seoTitle: seoTitle.trim(),
@@ -1179,6 +1207,7 @@ export function CatalogEditModal({
             pushFilters,
           },
           ...(filterAssignments.length > 0 ? { filterAssignments } : {}),
+          ...(pushImages ? { images: [...images] } : {}),
         });
 
         if (pushRes.ok && pushRes.data) {
@@ -1472,7 +1501,7 @@ export function CatalogEditModal({
                   </div>
                   <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
                     <label className="btn btn-secondary" style={{ cursor: "pointer" }}>
-                      + Görsel Yükle (Max 1 MB)
+                      + Görsel Yükle (Max 10 MB)
                       <input
                         type="file"
                         accept="image/*"

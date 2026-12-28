@@ -1368,8 +1368,19 @@ app.put("/internal/catalog/model", async (c) => {
   const body: unknown = await c.req.json().catch(() => null);
   const parsed = SaveCatalogModelInputSchema.safeParse(body);
   if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0];
+    const detail = firstIssue
+      ? ` (${firstIssue.path.join(".") || "alan"}: ${firstIssue.message})`
+      : "";
     return c.json(
-      { ok: false, error: { code: "INVALID_CATALOG_INPUT", message: "Geçersiz ürün düzenleme verisi.", retryable: false } },
+      {
+        ok: false,
+        error: {
+          code: "INVALID_CATALOG_INPUT",
+          message: `Geçersiz ürün düzenleme verisi.${detail}`,
+          retryable: false,
+        },
+      },
       422,
     );
   }

@@ -1496,6 +1496,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
       pushFilters?: boolean;
     };
     filterAssignments?: readonly (StorefrontAssignedFilter & { inputType?: "multi" | "single" | "decimal" })[];
+    images?: readonly CatalogImageItem[];
   } | null;
 
   if (!body?.connectionId || !body.groupKey) {
@@ -2402,10 +2403,17 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
     // 7. Product images upload, deletion & sort order sync (T-Soft v3 /catalog/product-images)
     if (body.flags?.pushImages) {
       let rawDesiredImages: CatalogImageItem[] = [];
-      try {
-        rawDesiredImages = JSON.parse(catRow.images_json || "[]") as CatalogImageItem[];
-      } catch {
-        rawDesiredImages = [];
+      if (Array.isArray(body.images)) {
+        rawDesiredImages = body.images.filter(
+          (img): img is CatalogImageItem =>
+            Boolean(img && typeof img.url === "string" && img.url.trim().length > 0),
+        );
+      } else {
+        try {
+          rawDesiredImages = JSON.parse(catRow.images_json || "[]") as CatalogImageItem[];
+        } catch {
+          rawDesiredImages = [];
+        }
       }
       const desiredImages = rawDesiredImages.filter((img) => Boolean(img?.url?.trim()));
       try {

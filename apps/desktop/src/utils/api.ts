@@ -1,5 +1,6 @@
 import type {
   CatalogCategoryNode,
+  CatalogImageItem,
   CatalogModelOverride,
   ConnectOverviewStats,
   CreateChannelConnectionInput,
@@ -869,6 +870,7 @@ export async function apiConnectPushStorefrontModel(
     readonly filterAssignments?: readonly (StorefrontAssignedFilter & {
       readonly inputType?: "multi" | "single" | "decimal";
     })[];
+    readonly images?: readonly CatalogImageItem[];
   },
 ): Promise<ApiCallResult<StorefrontPushModelResult>> {
   return requestGateway(
@@ -879,7 +881,7 @@ export async function apiConnectPushStorefrontModel(
       method: "POST",
       body: JSON.stringify(payload),
     },
-    30000,
+    90000,
   );
 }
 
