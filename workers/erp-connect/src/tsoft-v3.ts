@@ -1943,8 +1943,158 @@ export interface TsoftVariantRecord {
   readonly id: string;
   readonly productId: string;
   readonly barcode: string;
+  readonly sku: string;
+  readonly variantCode: string;
   readonly code: string;
   readonly stock: number;
+  readonly salePrice: number | null;
+  readonly salePriceDiscount: number | null;
+}
+
+export function tsoftVariantMatchesIdentifier(variant: TsoftVariantRecord, identifier: string): boolean {
+  const needle = identifier.trim().toUpperCase();
+  if (!needle) return false;
+  if (variant.barcode.trim().length > 0) {
+    return variant.barcode.trim().toUpperCase() === needle;
+  }
+  return (
+    (variant.sku.trim().length > 0 && variant.sku.trim().toUpperCase() === needle) ||
+    (variant.variantCode.trim().length > 0 && variant.variantCode.trim().toUpperCase() === needle) ||
+    (variant.code.trim().length > 0 && variant.code.trim().toUpperCase() === needle)
+  );
+}
+
+export interface UniqueVariantMatchResult<T> {
+  readonly matchedByVariantId: Map<string, T>;
+  readonly conflictedVariantIds: Set<string>;
+  readonly claimedErpKeys: Set<string>;
+  readonly conflictedKeys: Set<string>;
+}
+
+/**
+ * Conflict-free 1-to-1 variant matching:
+ * 1) Exact barcode matches take strict priority. Duplicate barcodes on T-Soft are marked conflicted.
+ * 2) Fallback sku/variantCode/code matching ONLY applies to variants with an empty barcode AND
+ *    ONLY to ERP keys not already claimed by a barcode match and not shared by multiple variants.
+ */
+export function buildUniqueVariantMatches<T>(
+  liveVariants: readonly TsoftVariantRecord[],
+  erpByKey: ReadonlyMap<string, T>,
+): UniqueVariantMatchResult<T> {
+  const matchedByVariantId = new Map<string, T>();
+  const conflictedVariantIds = new Set<string>();
+  const claimedErpKeys = new Set<string>();
+  const conflictedKeys = new Set<string>();
+
+  // Pass 1: exact barcode count & matching
+  const variantsByBarcode = new Map<string, TsoftVariantRecord[]>();
+  for (const lv of liveVariants) {
+    const bc = lv.barcode.trim().toUpperCase();
+    if (!bc) continue;
+    const arr = variantsByBarcode.get(bc) ?? [];
+    arr.push(lv);
+    variantsByBarcode.set(bc, arr);
+  }
+
+  for (const [bc, arr] of variantsByBarcode.entries()) {
+    if (arr.length > 1) {
+      conflictedKeys.add(bc);
+      for (const lv of arr) conflictedVariantIds.add(lv.id);
+      continue;
+    }
+    const lv = arr[0];
+    if (!lv) continue;
+    const hit = erpByKey.get(bc);
+    if (hit !== undefined) {
+      matchedByVariantId.set(lv.id, hit);
+      claimedErpKeys.add(bc);
+    }
+  }
+
+  // Pass 2: fallback sku/variantCode/code ONLY for variants with empty barcode & unclaimed ERP keys
+  const fallbackCandidatesByErpKey = new Map<string, TsoftVariantRecord[]>();
+  for (const lv of liveVariants) {
+    if (matchedByVariantId.has(lv.id) || conflictedVariantIds.has(lv.id)) continue;
+    // If variant already has its own non-empty barcode that didn't match ERP, never cross-match via sku/variantCode
+    if (lv.barcode.trim().length > 0) continue;
+    const altKeys = new Set<string>();
+    for (const raw of [lv.sku, lv.variantCode, lv.code]) {
+      const k = raw.trim().toUpperCase();
+      if (k && erpByKey.has(k)) altKeys.add(k);
+    }
+    if (altKeys.size > 1) {
+      conflictedVariantIds.add(lv.id);
+      for (const k of altKeys) conflictedKeys.add(k);
+      continue;
+    }
+    for (const k of altKeys) {
+      if (claimedErpKeys.has(k) || conflictedKeys.has(k)) {
+        conflictedVariantIds.add(lv.id);
+        conflictedKeys.add(k);
+        continue;
+      }
+      const arr = fallbackCandidatesByErpKey.get(k) ?? [];
+      arr.push(lv);
+      fallbackCandidatesByErpKey.set(k, arr);
+    }
+  }
+
+  for (const [k, arr] of fallbackCandidatesByErpKey.entries()) {
+    if (arr.length > 1) {
+      conflictedKeys.add(k);
+      for (const lv of arr) conflictedVariantIds.add(lv.id);
+      continue;
+    }
+    const lv = arr[0];
+    if (!lv) continue;
+    const hit = erpByKey.get(k);
+    if (hit !== undefined) {
+      matchedByVariantId.set(lv.id, hit);
+      claimedErpKeys.add(k);
+    }
+  }
+
+  return { matchedByVariantId, conflictedVariantIds, claimedErpKeys, conflictedKeys };
+}
+
+export function findUniqueVariantInList(
+  variants: readonly TsoftVariantRecord[],
+  identifier: string,
+  allModelErpKeys?: ReadonlySet<string>,
+): { readonly variant: TsoftVariantRecord | null; readonly conflicted: boolean } {
+  const needle = identifier.trim().toUpperCase();
+  if (!needle) return { variant: null, conflicted: false };
+
+  const erpByKey = new Map<string, string>();
+  erpByKey.set(needle, needle);
+  if (allModelErpKeys) {
+    for (const rawKey of allModelErpKeys) {
+      const k = rawKey.trim().toUpperCase();
+      if (k) erpByKey.set(k, k);
+    }
+  }
+
+  const { matchedByVariantId, conflictedVariantIds, conflictedKeys } = buildUniqueVariantMatches(variants, erpByKey);
+  if (conflictedKeys.has(needle)) {
+    return { variant: null, conflicted: true };
+  }
+  for (const lv of variants) {
+    if (matchedByVariantId.get(lv.id) === needle) {
+      return { variant: lv, conflicted: false };
+    }
+  }
+  for (const lv of variants) {
+    if (!conflictedVariantIds.has(lv.id)) continue;
+    if (
+      lv.barcode.trim().toUpperCase() === needle ||
+      lv.sku.trim().toUpperCase() === needle ||
+      lv.variantCode.trim().toUpperCase() === needle ||
+      lv.code.trim().toUpperCase() === needle
+    ) {
+      return { variant: null, conflicted: true };
+    }
+  }
+  return { variant: null, conflicted: false };
 }
 
 function parseVariantItem(item: Record<string, unknown>): TsoftVariantRecord | null {
@@ -1956,15 +2106,24 @@ function parseVariantItem(item: Record<string, unknown>): TsoftVariantRecord | n
     | Record<string, unknown>
     | undefined;
   const productId = String(attrs.productId ?? attrs.product_id ?? prodRel?.id ?? "").trim();
-  const barcode = String(attrs.barcode ?? attrs.productBarcode ?? "").trim();
-  const code = String(attrs.code ?? attrs.subProductCode ?? attrs.sku ?? "").trim();
+  const barcode = String(attrs.productBarcode ?? attrs.barcode ?? "").trim();
+  const sku = String(attrs.sku ?? attrs.subProductCode ?? "").trim();
+  const variantCode = String(attrs.variantCode ?? attrs.wsSubProductCode ?? "").trim();
+  const code = String(attrs.code ?? sku ?? variantCode ?? "").trim();
   const stockRaw = Number(attrs.stock ?? 0);
+  const salePriceRaw = attrs.salePrice !== undefined && attrs.salePrice !== null ? Number(attrs.salePrice) : NaN;
+  const salePriceDiscountRaw =
+    attrs.salePriceDiscount !== undefined && attrs.salePriceDiscount !== null ? Number(attrs.salePriceDiscount) : NaN;
   return {
     id,
     productId,
     barcode,
+    sku,
+    variantCode,
     code,
     stock: Number.isFinite(stockRaw) ? stockRaw : 0,
+    salePrice: Number.isFinite(salePriceRaw) ? salePriceRaw : null,
+    salePriceDiscount: Number.isFinite(salePriceDiscountRaw) ? salePriceDiscountRaw : null,
   };
 }
 
@@ -1974,23 +2133,41 @@ export async function tsoftFetchVariantsByProductId(
   accessToken: string,
   productId: string,
 ): Promise<readonly TsoftVariantRecord[]> {
-  try {
+  const PAGE_SIZE = 100;
+  const MAX_PAGES = 50;
+  const results: TsoftVariantRecord[] = [];
+  const seenIds = new Set<string>();
+
+  for (let pageNumber = 1; pageNumber <= MAX_PAGES; pageNumber += 1) {
     const json = await tsoftGetJson(
       storeDomain,
       apiVersion,
       accessToken,
-      `/catalog/variants?filter[productId]=${encodeURIComponent(productId)}&page[size]=100`,
+      `/catalog/variants?filter[productId]=${encodeURIComponent(productId)}&page[size]=${PAGE_SIZE}&page[number]=${pageNumber}`,
     );
-    const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
-    const results: TsoftVariantRecord[] = [];
+    if (!Array.isArray(json.data)) {
+      throw new Error(`T-Soft varyant listesi geçersiz yanıt döndürdü (productId=${productId}, page=${pageNumber}).`);
+    }
+    const items = json.data as Array<Record<string, unknown>>;
+    let addedOnPage = 0;
     for (const item of items) {
       const parsed = parseVariantItem(item);
-      if (parsed) results.push(parsed);
+      if (parsed && !seenIds.has(parsed.id)) {
+        seenIds.add(parsed.id);
+        results.push(parsed);
+        addedOnPage += 1;
+      }
     }
-    return results;
-  } catch {
-    return [];
+    const links = json.links as Record<string, unknown> | undefined;
+    const hasNextLink = links ? Boolean(links.next) : undefined;
+    if (items.length < PAGE_SIZE || addedOnPage === 0 || hasNextLink === false) {
+      return results;
+    }
+    if (pageNumber === MAX_PAGES) {
+      throw new Error(`T-Soft varyant listesi ${MAX_PAGES} sayfa sınırını aştı (productId=${productId}).`);
+    }
   }
+  return results;
 }
 
 export async function tsoftFindVariantByBarcode(
@@ -2001,21 +2178,50 @@ export async function tsoftFindVariantByBarcode(
 ): Promise<TsoftVariantRecord | null> {
   const clean = barcode.trim();
   if (!clean) return null;
-  const paths = [
-    `/catalog/variants?filter[barcode]=${encodeURIComponent(clean)}&page[size]=10`,
-    `/catalog/variants?filter[search]=${encodeURIComponent(clean)}&filter[searchFields]=barcode&page[size]=10`,
+  const needle = clean.toUpperCase();
+  const barcodePaths = [
+    `/catalog/variants?filter[exact.productBarcode]=${encodeURIComponent(clean)}&page[size]=10`,
+    `/catalog/variants?filter[productBarcode]=${encodeURIComponent(clean)}&page[size]=10`,
   ];
-  for (const path of paths) {
+  for (const path of barcodePaths) {
     try {
       const json = await tsoftGetJson(storeDomain, apiVersion, accessToken, path);
       const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+      const exactHits: TsoftVariantRecord[] = [];
       for (const item of items) {
         const parsed = parseVariantItem(item);
-        if (!parsed) continue;
-        if (parsed.barcode === clean || parsed.code === clean) {
-          return parsed;
+        if (parsed && parsed.barcode.trim().toUpperCase() === needle) {
+          exactHits.push(parsed);
         }
       }
+      if (exactHits.length === 1) return exactHits[0] ?? null;
+      if (exactHits.length > 1) return null; // Ambiguous duplicate barcode — refuse to guess
+    } catch {
+      // Try next query variant
+    }
+  }
+  const fallbackPaths = [
+    `/catalog/variants?filter[exact.sku]=${encodeURIComponent(clean)}&page[size]=10`,
+    `/catalog/variants?filter[exact.variantCode]=${encodeURIComponent(clean)}&page[size]=10`,
+  ];
+  for (const path of fallbackPaths) {
+    try {
+      const json = await tsoftGetJson(storeDomain, apiVersion, accessToken, path);
+      const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+      const hits: TsoftVariantRecord[] = [];
+      for (const item of items) {
+        const parsed = parseVariantItem(item);
+        if (!parsed || parsed.barcode.trim().length > 0) continue;
+        if (
+          parsed.sku.trim().toUpperCase() === needle ||
+          parsed.variantCode.trim().toUpperCase() === needle ||
+          parsed.code.trim().toUpperCase() === needle
+        ) {
+          hits.push(parsed);
+        }
+      }
+      if (hits.length === 1) return hits[0] ?? null;
+      if (hits.length > 1) return null;
     } catch {
       // Try next query variant
     }

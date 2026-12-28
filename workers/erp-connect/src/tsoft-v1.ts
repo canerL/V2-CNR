@@ -2077,10 +2077,11 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
     if (validVariants.length > 0) {
       const { colorGroupId, sizeGroupId } = await resolveV1PropertyGroupIds(params.storeDomain, token);
       const colorLabel = formatTurkishTitleCase(params.colorName?.trim() || color || "Standart") || "Standart";
+      const usedSubCodes = new Set<string>();
       const subRows = validVariants.map((v) => {
         const sizeLabel = v.sizeLabel.trim() || "STD";
         const sizeSuffix = (v.sizeCode ?? "").trim() || sizeLabel;
-        const subCode = `${wsCode}-${sizeSuffix}`.slice(0, 30);
+        const subCode = buildUniqueV1SubProductCode(wsCode, sizeSuffix, usedSubCodes);
         const stockInt = Math.max(0, Math.round(v.stock));
         return {
           MainProductCode: wsCode,
@@ -2100,7 +2101,7 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
         token,
         data: JSON.stringify(subRows),
       });
-      if (subRes && subRes.success !== false) {
+      if (subRes && (subRes.success === true || subRes.success === "true" || subRes.success === 1)) {
         variantsCreated = subRows.length;
       }
     }
@@ -2122,6 +2123,133 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
       externalProductCode: wsCode,
       variantsCreated: 0,
       errorMsg: err instanceof Error ? err.message : "T-Soft pasif taslak oluşturma hatası.",
+    };
+  }
+}
+
+function buildUniqueV1SubProductCode(
+  mainCode: string,
+  rawSizeSuffix: string,
+  usedSubCodes: Set<string>,
+): string {
+  const MAX_LEN = 30;
+  const cleanMain = mainCode.trim();
+  const cleanSuffix = (rawSizeSuffix.trim() || "STD").replace(/\s+/g, "");
+  const boundedSuffix = cleanSuffix.length > 16 ? cleanSuffix.slice(-16) : cleanSuffix;
+  const baseSuffixPart = `-${boundedSuffix}`;
+  const basePrefixMax = Math.max(1, MAX_LEN - baseSuffixPart.length);
+  let candidate = `${cleanMain.slice(0, basePrefixMax)}${baseSuffixPart}`.slice(0, MAX_LEN);
+  let attempt = 1;
+  while (usedSubCodes.has(candidate.toUpperCase())) {
+    attempt += 1;
+    const disambig = `-${boundedSuffix}-${attempt}`;
+    const prefixMax = Math.max(1, MAX_LEN - disambig.length);
+    candidate = `${cleanMain.slice(0, prefixMax)}${disambig}`.slice(0, MAX_LEN);
+  }
+  usedSubCodes.add(candidate.toUpperCase());
+  return candidate;
+}
+
+export interface TSoftV1AddSubProductsResult {
+  readonly ok: boolean;
+  readonly createdCount: number;
+  readonly ambiguous?: boolean;
+  readonly errorMsg?: string;
+}
+
+/**
+ * Adds missing size/barcode sub-products to an already-existing T-Soft product via REST v1 `subProduct/addSubProducts`.
+ */
+export async function tsoftV1AddMissingSubProducts(params: {
+  readonly storeDomain: string;
+  readonly username: string;
+  readonly password: string;
+  readonly mainProductCode: string;
+  readonly colorName?: string;
+  readonly defaultSalePrice: number;
+  readonly existingSubCodes?: ReadonlySet<string>;
+  readonly variants: readonly TSoftV1DraftVariantInput[];
+}): Promise<TSoftV1AddSubProductsResult> {
+  const user = params.username.trim();
+  const pass = params.password.trim();
+  const mainCode = params.mainProductCode.trim();
+  const validVariants = params.variants.filter((v) => v.barcode.trim().length > 0);
+  if (!user || !pass || !mainCode || validVariants.length === 0) {
+    return { ok: false, createdCount: 0, errorMsg: "Eksik varyant ekleme parametreleri." };
+  }
+  try {
+    let token = await tsoftV1Login(params.storeDomain, user, pass);
+    const { colorGroupId, sizeGroupId } = await resolveV1PropertyGroupIds(params.storeDomain, token);
+    const colorLabel = formatTurkishTitleCase(params.colorName?.trim() || "Standart") || "Standart";
+    const usedSubCodes = new Set<string>(
+      Array.from(params.existingSubCodes ?? [], (s) => s.trim().toUpperCase()).filter(Boolean),
+    );
+    const subRows = validVariants.map((v) => {
+      const sizeLabel = v.sizeLabel.trim() || "STD";
+      const sizeSuffix = (v.sizeCode ?? "").trim() || sizeLabel;
+      const subCode = buildUniqueV1SubProductCode(mainCode, sizeSuffix, usedSubCodes);
+      const stockInt = Math.max(0, Math.round(v.stock));
+      return {
+        MainProductCode: mainCode,
+        SubProductCode: subCode,
+        Barcode: v.barcode.trim(),
+        Property1GroupId: colorGroupId,
+        Property1: colorLabel,
+        Property2GroupId: sizeGroupId,
+        Property2: sizeLabel,
+        SellingPrice: Number((v.listPrice > 0 ? v.listPrice : params.defaultSalePrice).toFixed(4)),
+        DiscountedSellingPrice: Number((v.salePrice > 0 ? v.salePrice : params.defaultSalePrice).toFixed(4)),
+        Stock: stockInt,
+        IsActive: 1,
+      };
+    });
+
+    let subRes = await tsoftV1Post(params.storeDomain, "subProduct/addSubProducts", {
+      token,
+      data: JSON.stringify(subRows),
+    });
+    if (subRes?.success === false) {
+      const msg = extractTsoftV1Message(subRes);
+      if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
+        token = await tsoftV1Login(params.storeDomain, user, pass, true);
+        subRes = await tsoftV1Post(params.storeDomain, "subProduct/addSubProducts", {
+          token,
+          data: JSON.stringify(subRows),
+        });
+      }
+    }
+    if (!subRes) {
+      return {
+        ok: false,
+        createdCount: 0,
+        ambiguous: true,
+        errorMsg: "T-Soft alt ürün ekleme yanıtı alınamadı (belirsiz sonuç).",
+      };
+    }
+    if (subRes.success === false || subRes.success === "false" || subRes.success === 0) {
+      return {
+        ok: false,
+        createdCount: 0,
+        ambiguous: false,
+        errorMsg: extractTsoftV1Message(subRes),
+      };
+    }
+    const isExplicitSuccess = subRes.success === true || subRes.success === "true" || subRes.success === 1;
+    if (!isExplicitSuccess) {
+      return {
+        ok: false,
+        createdCount: 0,
+        ambiguous: true,
+        errorMsg: "T-Soft alt ürün ekleme açık başarı yanıtı döndürmedi (belirsiz sonuç).",
+      };
+    }
+    return { ok: true, createdCount: subRows.length };
+  } catch (err) {
+    return {
+      ok: false,
+      createdCount: 0,
+      ambiguous: true,
+      errorMsg: err instanceof Error ? err.message : "T-Soft alt ürün ekleme hatası.",
     };
   }
 }

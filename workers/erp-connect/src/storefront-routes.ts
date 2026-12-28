@@ -14,6 +14,7 @@ import {
 } from "@omni-commerce/shared-contracts";
 import { decryptAesGcm, encryptAesGcm } from "@omni-commerce/core-security";
 import {
+  buildUniqueVariantMatches,
   normalizeStoreDomain,
   tsoftBatchProductAction,
   tsoftCrossRelateProduct,
@@ -45,6 +46,7 @@ import {
   type TsoftProductRecord,
 } from "./tsoft-v3.js";
 import {
+  tsoftV1AddMissingSubProducts,
   tsoftV1FetchProductExtras,
   tsoftV1FetchProductsDealerBatch,
   tsoftV1FindProductByCode,
@@ -57,6 +59,11 @@ import {
   type TSoftV1BatchProductExtras,
   type TSoftV1ProductExtras,
 } from "./tsoft-v1.js";
+import {
+  computeModelPriceContext,
+  ensureStorefrontProductLinksTable,
+  resolveVariantVatExcludedPrices,
+} from "./outbox-drainer.js";
 
 function isPlaceholderImageUrl(url: string): boolean {
   const trimmed = url.trim();
@@ -1277,85 +1284,130 @@ async function resolveOrDiscoverExternalProductId(
   colorCode: string,
   existingExternalId?: string | null,
 ): Promise<string | null> {
-  const existing = (existingExternalId ?? "").trim();
-  if (existing) return existing;
-
   const altGroupKey = groupKey.includes("::") ? groupKey.replace("::", "__") : groupKey.replace("__", "::");
   const stdLegacyKey = productCode ? `${productCode}__STD` : altGroupKey;
+
+  await ensureStorefrontProductLinksTable(db);
+  const sfLink = await db
+    .prepare(
+      `SELECT external_product_id FROM storefront_product_links
+       WHERE tenant_id = ? AND connection_id = ? AND storefront_id = ? AND group_key IN (?, ?)
+       LIMIT 1`,
+    )
+    .bind(tenantId, connectionId, sfRow.id, groupKey, altGroupKey)
+    .first<{ external_product_id: string }>()
+    .catch(() => null);
+  if (sfLink?.external_product_id?.trim()) {
+    return sfLink.external_product_id.trim();
+  }
+
+  const sfCountRow = await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM storefront_connections
+       WHERE tenant_id = ? AND erp_connection_id = ? AND is_enabled = 1`,
+    )
+    .bind(tenantId, connectionId)
+    .first<{ cnt: number }>()
+    .catch(() => ({ cnt: 1 }));
+  const isSingleStorefront = Number(sfCountRow?.cnt ?? 1) <= 1;
+
+  const existing = (existingExternalId ?? "").trim();
+  if (existing && isSingleStorefront) return existing;
 
   const persistDiscovered = async (foundId: string, foundCode?: string): Promise<string> => {
     const nowIso = new Date().toISOString();
     const cleanCode = (foundCode ?? "").trim();
-    const upd = await db
+    await db
       .prepare(
-        `UPDATE catalog_models
-         SET external_product_id = ?,
-             external_product_code = CASE WHEN ? != '' THEN ? ELSE external_product_code END,
-             external_synced_at = ?,
-             updated_at = ?
-         WHERE tenant_id = ? AND connection_id = ? AND group_key IN (?, ?)`,
+        `INSERT INTO storefront_product_links (
+           tenant_id, connection_id, storefront_id, group_key, external_product_id, external_product_code, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tenant_id, connection_id, storefront_id, group_key) DO UPDATE SET
+           external_product_id = excluded.external_product_id,
+           external_product_code = CASE
+             WHEN storefront_product_links.external_product_id != excluded.external_product_id THEN excluded.external_product_code
+             WHEN excluded.external_product_code != '' THEN excluded.external_product_code
+             ELSE storefront_product_links.external_product_code
+           END,
+           updated_at = excluded.updated_at`,
       )
-      .bind(foundId, cleanCode, cleanCode, nowIso, nowIso, tenantId, connectionId, groupKey, altGroupKey)
+      .bind(tenantId, connectionId, sfRow.id, groupKey, foundId, cleanCode, nowIso)
       .run()
       .catch(() => null);
-    if (!upd || (upd.meta?.changes ?? 0) === 0) {
-      await db
+    if (isSingleStorefront) {
+      const upd = await db
         .prepare(
-          `INSERT INTO catalog_models (
-             tenant_id, connection_id, group_key, product_code, color_code,
-             external_product_id, external_product_code, external_synced_at, updated_by, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'tsoft_live_link', ?)
-           ON CONFLICT(tenant_id, connection_id, group_key) DO UPDATE SET
-             external_product_id = excluded.external_product_id,
-             external_product_code = CASE WHEN excluded.external_product_code != '' THEN excluded.external_product_code ELSE catalog_models.external_product_code END,
-             external_synced_at = excluded.external_synced_at,
-             updated_at = excluded.updated_at`,
+          `UPDATE catalog_models
+           SET external_product_id = ?,
+               external_product_code = CASE WHEN ? != '' THEN ? ELSE external_product_code END,
+               external_synced_at = ?,
+               updated_at = ?
+           WHERE tenant_id = ? AND connection_id = ? AND group_key IN (?, ?)`,
         )
-        .bind(tenantId, connectionId, groupKey, productCode, colorCode, foundId, cleanCode, nowIso, nowIso)
+        .bind(foundId, cleanCode, cleanCode, nowIso, nowIso, tenantId, connectionId, groupKey, altGroupKey)
         .run()
         .catch(() => null);
+      if (!upd || (upd.meta?.changes ?? 0) === 0) {
+        await db
+          .prepare(
+            `INSERT INTO catalog_models (
+               tenant_id, connection_id, group_key, product_code, color_code,
+               external_product_id, external_product_code, external_synced_at, updated_by, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'tsoft_live_link', ?)
+             ON CONFLICT(tenant_id, connection_id, group_key) DO UPDATE SET
+               external_product_id = excluded.external_product_id,
+               external_product_code = CASE WHEN excluded.external_product_code != '' THEN excluded.external_product_code ELSE catalog_models.external_product_code END,
+               external_synced_at = excluded.external_synced_at,
+               updated_at = excluded.updated_at`,
+          )
+          .bind(tenantId, connectionId, groupKey, productCode, colorCode, foundId, cleanCode, nowIso, nowIso)
+          .run()
+          .catch(() => null);
+      }
     }
     return foundId;
   };
 
   if (productCode) {
-    // 1) Check D1 catalog_models (strictly matching this model's color when colorCode is specific)
-    const hasSpecificColor = Boolean(colorCode && colorCode.toUpperCase() !== "STD");
-    const linked = await db
-      .prepare(
-        `SELECT external_product_id, external_product_code FROM catalog_models
-         WHERE tenant_id = ? AND connection_id = ?
-           AND (
-             group_key IN (?, ?)
-             OR (
-               product_code = ?
-               AND (
-                 (? = 1 AND UPPER(color_code) = UPPER(?))
-                 OR (? = 0 AND (group_key = ? OR color_code = '' OR UPPER(color_code) = 'STD'))
+    // 1) Check D1 catalog_models ONLY in single-storefront setups (multi-storefront uses storefront_product_links above)
+    if (isSingleStorefront) {
+      const hasSpecificColor = Boolean(colorCode && colorCode.toUpperCase() !== "STD");
+      const linked = await db
+        .prepare(
+          `SELECT external_product_id, external_product_code FROM catalog_models
+           WHERE tenant_id = ? AND connection_id = ?
+             AND (
+               group_key IN (?, ?)
+               OR (
+                 product_code = ?
+                 AND (
+                   (? = 1 AND UPPER(color_code) = UPPER(?))
+                   OR (? = 0 AND (group_key = ? OR color_code = '' OR UPPER(color_code) = 'STD'))
+                 )
                )
              )
-           )
-           AND external_product_id IS NOT NULL AND external_product_id != ''
-         ORDER BY CASE WHEN group_key = ? THEN 0 WHEN UPPER(color_code) = UPPER(?) THEN 1 ELSE 2 END
-         LIMIT 1`,
-      )
-      .bind(
-        tenantId,
-        connectionId,
-        groupKey,
-        altGroupKey,
-        productCode,
-        hasSpecificColor ? 1 : 0,
-        colorCode,
-        hasSpecificColor ? 1 : 0,
-        stdLegacyKey,
-        groupKey,
-        colorCode,
-      )
-      .first<{ external_product_id: string | null; external_product_code: string | null }>()
-      .catch(() => null);
-    if (linked?.external_product_id?.trim()) {
-      return persistDiscovered(linked.external_product_id.trim(), linked.external_product_code ?? undefined);
+             AND external_product_id IS NOT NULL AND external_product_id != ''
+           ORDER BY CASE WHEN group_key = ? THEN 0 WHEN UPPER(color_code) = UPPER(?) THEN 1 ELSE 2 END
+           LIMIT 1`,
+        )
+        .bind(
+          tenantId,
+          connectionId,
+          groupKey,
+          altGroupKey,
+          productCode,
+          hasSpecificColor ? 1 : 0,
+          colorCode,
+          hasSpecificColor ? 1 : 0,
+          stdLegacyKey,
+          groupKey,
+          colorCode,
+        )
+        .first<{ external_product_id: string | null; external_product_code: string | null }>()
+        .catch(() => null);
+      if (linked?.external_product_id?.trim()) {
+        return persistDiscovered(linked.external_product_id.trim(), linked.external_product_code ?? undefined);
+      }
     }
 
     // 2) Live T-Soft v3 product lookup by Webservis Kodu (productCode-colorCode)
@@ -1486,6 +1538,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         seo_slug: string;
         related_codes_json: string;
         external_product_id?: string;
+        external_product_code?: string;
       }>(),
   ]);
 
@@ -1570,7 +1623,11 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
     if (catRow.seo_title) patchAttrs.seoTitle = catRow.seo_title;
     if (catRow.seo_description) patchAttrs.seoDescription = catRow.seo_description;
     if (catRow.seo_slug) patchAttrs.slug = catRow.seo_slug;
-    if (body.flags?.pushActive) {
+    const wantsDeactivate = body.flags?.pushActive === true && catRow.is_published !== 1;
+    const wantsActivate = body.flags?.pushActive === true && catRow.is_published === 1;
+    // Deactivation (visibility=0) runs independently of stock/variant sync; activation (visibility=1) waits until stock & price are verified
+    const deferActivationUntilStockVerified = wantsActivate && body.flags?.pushStockPrices === true;
+    if (wantsDeactivate || (wantsActivate && !deferActivationUntilStockVerified)) {
       patchAttrs.visibility = catRow.is_published === 1 ? 1 : 0;
     }
     if (body.flags?.pushCategories && effectivePrimaryCategoryId && /^\d+$/.test(effectivePrimaryCategoryId)) {
@@ -1609,20 +1666,65 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
       }
     }
 
+    // Verify target product identity BEFORE any write when stock/price sync is requested (prevents writing to stale/mismatched product links)
+    type ManualErpSkuRow = {
+      barcode: string;
+      color_name: string;
+      color_code: string;
+      size_name: string;
+      size_code: string;
+      stock_quantity: number;
+      site_list_minor: number;
+      site_sale_minor: number;
+      vat_rate_bps: number;
+    };
+    let preloadedErpSkus: ManualErpSkuRow[] = [];
+    let preloadedLiveVariants: Awaited<ReturnType<typeof tsoftFetchVariantsByProductId>> | null = null;
+    let preloadedMatch: ReturnType<typeof buildUniqueVariantMatches<ManualErpSkuRow>> | null = null;
+    let variantFetchError = "";
     if (body.flags?.pushStockPrices) {
-      const erpAgg = await c.env.DB.prepare(
-        `SELECT SUM(stock_quantity) AS total_stock, MAX(site_list_minor) AS list_m, MAX(site_sale_minor) AS sale_m, MAX(vat_rate_bps) AS vat_bps
-         FROM erp_sku_state WHERE tenant_id = ? AND connection_id = ? AND (product_code || '::' || COALESCE(NULLIF(color_code, ''), NULLIF(color_name, ''), 'STD')) = ?`,
-      )
-        .bind(tenantId, body.connectionId, body.groupKey)
-        .first<{ total_stock: number | null; list_m: number | null; sale_m: number | null; vat_bps: number | null }>();
-      if (erpAgg) {
-        const vatDiv = 1 + ((erpAgg.vat_bps !== null && erpAgg.vat_bps !== undefined && erpAgg.vat_bps >= 0 ? erpAgg.vat_bps : 1000) / 10000);
-        patchAttrs.stock = Number(erpAgg.total_stock ?? 0);
-        if (erpAgg.list_m && erpAgg.list_m > 0) patchAttrs.price = Number(((erpAgg.list_m / 100) / vatDiv).toFixed(4));
-        if (erpAgg.sale_m && erpAgg.sale_m > 0) patchAttrs.discountPrice = Number(((erpAgg.sale_m / 100) / vatDiv).toFixed(4));
+      try {
+        const [skuRowsRes, liveVariants] = await Promise.all([
+          c.env.DB.prepare(
+            `SELECT barcode, color_name, color_code, size_name, size_code,
+                    stock_quantity, site_list_minor, site_sale_minor, vat_rate_bps
+             FROM erp_sku_state
+             WHERE tenant_id = ? AND connection_id = ?
+               AND (product_code || '::' || COALESCE(NULLIF(color_code, ''), NULLIF(color_name, ''), 'STD')) IN (?, ?)`,
+          )
+            .bind(tenantId, body.connectionId, body.groupKey, altGroupKey)
+            .all<ManualErpSkuRow>(),
+          tsoftFetchVariantsByProductId(sfRow.store_domain, sfRow.api_version, token, externalId),
+        ]);
+        preloadedErpSkus = skuRowsRes.results;
+        preloadedLiveVariants = liveVariants;
+        const skuByKey = new Map(preloadedErpSkus.map((s) => [s.barcode.trim().toUpperCase(), s]));
+        preloadedMatch = buildUniqueVariantMatches(liveVariants, skuByKey);
+        if (preloadedErpSkus.length > 0 && liveVariants.length > 0 && preloadedMatch.matchedByVariantId.size === 0) {
+          return c.json(
+            {
+              ok: false,
+              error: {
+                code: "STALE_STOREFRONT_LINK",
+                message: `Hedef mağazadaki ürün (${externalId}) bu ERP modelinin hiçbir bedeniyle eşleşmedi. Eski bağlantı nedeniyle yazma işlemi durduruldu.`,
+                retryable: false,
+              },
+            },
+            422,
+          );
+        }
+      } catch (fetchErr) {
+        // Do not block deactivation (visibility=0) when variant fetch fails; skip stock/price sync and hold activation
+        variantFetchError = fetchErr instanceof Error ? fetchErr.message : "Varyant listesi okunamadı";
+        errors.push(`Varyantlar: ${variantFetchError}`);
+        if (deferActivationUntilStockVerified) {
+          errors.push("Satışa açma işlemi stok ve fiyat doğrulanamadığı için bekletildi.");
+        }
       }
     }
+
+    // Note: when pushStockPrices is enabled, parent stock & prices are written at the end of Step 1b
+    // after verifying live variants and any newly added sizes so parent stock never includes unadded sizes.
 
     const pushedRelatedViaV3 = body.flags?.pushRelated === true && patchAttrs.relatedProductIds !== undefined;
 
@@ -1654,52 +1756,230 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
       }
     }
 
-    // 1b. When pushStockPrices is enabled, also sync each variant's VAT-excluded price & stock on T-Soft v3
-    if (body.flags?.pushStockPrices) {
+    // 1b. When pushStockPrices is enabled, sync ALL live variants' VAT-excluded price & stock (including 0-stock sizes) + add missing ERP sizes
+    if (body.flags?.pushStockPrices && preloadedLiveVariants && preloadedMatch) {
       try {
-        const [skuRowsRes, liveVariants] = await Promise.all([
-          c.env.DB.prepare(
-            `SELECT barcode, stock_quantity, site_list_minor, site_sale_minor, vat_rate_bps
-             FROM erp_sku_state
-             WHERE tenant_id = ? AND connection_id = ?
-               AND (product_code || '::' || COALESCE(NULLIF(color_code, ''), NULLIF(color_name, ''), 'STD')) = ?`,
-          )
-            .bind(tenantId, body.connectionId, body.groupKey)
-            .all<{
-              barcode: string;
-              stock_quantity: number;
-              site_list_minor: number;
-              site_sale_minor: number;
-              vat_rate_bps: number;
-            }>(),
-          tsoftFetchVariantsByProductId(sfRow.store_domain, sfRow.api_version, token, externalId),
-        ]);
-        const skuByBarcode = new Map(skuRowsRes.results.map((s) => [s.barcode.trim(), s]));
+        const erpSkus = preloadedErpSkus;
+        const liveVariants = preloadedLiveVariants;
+        const modelCtx = computeModelPriceContext(erpSkus);
+        const { modelListTl, modelSaleTl } = modelCtx;
+
+        const { matchedByVariantId, conflictedVariantIds } = preloadedMatch;
+        const liveKeySet = new Set<string>();
+        const existingSubCodes = new Set<string>();
+        const confirmedStockByVariantId = new Map<string, number>();
         let updatedVariants = 0;
+        let unmatchedPriceOnly = 0;
+        let conflictedSkipped = 0;
+        let variantErrors = 0;
+        let firstVariantErr = "";
+
         for (const lv of liveVariants) {
-          const sku = skuByBarcode.get(lv.barcode.trim()) ?? skuByBarcode.get(lv.code.trim());
-          if (!sku) continue;
-          const vatRateBps =
-            typeof sku.vat_rate_bps === "number" && sku.vat_rate_bps >= 0
-              ? sku.vat_rate_bps
-              : 1000;
-          const vatDiv = 1 + vatRateBps / 10000;
-          const listTl = sku.site_list_minor > 0 ? Number(((sku.site_list_minor / 100) / vatDiv).toFixed(4)) : 0;
-          const saleTl = sku.site_sale_minor > 0 ? Number(((sku.site_sale_minor / 100) / vatDiv).toFixed(4)) : 0;
-          const vAttrs: Record<string, unknown> = { stock: Math.max(0, Math.round(sku.stock_quantity)) };
+          for (const rawKey of [lv.barcode, lv.sku, lv.variantCode, lv.code]) {
+            const k = rawKey.trim().toUpperCase();
+            if (k) liveKeySet.add(k);
+          }
+          if (lv.sku) existingSubCodes.add(lv.sku.toUpperCase());
+          if (lv.code) existingSubCodes.add(lv.code.toUpperCase());
+          if (conflictedVariantIds.has(lv.id)) {
+            conflictedSkipped += 1;
+            continue;
+          }
+          const sku = matchedByVariantId.get(lv.id);
+          const { listTl, saleTl } = resolveVariantVatExcludedPrices(sku, modelCtx);
+          // NEVER zero stock of an unmatched T-Soft variant; only send stock when unique ERP match is verified
+          const vAttrs: Record<string, unknown> = {};
+          const desiredStock = sku ? Math.max(0, Math.round(sku.stock_quantity)) : null;
+          if (desiredStock !== null) {
+            vAttrs.stock = desiredStock;
+          }
           if (listTl > 0) vAttrs.salePrice = listTl;
           if (saleTl > 0) {
             vAttrs.salePriceDiscount = saleTl;
             if (!vAttrs.salePrice) vAttrs.salePrice = saleTl;
           }
-          await tsoftPatchVariant(sfRow.store_domain, sfRow.api_version, token, lv.id, vAttrs);
-          updatedVariants += 1;
+          if (Object.keys(vAttrs).length === 0) {
+            if (desiredStock !== null) confirmedStockByVariantId.set(lv.id, desiredStock);
+            continue;
+          }
+          try {
+            await tsoftPatchVariant(sfRow.store_domain, sfRow.api_version, token, lv.id, vAttrs);
+            updatedVariants += 1;
+            if (desiredStock !== null) confirmedStockByVariantId.set(lv.id, desiredStock);
+            if (!sku) unmatchedPriceOnly += 1;
+          } catch (vErr) {
+            variantErrors += 1;
+            const vErrMsg = `[${sfRow.label || sfRow.store_domain}] Varyant (${sku?.barcode || lv.barcode || lv.id}): ${vErr instanceof Error ? vErr.message : "Varyant güncelleme hatası"}`;
+            if (!firstVariantErr) firstVariantErr = vErrMsg;
+          }
         }
         if (updatedVariants > 0) {
-          actionsApplied.push(`${updatedVariants} varyant stok & KDV hariç fiyatı güncellendi`);
+          actionsApplied.push(
+            unmatchedPriceOnly > 0
+              ? `${updatedVariants} varyant güncellendi (${unmatchedPriceOnly} ERP'de eşleşmeyen varyantın stoğu korundu, sadece fiyatı güncellendi)`
+              : `${updatedVariants} varyant stok & KDV hariç fiyatı güncellendi (0 stoklular dahil)`,
+          );
         }
-      } catch {
-        // Best-effort variant sync; parent product price/stock was already updated
+        if (conflictedSkipped > 0) {
+          errors.push(`Varyantlar: ${conflictedSkipped} varyantta çakışan barkod/stok kodu tespit edildiği için stok güncellemesi engellendi.`);
+        }
+        if (variantErrors > 0) {
+          errors.push(`Varyantlar (${variantErrors} adet): ${firstVariantErr}`);
+        }
+
+        // Add missing ERP sizes that do not exist yet on THIS storefront (strictly using storefront-specific pair-verified product code)
+        const confirmedAddedBarcodes = new Set<string>();
+        let missingAddFailed = false;
+        if (restV1User && restV1Pass && erpSkus.length > 0) {
+          const missingSkus = erpSkus.filter(
+            (s) => s.barcode.trim().length > 0 && !liveKeySet.has(s.barcode.trim().toUpperCase()),
+          );
+          let mainCode = "";
+          if (missingSkus.length > 0) {
+            await ensureStorefrontProductLinksTable(c.env.DB);
+            const sfLinkRow = await c.env.DB.prepare(
+              `SELECT external_product_id, external_product_code FROM storefront_product_links
+               WHERE tenant_id = ? AND connection_id = ? AND storefront_id = ? AND group_key IN (?, ?)
+               LIMIT 1`,
+            )
+              .bind(tenantId, body.connectionId, sfRow.id, body.groupKey, altGroupKey)
+              .first<{ external_product_id: string; external_product_code: string }>()
+              .catch(() => null);
+            const pairedCode =
+              sfLinkRow?.external_product_id?.trim() === externalId
+                ? (sfLinkRow.external_product_code ?? "").trim()
+                : "";
+            mainCode = (pairedCode || resolvedV1ProductCode || "").trim();
+            if (!mainCode) {
+              const liveProd = await tsoftFetchSingleProduct(sfRow.store_domain, sfRow.api_version, token, externalId).catch(() => null);
+              mainCode = (liveProd?.productCode ?? "").trim();
+              if (mainCode) {
+                await c.env.DB.prepare(
+                  `INSERT INTO storefront_product_links (tenant_id, connection_id, storefront_id, group_key, external_product_id, external_product_code, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(tenant_id, connection_id, storefront_id, group_key) DO UPDATE SET
+                     external_product_id = excluded.external_product_id,
+                     external_product_code = excluded.external_product_code,
+                     updated_at = excluded.updated_at`,
+                )
+                  .bind(tenantId, body.connectionId, sfRow.id, body.groupKey, externalId, mainCode, new Date().toISOString())
+                  .run()
+                  .catch(() => null);
+              }
+            }
+          }
+          if (missingSkus.length > 0 && mainCode) {
+            const addRes = await tsoftV1AddMissingSubProducts({
+              storeDomain: sfRow.store_domain,
+              username: restV1User,
+              password: restV1Pass,
+              mainProductCode: mainCode,
+              colorName: erpSkus[0]?.color_name || erpSkus[0]?.color_code || "Standart",
+              defaultSalePrice: modelSaleTl > 0 ? modelSaleTl : modelListTl,
+              existingSubCodes,
+              variants: missingSkus.map((s) => {
+                const { listTl, saleTl } = resolveVariantVatExcludedPrices(s, modelCtx);
+                return {
+                  barcode: s.barcode.trim(),
+                  sizeLabel: s.size_name || s.size_code || "STD",
+                  ...(s.size_code?.trim() ? { sizeCode: s.size_code.trim() } : {}),
+                  stock: Math.max(0, Math.round(s.stock_quantity)),
+                  listPrice: listTl,
+                  salePrice: saleTl > 0 ? saleTl : listTl,
+                };
+              }),
+            });
+            if (addRes.ok && addRes.createdCount > 0) {
+              for (const s of missingSkus) confirmedAddedBarcodes.add(s.barcode.trim().toUpperCase());
+              actionsApplied.push(`${addRes.createdCount} eksik ERP bedeni T-Soft'a eklendi`);
+            } else if (addRes.ambiguous) {
+              // Ambiguous V1 response (e.g. empty JSON): verify via V3 read-back before counting in parent total stock
+              const refreshed = await tsoftFetchVariantsByProductId(sfRow.store_domain, sfRow.api_version, token, externalId).catch(() => null);
+              const refreshedKeys = new Set<string>();
+              if (refreshed) {
+                for (const rv of refreshed) {
+                  for (const rk of [rv.barcode, rv.sku, rv.variantCode, rv.code]) {
+                    const k = rk.trim().toUpperCase();
+                    if (k) refreshedKeys.add(k);
+                  }
+                }
+              }
+              let verifiedCount = 0;
+              for (const s of missingSkus) {
+                const bc = s.barcode.trim().toUpperCase();
+                if (refreshedKeys.has(bc)) {
+                  confirmedAddedBarcodes.add(bc);
+                  verifiedCount += 1;
+                }
+              }
+              if (verifiedCount > 0) {
+                actionsApplied.push(`${verifiedCount} eksik ERP bedeni geri okuma ile doğrulandı`);
+              }
+              if (verifiedCount < missingSkus.length) {
+                missingAddFailed = true;
+                errors.push(`[${sfRow.label || sfRow.store_domain}] Eksik Beden Ekleme: ${addRes.errorMsg ?? "Belirsiz yanıt; mağazada doğrulanamadı."}`);
+              }
+            } else if (!addRes.ok && addRes.errorMsg) {
+              missingAddFailed = true;
+              errors.push(`[${sfRow.label || sfRow.store_domain}] Eksik Beden Ekleme: ${addRes.errorMsg}`);
+            }
+          }
+        }
+
+        // Compute parent product total stock:
+        // - Variant products: sum storefront-verified variants (preserving live stock on rejected updates) + confirmed newly added sizes
+        // - Variantless products (liveVariants.length === 0): if variant add failed, preserve parent stock (omit stock); otherwise use ERP stock (or newly added variants)
+        const parentStockPriceAttrs: Record<string, unknown> = {};
+        if (liveVariants.length > 0) {
+          let verifiedTotalStock = 0;
+          for (const lv of liveVariants) {
+            if (confirmedStockByVariantId.has(lv.id)) {
+              verifiedTotalStock += Math.max(0, Math.round(confirmedStockByVariantId.get(lv.id)!));
+            } else {
+              verifiedTotalStock += Math.max(0, Math.round(lv.stock));
+            }
+          }
+          for (const s of erpSkus) {
+            const bc = s.barcode.trim().toUpperCase();
+            if (bc && !liveKeySet.has(bc) && confirmedAddedBarcodes.has(bc)) {
+              verifiedTotalStock += Math.max(0, Math.round(s.stock_quantity));
+            }
+          }
+          parentStockPriceAttrs.stock = verifiedTotalStock;
+        } else if (confirmedAddedBarcodes.size > 0) {
+          let confirmedNewStock = 0;
+          for (const s of erpSkus) {
+            const bc = s.barcode.trim().toUpperCase();
+            if (bc && confirmedAddedBarcodes.has(bc)) {
+              confirmedNewStock += Math.max(0, Math.round(s.stock_quantity));
+            }
+          }
+          parentStockPriceAttrs.stock = confirmedNewStock;
+        } else if (!missingAddFailed) {
+          // Pure variantless product (no failed variant addition): write ERP total stock directly
+          let erpTotalStock = 0;
+          for (const s of erpSkus) {
+            erpTotalStock += Math.max(0, Math.round(s.stock_quantity));
+          }
+          parentStockPriceAttrs.stock = erpTotalStock;
+        }
+        // Note: when liveVariants.length === 0 && missingAddFailed, stock is intentionally omitted to preserve existing parent stock on T-Soft.
+        if (modelListTl > 0) parentStockPriceAttrs.price = modelListTl;
+        if (modelSaleTl > 0) parentStockPriceAttrs.discountPrice = modelSaleTl;
+        if (deferActivationUntilStockVerified) {
+          if (variantErrors === 0 && conflictedSkipped === 0 && !missingAddFailed) {
+            parentStockPriceAttrs.visibility = 1;
+            actionsApplied.push("Stok ve fiyat doğrulandıktan sonra ürün satışa açıldı");
+          } else {
+            errors.push("Stok/varyant güncellemesinde hata oluştuğu için ürün satışa açılmadı.");
+          }
+        }
+        if (Object.keys(parentStockPriceAttrs).length > 0) {
+          await tsoftPatchProduct(sfRow.store_domain, sfRow.api_version, token, externalId, parentStockPriceAttrs);
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : "Varyant güncelleme hatası";
+        errors.push(`Varyantlar: ${errMsg}`);
       }
     }
 
