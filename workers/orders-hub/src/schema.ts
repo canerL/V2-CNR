@@ -1,7 +1,7 @@
-let ordersSchemaReady = false;
+const ordersSchemaReadyDbs = new WeakSet<D1Database>();
 
 export async function ensureOrdersHubSchema(db: D1Database): Promise<void> {
-  if (ordersSchemaReady) return;
+  if (ordersSchemaReadyDbs.has(db)) return;
 
   const statements = [
     `CREATE TABLE IF NOT EXISTS order_channel_connections (
@@ -124,26 +124,50 @@ export async function ensureOrdersHubSchema(db: D1Database): Promise<void> {
   ];
 
   await db.batch(statements.map((sql) => db.prepare(sql)));
-  // Safe additive migrations for existing databases
+  // Safe additive migrations for existing databases (zero data loss, backward compatible)
+  const additiveMigrations = [
+    `ALTER TABLE orders_cancellations ADD COLUMN cancel_reason TEXT`,
+    `ALTER TABLE orders_cancellations ADD COLUMN cargo TEXT`,
+    `ALTER TABLE orders_cancellations ADD COLUMN package_key TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_cancellations ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_cancellations ADD COLUMN raw_order_code TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_cancellations ADD COLUMN shipment_package_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_cancellations ADD COLUMN display_order_code TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_label_prints ADD COLUMN package_key TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_label_prints ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_label_prints ADD COLUMN raw_order_code TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_label_prints ADD COLUMN shipment_package_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_label_prints ADD COLUMN tracking_number TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_label_prints ADD COLUMN print_count INTEGER NOT NULL DEFAULT 1`,
+    `ALTER TABLE orders_label_cache ADD COLUMN package_key TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_label_cache ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_label_cache ADD COLUMN raw_order_code TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_label_cache ADD COLUMN shipment_package_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_picklist_prints ADD COLUMN package_key TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_picklist_prints ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_picklist_prints ADD COLUMN raw_order_code TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_picklist_prints ADD COLUMN shipment_package_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_packing ADD COLUMN package_key TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_packing ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_packing ADD COLUMN shipment_package_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_packing ADD COLUMN display_order_code TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_product_meta_cache ADD COLUMN external_product_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_product_meta_cache ADD COLUMN size_label TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_product_meta_cache ADD COLUMN desi REAL NOT NULL DEFAULT 0`,
+  ];
+  for (const sql of additiveMigrations) {
+    await db
+      .prepare(sql)
+      .run()
+      .catch(() => null);
+  }
   await db
-    .prepare(`ALTER TABLE orders_cancellations ADD COLUMN cancel_reason TEXT`)
-    .run()
+    .batch([
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_orders_label_prints_pkg ON orders_label_prints (tenant_id, package_key)`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_orders_label_cache_pkg ON orders_label_cache (tenant_id, package_key)`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_orders_picklist_prints_pkg ON orders_picklist_prints (tenant_id, package_key)`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_orders_cancellations_pkg ON orders_cancellations (tenant_id, package_key)`),
+    ])
     .catch(() => null);
-  await db
-    .prepare(`ALTER TABLE orders_cancellations ADD COLUMN cargo TEXT`)
-    .run()
-    .catch(() => null);
-  await db
-    .prepare(`ALTER TABLE orders_product_meta_cache ADD COLUMN external_product_id TEXT NOT NULL DEFAULT ''`)
-    .run()
-    .catch(() => null);
-  await db
-    .prepare(`ALTER TABLE orders_product_meta_cache ADD COLUMN size_label TEXT NOT NULL DEFAULT ''`)
-    .run()
-    .catch(() => null);
-  await db
-    .prepare(`ALTER TABLE orders_product_meta_cache ADD COLUMN desi REAL NOT NULL DEFAULT 0`)
-    .run()
-    .catch(() => null);
-  ordersSchemaReady = true;
+  ordersSchemaReadyDbs.add(db);
 }

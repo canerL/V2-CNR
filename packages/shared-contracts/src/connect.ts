@@ -466,3 +466,100 @@ export interface StorefrontPushModelResult {
   readonly message: string;
   readonly results?: StorefrontPushResultsMap;
 }
+
+export type VariantRepairCheckType =
+  | "color_size"
+  | "ws_code"
+  | "missing_sku"
+  | "invalid_discount"
+  | "show_with_discount";
+
+export interface VariantRepairChangeItem {
+  readonly storefrontId: string;
+  readonly groupKey: string;
+  readonly productCode: string;
+  readonly productName: string;
+  readonly externalProductId: string;
+  readonly variantId: string;
+  readonly barcode: string;
+  readonly oldColor: string;
+  readonly newColor: string;
+  readonly oldSize: string;
+  readonly newSize: string;
+  readonly oldWsCode: string;
+  readonly newWsCode: string;
+  readonly needsColorSizeFix: boolean;
+  readonly needsCodeFix: boolean;
+  readonly reasons: readonly string[];
+  readonly issueType?: VariantRepairCheckType;
+  readonly issueTypes?: readonly VariantRepairCheckType[];
+  readonly currentValue?: string;
+  readonly proposedValue?: string;
+  readonly needsDiscountFix?: boolean;
+  readonly oldSalePrice?: number;
+  readonly oldSalePriceDiscount?: number;
+  readonly newSalePrice?: number;
+  readonly newSalePriceDiscount?: number;
+  readonly needsShowWithDiscountFix?: boolean;
+  readonly oldShowWithDiscount?: boolean | null;
+  readonly newShowWithDiscount?: boolean;
+}
+
+export interface VariantRepairApprovalSnapshot {
+  readonly storefrontId: string;
+  readonly externalProductId: string;
+  readonly variantId: string;
+  readonly barcode: string;
+  readonly oldColor: string;
+  readonly newColor: string;
+  readonly oldSize: string;
+  readonly newSize: string;
+  readonly oldWsCode: string;
+  readonly newWsCode: string;
+  readonly needsColorSizeFix: boolean;
+  readonly needsCodeFix: boolean;
+  readonly issueType?: VariantRepairCheckType;
+  readonly needsDiscountFix?: boolean;
+  readonly oldSalePrice?: number;
+  readonly oldSalePriceDiscount?: number;
+  readonly newSalePrice?: number;
+  readonly newSalePriceDiscount?: number;
+  readonly needsShowWithDiscountFix?: boolean;
+  readonly oldShowWithDiscount?: boolean | null;
+  readonly newShowWithDiscount?: boolean;
+}
+
+export interface VariantRepairApplyItemResult {
+  readonly variantId: string;
+  readonly externalProductId: string;
+  readonly barcode: string;
+  readonly productCode: string;
+  readonly verified: boolean;
+  readonly status?: "repaired" | "failed" | "skipped";
+  readonly issueType?: VariantRepairCheckType;
+  readonly snapshotId?: string;
+  readonly error?: string;
+}
+
+export interface StorefrontRepairVariantsResult {
+  readonly mode: "preview" | "apply" | "rollback";
+  readonly batchId?: string;
+  readonly totalLinkedProducts: number;
+  readonly offset: number;
+  readonly limit: number;
+  readonly hasMore: boolean;
+  readonly scannedProducts: number;
+  readonly affectedProducts: number;
+  readonly untouchedHealthyProducts: number;
+  readonly unreadableProducts: number;
+  readonly unmatchedProducts: number;
+  readonly skippedConflictedVariants: number;
+  readonly changes: readonly VariantRepairChangeItem[];
+  readonly repairedCount: number;
+  readonly failedCount: number;
+  readonly skippedCount?: number;
+  readonly selectedCheckTypes?: readonly VariantRepairCheckType[];
+  readonly issueCounts?: Readonly<Record<VariantRepairCheckType, number>>;
+  readonly results: readonly VariantRepairApplyItemResult[];
+  readonly message: string;
+}

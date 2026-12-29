@@ -1,14 +1,15 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  CargoLabelResponse,
-  CargoQueryTraceResponse,
-  OrderBoardTab,
-  OrderChannelConnectionSummary,
-  OrderChannelProvider,
-  OrderDetailResponse,
-  OrdersReportResponse,
-  PicklistResponse,
-  UnifiedOrderRow,
+import {
+  getUnifiedOrderKey,
+  type CargoLabelResponse,
+  type CargoQueryTraceResponse,
+  type OrderBoardTab,
+  type OrderChannelConnectionSummary,
+  type OrderChannelProvider,
+  type OrderDetailResponse,
+  type OrdersReportResponse,
+  type PicklistResponse,
+  type UnifiedOrderRow,
 } from "@omni-commerce/shared-contracts";
 import type { OrderRowView } from "../types/ui";
 import {
@@ -21,6 +22,8 @@ import {
   apiOrdersFetchPicklist,
   apiOrdersFetchReport,
   apiOrdersListChannels,
+  apiOrdersLabelPrintStatus,
+  type LabelPrintStatus,
   apiOrdersMarkLabelPrinted,
   apiOrdersMarkPicklistPrinted,
   apiOrdersRecalcPicklist,
@@ -29,10 +32,13 @@ import {
   apiOrdersTestChannel,
   apiOrdersUnmarkLabelPrinted,
   apiOrdersUnmarkPicklistPrinted,
+  type OrderPackageRequestTarget,
 } from "../utils/api";
 import {
   getCachedWarehouseReport,
   invalidateOrdersCaches,
+  filterOrderChannel,
+  getOrderChannelOptions,
   ORDERS_CACHE_FRESH_MS,
   setCachedWarehouseReport,
 } from "../utils/ordersCache";
@@ -42,8 +48,23 @@ import {
   printCargoLabel100x150,
   printPicklistA5,
 } from "../utils/ordersPrint";
-import { buildCode128Svg, renderZplToDataUrlAsync } from "../utils/zplRenderer";
+import { buildCode128Svg, renderZplToResultAsync, resolveZplPrintMargin, type ZplRenderResult } from "../utils/zplRenderer";
 
+
+function getOrderRowIdentity(r: UnifiedOrderRow): string {
+  return getUnifiedOrderKey(r);
+}
+
+function toOrderTarget(r: UnifiedOrderRow): OrderPackageRequestTarget {
+  return {
+    orderCode: r.orderCode,
+    packageKey: getOrderRowIdentity(r),
+    rawOrderCode: r.rawOrderCode,
+    channelId: r.channelId,
+    shipmentPackageId: r.shipmentPackageId,
+    trackingNumber: r.trackingNumber,
+  };
+}
 
 function recalcPrintCounts(
   prev: OrdersReportResponse,
@@ -55,11 +76,11 @@ function recalcPrintCounts(
     const unprintedBayi = nextRows.filter((r) => r.isBayi && !r.picklistPrinted).length;
     return { ...prev.counts, pending: nextRows.length, unprintedNormal, unprintedBayi };
   }
-  const prevMap = new Map(prev.rows.map((r) => [r.orderCode, r]));
+  const prevMap = new Map(prev.rows.map((r) => [getOrderRowIdentity(r), r]));
   let deltaNormal = 0;
   let deltaBayi = 0;
   for (const nextR of nextRows) {
-    const oldR = prevMap.get(nextR.orderCode);
+    const oldR = prevMap.get(getOrderRowIdentity(nextR));
     if (!oldR) continue;
     const oldNormal = !oldR.isBayi && !oldR.picklistPrinted && !oldR.labelPrinted ? 1 : 0;
     const newNormal = !nextR.isBayi && !nextR.picklistPrinted && !nextR.labelPrinted ? 1 : 0;
@@ -199,14 +220,16 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   const [barcodeFilter, setBarcodeFilter] = useState<"all" | "printed" | "unprinted">("all");
 
   // Inline Expandable Order Detail
-  const [expandedCode, setExpandedCode] = useState<string | null>(null);
+  const [expandedRowKey, setExpandedRowKey] = useState<string | null>(null);
   const [detailCache, setDetailCache] = useState<Record<string, OrderDetailResponse>>({});
   const [detailLoadingCode, setDetailLoadingCode] = useState<string | null>(null);
   const [busyCancelCode, setBusyCancelCode] = useState<string | null>(null);
 
-  // Cargo Label Modal
+  // Request sequencing & Cargo Label Modal
+  const reportReqSeqRef = useRef(0);
   const labelReqSeqRef = useRef(0);
-  const [labelModalOrder, setLabelModalOrder] = useState<string | null>(null);
+  const [labelModalTarget, setLabelModalTarget] = useState<OrderPackageRequestTarget | null>(null);
+  const labelModalOrder = labelModalTarget?.orderCode ?? null;
   const [labelLoading, setLabelLoading] = useState<boolean>(false);
   const [labelData, setLabelData] = useState<CargoLabelResponse | null>(null);
   const [labelPrinting, setLabelPrinting] = useState<boolean>(false);
@@ -218,7 +241,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   const [marginX, setMarginX] = useState<number>(0);
   const [marginY, setMarginY] = useState<number>(0);
   const [marginScale, setMarginScale] = useState<number>(100);
-  const [pendingBarcodeOrders, setPendingBarcodeOrders] = useState<ReadonlySet<string>>(() => new Set());
+  const [pendingBarcodeOrders, setPendingBarcodeOrders] = useState<ReadonlyMap<string, OrderPackageRequestTarget>>(() => new Map());
 
   // A5 Picklist Preview & Print Modal
   const picklistReqSeqRef = useRef(0);
@@ -256,6 +279,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   const loadReport = useCallback(
     async (tabOverride?: OrderBoardTab, searchOverride?: string, forceRefresh = false, silent = false) => {
       if (!canUseLive || !sessionToken) return;
+      const reqSeq = ++reportReqSeqRef.current;
       const targetTab: OrderBoardTab =
         tabOverride ?? (viewMode === "cargo_query" ? "pending" : viewMode);
       const q = searchOverride ?? appliedSearch;
@@ -265,6 +289,8 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
       } else if (cached && !forceRefresh) {
         setReport(cached.data);
         if (Date.now() - cached.savedAt < ORDERS_CACHE_FRESH_MS) {
+          setLoading(false);
+          setSyncing(false);
           return;
         }
         setSyncing(true);
@@ -273,6 +299,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
       }
       if (!silent) setBannerError(null);
       const res = await apiOrdersFetchReport(gatewayUrl, sessionToken, targetTab, q, forceRefresh);
+      if (reportReqSeqRef.current !== reqSeq) return;
       setLoading(false);
       setSyncing(false);
       if (!res.ok || !res.data) {
@@ -291,15 +318,67 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     }
   }, [viewMode, appliedSearch, loadReport]);
 
+  // Update shared ticks without refreshing marketplace orders or downloading labels.
+  useEffect(() => {
+    if (!canUseLive || !sessionToken || viewMode !== "pending" || report?.tab !== "pending" ||
+        labelPrinting || loading || syncing) return;
+    const keys = [...new Set(report.rows.filter(r => !r.isBayi).map(getOrderRowIdentity).filter(k => k.startsWith("v2|")))];
+    if (!keys.length) return;
+    let stopped = false;
+    let busy = false;
+    const refresh = async () => {
+      if (busy || stopped || document.hidden) return;
+      busy = true;
+      try {
+        const statuses = new Map<string, LabelPrintStatus>();
+        for (let i = 0; i < keys.length; i += 500) {
+          const res = await apiOrdersLabelPrintStatus(gatewayUrl, sessionToken, keys.slice(i, i + 500));
+          if (stopped || !res.ok || !Array.isArray(res.data)) return;
+          for (const status of res.data) statuses.set(status.packageKey, status);
+        }
+        let changed = false;
+        const rows = report.rows.map(row => {
+          const key = getOrderRowIdentity(row);
+          if (row.isBayi || !key.startsWith("v2|")) return row;
+          const mark = statuses.get(key);
+          if (!mark && (!row.labelPrinted || row.labelPrintLegacy)) return row;
+          const count = mark ? Math.max(1, mark.printCount || 1) : 0;
+          if (mark && row.labelPrinted && !row.labelPrintLegacy && row.labelPrintedAt === mark.printedAt &&
+              row.labelPrintedBy === mark.printedBy && row.labelPrintCount === count) return row;
+          changed = true;
+          return { ...row, labelPrinted: Boolean(mark), labelPrintLegacy: false, labelPrintCount: count,
+            labelPrintedAt: mark?.printedAt ?? null, labelPrintedBy: mark?.printedBy ?? null };
+        });
+        if (!changed || stopped) return;
+        const next = { ...report, rows, counts: recalcPrintCounts(report, rows, Boolean(appliedSearch)) };
+        invalidateOrdersCaches();
+        setReport(prev => prev === report ? next : prev);
+      } finally {
+        busy = false;
+      }
+    };
+    const run = () => void refresh().catch(() => { /* Keep last known status until the next poll. */ });
+    run();
+    const timer = window.setInterval(run, 15000);
+    document.addEventListener("visibilitychange", run);
+    window.addEventListener("focus", run);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", run);
+      window.removeEventListener("focus", run);
+    };
+  }, [report, appliedSearch, gatewayUrl, sessionToken, canUseLive, viewMode, labelPrinting, loading, syncing]);
+
   // 5 dakikalık sessiz otomatik canlı yenileme
   useEffect(() => {
     if (!canUseLive || viewMode === "cargo_query") return;
     const timer = window.setInterval(() => {
-      if (document.hidden || labelModalOrder || channelsModalOpen) return;
+      if (document.hidden || labelModalOrder || channelsModalOpen || picklistModalScope) return;
       void loadReport(viewMode, appliedSearch, true, true);
     }, 5 * 60 * 1000);
     return () => window.clearInterval(timer);
-  }, [canUseLive, viewMode, appliedSearch, labelModalOrder, channelsModalOpen, loadReport]);
+  }, [canUseLive, viewMode, appliedSearch, labelModalOrder, channelsModalOpen, picklistModalScope, loadReport]);
 
   const loadChannels = useCallback(async () => {
     if (!canUseLive || !sessionToken) return;
@@ -317,50 +396,63 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     }
   }, [channelsModalOpen, loadChannels]);
 
-  const handleToggleExpand = async (orderCode: string) => {
-    if (expandedCode === orderCode) {
-      setExpandedCode(null);
+  const handleToggleExpand = async (rowKey: string, row: UnifiedOrderRow) => {
+    if (expandedRowKey === rowKey) {
+      setExpandedRowKey(null);
       return;
     }
-    setExpandedCode(orderCode);
-    if (detailCache[orderCode] || !sessionToken) return;
-    setDetailLoadingCode(orderCode);
-    const res = await apiOrdersFetchDetail(gatewayUrl, sessionToken, orderCode);
-    setDetailLoadingCode((curr) => (curr === orderCode ? null : curr));
-    if (res.ok && res.data && res.data.orderCode === orderCode) {
-      setDetailCache((prev) => ({ ...prev, [orderCode]: res.data as OrderDetailResponse }));
+    setExpandedRowKey(rowKey);
+    if (detailCache[rowKey] || !sessionToken) return;
+    setDetailLoadingCode(rowKey);
+    const target = toOrderTarget(row);
+    const res = await apiOrdersFetchDetail(gatewayUrl, sessionToken, target);
+    setDetailLoadingCode((curr) => (curr === rowKey ? null : curr));
+    if (
+      res.ok &&
+      res.data &&
+      (!res.data.packageKey || res.data.packageKey === target.packageKey) &&
+      res.data.orderCode === row.orderCode
+    ) {
+      setDetailCache((prev) => ({ ...prev, [rowKey]: res.data as OrderDetailResponse }));
+    } else if (!res.ok) {
+      setBannerError(res.errorMessage || "Sipariş detayı alınamadı.");
     }
   };
 
   const closeLabelModal = () => {
+    if (labelPrinting) return;
     labelReqSeqRef.current += 1;
-    setLabelModalOrder(null);
+    setLabelModalTarget(null);
     setLabelData(null);
     setLabelLoading(false);
     setLabelPrinting(false);
     setLabelPrintFeedback(null);
   };
 
-  const handleOpenLabelModal = async (orderCode: string, refresh = false) => {
+  const handleOpenLabelModal = async (target: OrderPackageRequestTarget, refresh = false) => {
     if (!sessionToken) return;
     const seq = ++labelReqSeqRef.current;
-    setLabelModalOrder(orderCode);
+    const targetKey = target.packageKey || target.orderCode;
+    setLabelModalTarget(target);
     setLabelData(null);
     setLabelLoading(true);
     setLabelPrinting(false);
     setLabelPrintFeedback(null);
     setBannerError(null);
-    const res = await apiOrdersFetchCargoLabel(gatewayUrl, sessionToken, orderCode, refresh);
+    const res = await apiOrdersFetchCargoLabel(gatewayUrl, sessionToken, target, refresh);
     if (labelReqSeqRef.current !== seq) return;
     setLabelLoading(false);
     if (!res.ok || !res.data) {
       setBannerError(res.errorMessage || "Kargo barkodu alınamadı.");
-      setLabelModalOrder(null);
+      setLabelModalTarget(null);
       return;
     }
-    if (res.data.orderCode !== orderCode) {
-      setBannerError(`Barkod uyuşmazlığı: ${orderCode} istendi ancak ${res.data.orderCode} döndü. Yazdırma engellendi.`);
-      setLabelModalOrder(null);
+    const pkgMismatch = Boolean(target.packageKey && res.data.packageKey && res.data.packageKey !== target.packageKey);
+    if (pkgMismatch || res.data.orderCode !== target.orderCode) {
+      setBannerError(
+        `Barkod/paket uyuşmazlığı: ${target.orderCode} (${target.shipmentPackageId || targetKey}) istendi ancak ${res.data.orderCode} (${res.data.shipmentPackageId || res.data.packageKey || "-"}) döndü. Yazdırma engellendi.`,
+      );
+      setLabelModalTarget(null);
       return;
     }
     setLabelData(res.data);
@@ -368,24 +460,31 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     setMarginY(res.data.margin.offsetYMm);
     setMarginScale(res.data.margin.scalePct);
     setPendingBarcodeOrders((prev) => {
-      const next = new Set(prev);
+      const next = new Map(prev);
       if (res.data?.pendingBranch) {
-        next.add(orderCode);
+        next.set(targetKey, target);
       } else if (res.data?.official) {
-        next.delete(orderCode);
+        next.delete(targetKey);
       }
       return next;
     });
   };
 
   const updateRowLabelPrintState = useCallback(
-    (orderCode: string, printed: boolean, printedAt: string | null, printedBy: string | null) => {
+    (targetKey: string, printed: boolean, printedAt: string | null, printedBy: string | null, printCount?: number) => {
       invalidateOrdersCaches();
       setReport((prev) => {
         if (!prev) return prev;
         const nextRows = prev.rows.map((r) =>
-          r.orderCode === orderCode
-            ? { ...r, labelPrinted: printed, labelPrintedAt: printedAt, labelPrintedBy: printedBy }
+          getOrderRowIdentity(r) === targetKey
+            ? {
+                ...r,
+                labelPrinted: printed,
+                labelPrintLegacy: false,
+                labelPrintedAt: printedAt,
+                labelPrintedBy: printedBy,
+                labelPrintCount: printed ? (printCount ?? (r.labelPrintCount ?? 0) + 1) : 0,
+              }
             : r,
         );
         const nextCounts = recalcPrintCounts(prev, nextRows, Boolean(appliedSearch));
@@ -399,42 +498,49 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   );
 
   const handlePrintCurrentLabel = async () => {
-    if (!labelData || !labelModalOrder || !sessionToken || labelPrinting || labelLoading) return;
-    if (labelData.orderCode !== labelModalOrder) {
+    if (!labelData || !labelModalTarget || !sessionToken || labelPrinting || labelLoading) return;
+    const expectedKey = labelModalTarget.packageKey || labelModalTarget.orderCode;
+    const actualKey = labelData.packageKey || labelData.orderCode;
+    if (labelData.orderCode !== labelModalTarget.orderCode || (labelModalTarget.packageKey && labelData.packageKey && actualKey !== expectedKey)) {
       setLabelPrintFeedback({
         type: "error",
-        message: `Sipariş kodu uyuşmazlığı (${labelModalOrder} ≠ ${labelData.orderCode}). Yazdırma engellendi.`,
+        message: `Sipariş/paket kimliği uyuşmazlığı (${labelModalTarget.orderCode} ≠ ${labelData.orderCode}). Yazdırma engellendi.`,
       });
       return;
     }
     setLabelPrinting(true);
     setLabelPrintFeedback(null);
-    const adjusted: CargoLabelResponse = {
-      ...labelData,
-      margin: { offsetXMm: marginX, offsetYMm: marginY, scalePct: marginScale },
-    };
-    const printRes = await printCargoLabel100x150(adjusted);
-    setLabelPrinting(false);
-    if (!printRes.ok) {
-      const errMsg = printRes.error || "Yazdırma iptal edildi veya tamamlanamadı.";
-      if (printRes.error) setBannerError(printRes.error);
-      setLabelPrintFeedback({ type: "error", message: errMsg });
-      return;
+    let sent = false;
+    try {
+      const printRes = await printCargoLabel100x150({
+        ...labelData, margin: { offsetXMm: marginX, offsetYMm: marginY, scalePct: marginScale },
+      });
+      if (!printRes.ok) {
+        setLabelPrintFeedback({ type: "error", message: printRes.error || "Yazdırma iptal edildi veya tamamlanamadı." });
+        return;
+      }
+      sent = true;
+      const markRes = await apiOrdersMarkLabelPrinted(gatewayUrl, sessionToken, labelModalTarget);
+      if (!markRes.ok || !markRes.data?.printed ||
+          (markRes.data.packageKey && markRes.data.packageKey !== expectedKey)) {
+        const message = "Etiket yazıcıya gönderildi ancak yeşil tik doğrulanamadı. Yeniden yazdırmadan önce listeyi yenileyin.";
+        setBannerError(message);
+        setLabelPrintFeedback({ type: "error", message, detail: markRes.errorMessage || "" });
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      const actorLabel = (currentUserName || "").trim() || "-";
+      const count = markRes.data.printCount ?? (labelData.printCount ?? 0) + 1;
+      updateRowLabelPrintState(expectedKey, true, nowIso, actorLabel, count);
+      setLabelData(prev => prev === labelData ? { ...prev, printedAt: nowIso, printedBy: actorLabel, printCount: count } : prev);
+      setLabelPrintFeedback({ type: "success", message: "Barkod yazıcıya gönderildi ve yazdırma kaydedildi." });
+    } catch {
+      setLabelPrintFeedback({ type: "error", message: sent
+        ? "Etiket gönderildi ancak yeşil tik doğrulanamadı. Yeniden yazdırmadan önce listeyi yenileyin."
+        : "Yazdırma sonucu alınamadı. Yazıcı kuyruğunu kontrol edin." });
+    } finally {
+      setLabelPrinting(false);
     }
-    const nowIso = new Date().toISOString();
-    const actorLabel = (currentUserName || "").trim() || labelData.printedBy || "-";
-    const printerLabel = printRes.silent && printRes.printer ? printRes.printer : null;
-    setLabelPrintFeedback({
-      type: "success",
-      message: printerLabel ? "Barkod yazıcıya gönderildi" : "Barkod yazdırıldı",
-    });
-    updateRowLabelPrintState(labelData.orderCode, true, nowIso, actorLabel);
-    setLabelData((prev) => (prev ? { ...prev, printedAt: nowIso, printedBy: actorLabel } : prev));
-    const markRes = await apiOrdersMarkLabelPrinted(gatewayUrl, sessionToken, labelData.orderCode);
-    if (!markRes.ok) {
-      setBannerError(markRes.errorMessage || "Barkod yazdırıldı bilgisi sunucuya kaydedilemedi.");
-    }
-    void loadReport(undefined, undefined, true, true);
   };
 
   const handleSaveLabelMargin = async () => {
@@ -450,13 +556,14 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     }
   };
 
-  const handleResetPrintTick = async (orderCode: string) => {
+  const handleResetPrintTick = async (row: UnifiedOrderRow) => {
     if (!sessionToken) return;
-    const ok = window.confirm(`${orderCode} siparişinin barkod yazdırıldı işaretini sıfırlamak istiyor musunuz?`);
+    const ok = window.confirm(`${row.orderCode} paketinin barkod yazdırıldı işaretini sıfırlamak istiyor musunuz?`);
     if (!ok) return;
-    const res = await apiOrdersUnmarkLabelPrinted(gatewayUrl, sessionToken, orderCode);
+    const target = toOrderTarget(row);
+    const res = await apiOrdersUnmarkLabelPrinted(gatewayUrl, sessionToken, target);
     if (res.ok) {
-      updateRowLabelPrintState(orderCode, false, null, null);
+      updateRowLabelPrintState(getOrderRowIdentity(row), false, null, null, 0);
       void loadReport(undefined, undefined, true, true);
     }
   };
@@ -518,17 +625,20 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
         sessionToken,
         picklistData.orderCodes,
         picklistModalScope,
+        picklistData.packageKeys,
       );
 
       invalidateOrdersCaches();
       setReport((prev) => {
         if (!prev) return prev;
+        const pkgSet = new Set(picklistData.packageKeys ?? []);
         const codeSet = new Set(picklistData.orderCodes);
-        const nextRows = prev.rows.map((r) =>
-          codeSet.has(r.orderCode)
+        const nextRows = prev.rows.map((r) => {
+          const matched = pkgSet.size > 0 ? pkgSet.has(getOrderRowIdentity(r)) : codeSet.has(r.orderCode);
+          return matched
             ? { ...r, picklistPrinted: true, picklistPrintedAt: nowIso, picklistPrintedBy: actorLabel }
-            : r,
-        );
+            : r;
+        });
         const nextCounts = recalcPrintCounts(prev, nextRows, Boolean(appliedSearch));
         const nextReport: OrdersReportResponse = { ...prev, rows: nextRows, counts: nextCounts };
         const targetTab: OrderBoardTab = viewMode === "cargo_query" ? "pending" : viewMode;
@@ -556,12 +666,12 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   };
 
   const updateRowPicklistPrintState = useCallback(
-    (orderCode: string, printed: boolean, printedAt: string | null, printedBy: string | null) => {
+    (targetKey: string, printed: boolean, printedAt: string | null, printedBy: string | null) => {
       invalidateOrdersCaches();
       setReport((prev) => {
         if (!prev) return prev;
         const nextRows = prev.rows.map((r) =>
-          r.orderCode === orderCode
+          getOrderRowIdentity(r) === targetKey
             ? { ...r, picklistPrinted: printed, picklistPrintedAt: printedAt, picklistPrintedBy: printedBy }
             : r,
         );
@@ -575,25 +685,26 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     [appliedSearch, viewMode],
   );
 
-  const handleMarkSingleBayiPrinted = async (orderCode: string) => {
+  const handleMarkSingleBayiPrinted = async (row: UnifiedOrderRow) => {
     if (!sessionToken) return;
     const nowIso = new Date().toISOString();
     const actorLabel = (currentUserName || "").trim() || "-";
-    updateRowPicklistPrintState(orderCode, true, nowIso, actorLabel);
-    const res = await apiOrdersMarkPicklistPrinted(gatewayUrl, sessionToken, [orderCode], "bayi");
+    const rowId = getOrderRowIdentity(row);
+    updateRowPicklistPrintState(rowId, true, nowIso, actorLabel);
+    const res = await apiOrdersMarkPicklistPrinted(gatewayUrl, sessionToken, [row.orderCode], "bayi", [rowId]);
     if (!res.ok) {
       setBannerError(res.errorMessage || "Yazdırıldı bilgisi kaydedilemedi.");
     }
     void loadReport(undefined, undefined, true, true);
   };
 
-  const handleUnmarkSingleBayiPrinted = async (orderCode: string) => {
+  const handleUnmarkSingleBayiPrinted = async (row: UnifiedOrderRow) => {
     if (!sessionToken) return;
-    const ok = window.confirm(`${orderCode} bayi siparişinin yazdırıldı işaretini kaldırmak istiyor musunuz?`);
+    const ok = window.confirm(`${row.orderCode} bayi siparişinin yazdırıldı işaretini kaldırmak istiyor musunuz?`);
     if (!ok) return;
-    const res = await apiOrdersUnmarkPicklistPrinted(gatewayUrl, sessionToken, orderCode);
+    const res = await apiOrdersUnmarkPicklistPrinted(gatewayUrl, sessionToken, toOrderTarget(row));
     if (res.ok) {
-      updateRowPicklistPrintState(orderCode, false, null, null);
+      updateRowPicklistPrintState(getOrderRowIdentity(row), false, null, null);
       void loadReport(undefined, undefined, true, true);
     } else {
       setBannerError(res.errorMessage || "Yazdırıldı işareti kaldırılamadı.");
@@ -611,11 +722,12 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     }
   };
 
-  const handleAckCancel = async (orderCode: string) => {
+  const handleAckCancel = async (row: UnifiedOrderRow) => {
     if (!sessionToken || busyCancelCode) return;
-    setBusyCancelCode(orderCode);
+    const rowId = getOrderRowIdentity(row);
+    setBusyCancelCode(rowId);
     setBannerError(null);
-    const res = await apiOrdersAckCancellation(gatewayUrl, sessionToken, orderCode);
+    const res = await apiOrdersAckCancellation(gatewayUrl, sessionToken, toOrderTarget(row));
     setBusyCancelCode(null);
     if (!res.ok) {
       setBannerError(res.errorMessage || "İptal 'Görüldü' olarak işaretlenemedi.");
@@ -625,10 +737,10 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     invalidateOrdersCaches();
     setReport((prev) => {
       if (!prev) return prev;
-      const target = prev.rows.find((r) => r.orderCode === orderCode);
+      const target = prev.rows.find((r) => getOrderRowIdentity(r) === rowId);
       const wasUnacked = Boolean(target && !target.cancelAcknowledged);
       const nextRows = prev.rows.map((r) =>
-        r.orderCode === orderCode
+        getOrderRowIdentity(r) === rowId
           ? { ...r, cancelAcknowledged: true, cancelAcknowledgedBy: ackedBy }
           : r,
       );
@@ -645,16 +757,17 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     });
   };
 
-  const handleDeleteCancel = async (orderCode?: string, all = false) => {
+  const handleDeleteCancel = async (row?: UnifiedOrderRow, all = false) => {
     if (!sessionToken || !isSuperAdmin || busyCancelCode) return;
     if (all && !window.confirm("Tüm iptal kayıtlarını listeden temizlemek istiyor musunuz?")) return;
-    if (!all && !orderCode) return;
-    setBusyCancelCode(all ? "__ALL__" : (orderCode as string));
+    if (!all && !row) return;
+    const rowId = row ? getOrderRowIdentity(row) : "";
+    setBusyCancelCode(all ? "__ALL__" : rowId);
     setBannerError(null);
     const res = await apiOrdersDeleteCancellation(
       gatewayUrl,
       sessionToken,
-      all ? { all: true } : { orderCode: orderCode as string },
+      all ? { all: true } : { orderCode: row!.orderCode, packageKey: rowId },
     );
     setBusyCancelCode(null);
     if (!res.ok) {
@@ -664,8 +777,8 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     invalidateOrdersCaches();
     setReport((prev) => {
       if (!prev) return prev;
-      const removed = all ? null : prev.rows.find((r) => r.orderCode === orderCode);
-      const nextRows = all ? [] : prev.rows.filter((r) => r.orderCode !== orderCode);
+      const removed = all ? null : prev.rows.find((r) => getOrderRowIdentity(r) === rowId);
+      const nextRows = all ? [] : prev.rows.filter((r) => getOrderRowIdentity(r) !== rowId);
       const nextCancelled = all
         ? 0
         : !appliedSearch
@@ -732,16 +845,22 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
       return;
     }
     setNewCreds({});
+    invalidateOrdersCaches();
     void loadChannels();
-    void loadReport();
+    void loadReport(undefined, undefined, true, false);
   };
 
   const handleDeleteChannel = async (id: string, label: string) => {
     if (!sessionToken || !isSuperAdmin) return;
     if (!window.confirm(`"${label}" bağlantısını silmek istiyor musunuz?`)) return;
-    await apiOrdersDeleteChannel(gatewayUrl, sessionToken, id);
+    const res = await apiOrdersDeleteChannel(gatewayUrl, sessionToken, id);
+    if (!res.ok) {
+      setBannerError(res.errorMessage || "Bağlantı silinemedi.");
+      return;
+    }
+    invalidateOrdersCaches();
     void loadChannels();
-    void loadReport();
+    void loadReport(undefined, undefined, true, false);
   };
 
   const handleTestChannel = async (id: string) => {
@@ -755,13 +874,13 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     void loadChannels();
   };
 
+  const channelOptions = useMemo(() => getOrderChannelOptions(report?.rows ?? []), [report?.rows]);
   const filteredRows: readonly UnifiedOrderRow[] = useMemo(() => {
     const rows = report?.rows ?? [];
     const base =
       viewMode !== "pending"
         ? rows
-        : rows.filter((row) => {
-            if (channelFilter !== "all" && row.channelLabel !== channelFilter) return false;
+        : filterOrderChannel(rows, channelFilter).filter((row) => {
             if (carrierFilter !== "all" && row.cargo !== carrierFilter) return false;
             if (barcodeFilter === "printed" && !row.labelPrinted) return false;
             if (barcodeFilter === "unprinted" && row.labelPrinted) return false;
@@ -770,45 +889,82 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     return [...base].sort((a, b) => (b.dateMs || 0) - (a.dateMs || 0));
   }, [report?.rows, viewMode, channelFilter, carrierFilter, barcodeFilter]);
 
+  useEffect(() => {
+    if (!report) return;
+    if (viewMode === "pending" && channelFilter !== "all" && !channelOptions.some(ch => ch.id === channelFilter)) {
+      setChannelFilter("all");
+    }
+    if (carrierFilter !== "all" && !report.carriers.includes(carrierFilter)) {
+      setCarrierFilter("all");
+    }
+  }, [report, viewMode, channelOptions, channelFilter, carrierFilter]);
+
+  const keyedFilteredRows = useMemo(() => {
+    const seen = new Map<string, number>();
+    return filteredRows.map((row) => {
+      const baseKey = getOrderRowIdentity(row);
+      const occ = seen.get(baseKey) ?? 0;
+      seen.set(baseKey, occ + 1);
+      const rowKey = occ === 0 ? baseKey : `${baseKey}#${occ}`;
+      return { row, rowKey };
+    });
+  }, [filteredRows]);
+
   const [zplPreviewUrl, setZplPreviewUrl] = useState("");
+  const [zplRenderError, setZplRenderError] = useState("");
+  const [zplRenderResult, setZplRenderResult] = useState<ZplRenderResult | null>(null);
   useEffect(() => {
     let cancelled = false;
+    setZplPreviewUrl("");
+    setZplRenderError("");
+    setZplRenderResult(null);
     if (labelData?.format === "zpl" && labelData.zpl) {
-      void renderZplToDataUrlAsync(labelData.zpl, labelData.zplSize, labelData.zplRotation).then((url) => {
-        if (!cancelled) setZplPreviewUrl(url);
+      void renderZplToResultAsync(labelData.zpl, labelData.zplSize, labelData.zplRotation).then((res) => {
+        if (cancelled) return;
+        setZplRenderResult(res);
+        if (res.ok && res.dataUrl) {
+          setZplPreviewUrl(res.dataUrl);
+          setZplRenderError("");
+        } else {
+          setZplPreviewUrl("");
+          setZplRenderError(res.error || "ZPL etiketindeki zorunlu barkod çizilemedi.");
+        }
       });
-    } else {
-      setZplPreviewUrl("");
     }
     return () => {
       cancelled = true;
     };
   }, [labelData]);
 
+  const zplFit = labelData?.format === "zpl" && zplRenderResult
+    ? resolveZplPrintMargin(zplRenderResult, { offsetXMm: marginX, offsetYMm: marginY, scalePct: marginScale })
+    : null;
+  const zplEffectiveError = zplRenderError || (zplFit && !zplFit.ok ? zplFit.error || "Etiket basılamıyor." : "");
+
   // DHL varış şubesi eşleşmesi bekleniyorsa 5 saniye sonra otomatik tekrar dene
   useEffect(() => {
-    if (!labelModalOrder || !labelData?.pendingBranch || labelLoading) return;
+    if (!labelModalTarget || !labelData?.pendingBranch || labelLoading) return;
     const timer = window.setTimeout(() => {
-      void handleOpenLabelModal(labelData.orderCode, true);
+      void handleOpenLabelModal(labelModalTarget, true);
     }, 5000);
     return () => window.clearTimeout(timer);
-  }, [labelModalOrder, labelData?.pendingBranch, labelData?.orderCode, labelLoading]);
+  }, [labelModalTarget, labelData?.pendingBranch, labelLoading]);
 
   // Tabloda 'Barkod oluşturuluyor...' durumundaki siparişleri arka planda kontrol edip resmi barkod çıkınca normal butona çevir
   useEffect(() => {
-    if (viewMode !== "pending" || !sessionToken || !isLiveMode || labelModalOrder || pendingBarcodeOrders.size === 0) {
+    if (viewMode !== "pending" || !sessionToken || !isLiveMode || labelModalTarget || pendingBarcodeOrders.size === 0) {
       return;
     }
-    const codes = Array.from(pendingBarcodeOrders).slice(0, 3);
+    const entries = Array.from(pendingBarcodeOrders.entries()).slice(0, 3);
     const timer = window.setTimeout(() => {
       void Promise.all(
-        codes.map(async (code) => {
-          const res = await apiOrdersFetchCargoLabel(gatewayUrl, sessionToken, code, true);
+        entries.map(async ([key, target]) => {
+          const res = await apiOrdersFetchCargoLabel(gatewayUrl, sessionToken, target, true);
           if (res.ok && res.data && res.data.official && !res.data.pendingBranch) {
             setPendingBarcodeOrders((prev) => {
-              if (!prev.has(code)) return prev;
-              const next = new Set(prev);
-              next.delete(code);
+              if (!prev.has(key)) return prev;
+              const next = new Map(prev);
+              next.delete(key);
               return next;
             });
           }
@@ -816,7 +972,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
       );
     }, 20000);
     return () => window.clearTimeout(timer);
-  }, [viewMode, sessionToken, isLiveMode, labelModalOrder, pendingBarcodeOrders, gatewayUrl]);
+  }, [viewMode, sessionToken, isLiveMode, labelModalTarget, pendingBarcodeOrders, gatewayUrl]);
 
   const counts = report?.counts ?? {
     pending: 0,
@@ -1023,9 +1179,9 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
               <span>Kanal</span>
               <select className="input" value={channelFilter} onChange={(e) => setChannelFilter(e.target.value)}>
                 <option value="all">Tüm kanallar</option>
-                {(report?.channels ?? []).map((ch) => (
-                  <option key={ch} value={ch}>
-                    {ch}
+                {channelOptions.map((ch) => (
+                  <option key={ch.id} value={ch.id}>
+                    {ch.label}
                   </option>
                 ))}
               </select>
@@ -1189,17 +1345,18 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredRows.map((row) => {
-                    const isExpanded = expandedCode === row.orderCode;
-                    const detail = detailCache[row.orderCode];
+                  {keyedFilteredRows.map(({ row, rowKey }) => {
+                    const rowId = getOrderRowIdentity(row);
+                    const isExpanded = expandedRowKey === rowKey;
+                    const detail = detailCache[rowKey];
                     return (
-                      <Fragment key={row.orderCode}>
+                      <Fragment key={rowKey}>
                         <tr className={isExpanded ? "orders-row-expanded" : ""}>
                           <td>
                             <button
                               type="button"
                               className="orders-expand-btn"
-                              onClick={() => void handleToggleExpand(row.orderCode)}
+                              onClick={() => void handleToggleExpand(rowKey, row)}
                             >
                               <span className="orders-caret">{isExpanded ? "▾" : "▸"}</span>
                               <span className="orders-code-text">{row.orderCode}</span>
@@ -1245,10 +1402,10 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                                   <button
                                     type="button"
                                     className="orders-mini-btn ok"
-                                    disabled={busyCancelCode === row.orderCode}
-                                    onClick={() => void handleAckCancel(row.orderCode)}
+                                    disabled={busyCancelCode === rowId}
+                                    onClick={() => void handleAckCancel(row)}
                                   >
-                                    {busyCancelCode === row.orderCode ? "..." : "✓ Görüldü"}
+                                    {busyCancelCode === rowId ? "..." : "✓ Görüldü"}
                                   </button>
                                 ) : (
                                   <span className="orders-acked-text">
@@ -1264,8 +1421,8 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                                   <button
                                     type="button"
                                     className="orders-mini-btn err"
-                                    disabled={busyCancelCode === row.orderCode}
-                                    onClick={() => void handleDeleteCancel(row.orderCode, false)}
+                                    disabled={busyCancelCode === rowId}
+                                    onClick={() => void handleDeleteCancel(row, false)}
                                   >
                                     Sil
                                   </button>
@@ -1290,7 +1447,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                                       type="button"
                                       className="orders-printed-pill"
                                       title={`Siparişler yazdırıldı\nTarih / Saat: ${formatPrintDateTime(row.picklistPrintedAt)}\nKullanıcı: ${row.picklistPrintedBy || "-"}\n(Kaldırmak için tıklayın)`}
-                                      onClick={() => void handleUnmarkSingleBayiPrinted(row.orderCode)}
+                                      onClick={() => void handleUnmarkSingleBayiPrinted(row)}
                                     >
                                       ✓ Siparişler Yazdırıldı
                                     </button>
@@ -1305,18 +1462,18 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                                   <button
                                     type="button"
                                     className="orders-bayi-mark-btn"
-                                    onClick={() => void handleMarkSingleBayiPrinted(row.orderCode)}
+                                    onClick={() => void handleMarkSingleBayiPrinted(row)}
                                   >
                                     Yazdırıldı İşaretle
                                   </button>
                                 )}
                               </div>
-                            ) : row.canPrintLabel ? (
+                            ) : row.canPrintLabel || row.labelPrinted ? (
                               <div className="orders-barcode-cell">
-                                {(() => {
+                                {row.canPrintLabel && (() => {
                                   const isGenerating =
-                                    (labelLoading && labelModalOrder === row.orderCode) ||
-                                    pendingBarcodeOrders.has(row.orderCode);
+                                    (labelLoading && (labelModalTarget?.packageKey || labelModalTarget?.orderCode) === rowId) ||
+                                    pendingBarcodeOrders.has(rowId);
                                   return (
                                     <button
                                       type="button"
@@ -1326,7 +1483,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                                           ? "Resmi kargo barkodu DHL/kargo tarafında hazırlanıyor — durumu görmek için tıklayın"
                                           : "Resmi kargo barkodunu aç"
                                       }
-                                      onClick={() => void handleOpenLabelModal(row.orderCode, false)}
+                                      onClick={() => void handleOpenLabelModal(toOrderTarget(row), false)}
                                     >
                                       {isGenerating ? (
                                         <svg
@@ -1366,7 +1523,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                                       className="orders-printed-tick"
                                       aria-label={`Barkod yazdırıldı: ${formatPrintDateTime(row.labelPrintedAt)} · ${row.labelPrintedBy || "-"}`}
                                       title={`Barkod yazdırıldı\nTarih / Saat: ${formatPrintDateTime(row.labelPrintedAt)}\nKullanıcı: ${row.labelPrintedBy || "-"}\n(Sıfırlamak için tıklayın)`}
-                                      onClick={() => void handleResetPrintTick(row.orderCode)}
+                                      onClick={() => void handleResetPrintTick(row)}
                                     >
                                       ✓
                                     </button>
@@ -1389,9 +1546,9 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                           )}
                         </tr>
                         {isExpanded && (
-                          <tr key={`${row.orderCode}-detail`} className="orders-detail-row">
+                          <tr key={`${rowKey}-detail`} className="orders-detail-row">
                             <td colSpan={viewMode === "cancelled" ? 8 : 7}>
-                              {detailLoadingCode === row.orderCode ? (
+                              {detailLoadingCode === rowKey ? (
                                 <div className="orders-detail-loading">Sipariş kalemleri yükleniyor...</div>
                               ) : detail ? (
                                 <div className="orders-detail-box">
@@ -1454,7 +1611,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                   </p>
                 )}
               </div>
-              <button type="button" className="btn btn-secondary" onClick={closeLabelModal}>
+              <button type="button" className="btn btn-secondary" disabled={labelPrinting} onClick={closeLabelModal}>
                 Kapat
               </button>
             </div>
@@ -1521,6 +1678,13 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                 <div className="orders-label-preview">
                   {labelData.format === "png" && labelData.imageDataUrl ? (
                     <img src={labelData.imageDataUrl} alt="Kargo Barkodu" className="orders-label-img" />
+                  ) : labelData.format === "zpl" && zplEffectiveError ? (
+                    <div
+                      className="alert-error"
+                      style={{ padding: "14px", margin: "10px", borderRadius: "8px", fontSize: "13px" }}
+                    >
+                      <strong>Barkod Çizim Hatası:</strong> {zplEffectiveError}
+                    </div>
                   ) : labelData.format === "zpl" && zplPreviewUrl ? (
                     <img src={zplPreviewUrl} alt="ZPL Kargo Barkodu" className="orders-label-img" />
                   ) : labelData.fallbackData ? (
@@ -1585,11 +1749,17 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                     </label>
                   </div>
 
+                  {zplFit?.adjusted && (
+                    <small role="status">
+                      Taşmayı önlemek için bu baskıda X {Number(zplFit.margin.offsetXMm.toFixed(2))} mm,
+                      Y {Number(zplFit.margin.offsetYMm.toFixed(2))} mm kullanılacak. Kayıtlı ayarlar değişmedi.
+                    </small>
+                  )}
                   <div className="orders-label-btn-row">
                     <button
                       type="button"
                       className={`btn ${labelPrintFeedback?.type === "success" ? "btn-success" : "btn-primary"}`}
-                      disabled={labelPrinting}
+                      disabled={labelPrinting || Boolean(labelData.format === "zpl" && zplEffectiveError)}
                       onClick={() => void handlePrintCurrentLabel()}
                     >
                       {labelPrinting
@@ -1602,7 +1772,7 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                       type="button"
                       className="btn btn-secondary"
                       disabled={labelPrinting}
-                      onClick={() => void handleOpenLabelModal(labelData.orderCode, true)}
+                      onClick={() => labelModalTarget && void handleOpenLabelModal(labelModalTarget, true)}
                     >
                       API&apos;den Yenile
                     </button>

@@ -40,7 +40,103 @@ export interface OrderChannelConnectionSummary {
 
 export type OrderBoardTab = "pending" | "done" | "errors" | "cancelled";
 
+export interface OrderPackageIdentityInput {
+  readonly tenantId?: string | null | undefined;
+  readonly channelId?: string | null | undefined;
+  readonly rawOrderCode?: string | null | undefined;
+  readonly orderCode?: string | null | undefined;
+  readonly shipmentPackageId?: string | null | undefined;
+  readonly trackingNumber?: string | null | undefined;
+}
+
+export interface ParsedOrderPackageKey {
+  readonly version: "v2";
+  readonly tenantId: string;
+  readonly channelId: string;
+  readonly rawOrderCode: string;
+  readonly discriminatorType: "pkg" | "trk" | "ord";
+  readonly discriminatorValue: string;
+}
+
+/**
+ * Canonical unique order/package identity key combining:
+ *   tenantId + channelId + rawOrderCode + full shipmentPackageId (or trackingNumber when absent).
+ * Never truncates shipmentPackageId (no last-6-digit slicing).
+ */
+export function buildOrderPackageKey(input: OrderPackageIdentityInput): string {
+  const tenantId = (input.tenantId ?? "").trim();
+  const channelId = (input.channelId ?? "").trim();
+  const rawOrderCode = (input.rawOrderCode ?? "").trim() || (input.orderCode ?? "").trim();
+  const shipmentPackageId = (input.shipmentPackageId ?? "").trim();
+  const trackingNumber = (input.trackingNumber ?? "").trim();
+
+  const discriminator = shipmentPackageId
+    ? `pkg:${encodeURIComponent(shipmentPackageId)}`
+    : trackingNumber
+      ? `trk:${encodeURIComponent(trackingNumber)}`
+      : "ord";
+
+  return `v2|${encodeURIComponent(tenantId)}|${encodeURIComponent(channelId)}|${encodeURIComponent(rawOrderCode)}|${discriminator}`;
+}
+
+export function parseOrderPackageKey(key: string | null | undefined): ParsedOrderPackageKey | null {
+  const raw = (key ?? "").trim();
+  if (!raw.startsWith("v2|")) return null;
+  const parts = raw.split("|");
+  if (parts.length !== 5) return null;
+  const [, encTenant, encChannel, encOrder, discRaw] = parts;
+  if (encTenant === undefined || encChannel === undefined || encOrder === undefined || discRaw === undefined) {
+    return null;
+  }
+  try {
+    const tenantId = decodeURIComponent(encTenant);
+    const channelId = decodeURIComponent(encChannel);
+    const rawOrderCode = decodeURIComponent(encOrder);
+    let discriminatorType: "pkg" | "trk" | "ord" = "ord";
+    let discriminatorValue = "";
+    if (discRaw.startsWith("pkg:")) {
+      discriminatorType = "pkg";
+      discriminatorValue = decodeURIComponent(discRaw.slice(4));
+    } else if (discRaw.startsWith("trk:")) {
+      discriminatorType = "trk";
+      discriminatorValue = decodeURIComponent(discRaw.slice(4));
+    } else if (discRaw !== "ord") {
+      return null;
+    }
+    return {
+      version: "v2",
+      tenantId,
+      channelId,
+      rawOrderCode,
+      discriminatorType,
+      discriminatorValue,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function getUnifiedOrderKey(row: {
+  readonly packageKey?: string | null | undefined;
+  readonly channelId?: string | null | undefined;
+  readonly rawOrderCode?: string | null | undefined;
+  readonly orderCode?: string | null | undefined;
+  readonly shipmentPackageId?: string | null | undefined;
+  readonly trackingNumber?: string | null | undefined;
+}): string {
+  const explicit = (row.packageKey ?? "").trim();
+  if (explicit) return explicit;
+  return buildOrderPackageKey({
+    channelId: row.channelId,
+    rawOrderCode: row.rawOrderCode || row.orderCode,
+    orderCode: row.orderCode,
+    shipmentPackageId: row.shipmentPackageId,
+    trackingNumber: row.trackingNumber,
+  });
+}
+
 export interface UnifiedOrderRow {
+  readonly packageKey?: string | undefined;
   readonly orderCode: string;
   readonly rawOrderCode: string;
   readonly channelId: string;
@@ -61,8 +157,10 @@ export interface UnifiedOrderRow {
   readonly canPrintLabel: boolean;
   readonly labelBlockedReason: string;
   readonly labelPrinted: boolean;
+  readonly labelPrintLegacy?: boolean;
   readonly labelPrintedAt: string | null;
   readonly labelPrintedBy: string | null;
+  readonly labelPrintCount?: number | undefined;
   readonly picklistPrinted: boolean;
   readonly picklistPrintedAt: string | null;
   readonly picklistPrintedBy?: string | null | undefined;
@@ -130,12 +228,16 @@ export interface OrderLineItemDetail {
 }
 
 export interface OrderDetailResponse {
+  readonly packageKey?: string | undefined;
   readonly orderCode: string;
+  readonly rawOrderCode?: string | undefined;
+  readonly channelId?: string | undefined;
   readonly channelLabel: string;
   readonly customerName: string;
   readonly customerSub: string;
   readonly cargo: string;
   readonly trackingNumber: string;
+  readonly shipmentPackageId?: string | undefined;
   readonly addressSummary: string;
   readonly items: readonly OrderLineItemDetail[];
 }
@@ -160,7 +262,11 @@ export interface CargoLabelFallbackData {
 }
 
 export interface CargoLabelResponse {
+  readonly packageKey?: string | undefined;
   readonly orderCode: string;
+  readonly rawOrderCode?: string | undefined;
+  readonly channelId?: string | undefined;
+  readonly shipmentPackageId?: string | undefined;
   readonly source: string;
   readonly format: "zpl" | "png" | "fallback";
   readonly zpl?: string | undefined;
@@ -178,6 +284,7 @@ export interface CargoLabelResponse {
   readonly margin: CargoLabelMargin;
   readonly printedAt: string | null;
   readonly printedBy: string | null;
+  readonly printCount?: number | undefined;
 }
 
 export interface PicklistItemRow {
@@ -208,6 +315,7 @@ export interface PicklistResponse {
   readonly orderCount: number;
   readonly totalQty: number;
   readonly orderCodes: readonly string[];
+  readonly packageKeys?: readonly string[] | undefined;
   readonly sections: readonly PicklistSection[];
   readonly bayiGroups: readonly BayiPicklistGroup[];
 }
@@ -224,9 +332,13 @@ export interface CargoQueryStep {
 }
 
 export interface CargoQueryTraceResponse {
+  readonly packageKey?: string | undefined;
   readonly orderCode: string;
+  readonly rawOrderCode?: string | undefined;
+  readonly channelId?: string | undefined;
   readonly channelLabel: string;
   readonly trackingNumber: string;
+  readonly shipmentPackageId?: string | undefined;
   readonly cargo: string;
   readonly steps: readonly CargoQueryStep[];
 }

@@ -1956,17 +1956,25 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
   readonly currency: string;
   readonly totalStock: number;
   readonly defaultCategoryId?: string;
+  readonly strictDefaultCategory?: boolean;
+  readonly skipSubProducts?: boolean;
   readonly variants: readonly TSoftV1DraftVariantInput[];
 }): Promise<TSoftV1CreateDraftResult> {
   const user = params.username.trim();
   const pass = params.password.trim();
   const baseCode = params.productCode.trim();
   const color = (params.colorCode ?? "").trim();
-  const wsCode = (
-    color && color.toUpperCase() !== "STD" && !baseCode.toUpperCase().endsWith(`-${color.toUpperCase()}`)
-      ? `${baseCode}-${color}`
-      : baseCode
-  ).slice(0, 30);
+  const hasDistinctColor =
+    color.length > 0 &&
+    color.toUpperCase() !== "STD" &&
+    !baseCode.toUpperCase().endsWith(`-${color.toUpperCase()}`);
+  let wsCode = baseCode.slice(0, 30);
+  if (hasDistinctColor) {
+    const boundedColor = color.length > 14 ? color.slice(-14) : color;
+    const colorSuffix = `-${boundedColor}`;
+    const prefixMax = Math.max(1, 30 - colorSuffix.length);
+    wsCode = `${baseCode.slice(0, prefixMax)}${colorSuffix}`.slice(0, 30);
+  }
 
   if (!user || !pass) {
     return {
@@ -2010,8 +2018,20 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
     token = catResolved.token;
 
     let defaultCategoryCode = "";
-    if (params.defaultCategoryId && catResolved.idToCode.has(params.defaultCategoryId)) {
-      defaultCategoryCode = catResolved.idToCode.get(params.defaultCategoryId) ?? "";
+    const requestedCategoryId = params.defaultCategoryId?.trim() ?? "";
+    if (requestedCategoryId && catResolved.idToCode.has(requestedCategoryId)) {
+      defaultCategoryCode = (catResolved.idToCode.get(requestedCategoryId) ?? "").trim();
+    }
+    if (!defaultCategoryCode && params.strictDefaultCategory && requestedCategoryId) {
+      return {
+        ok: false,
+        created: false,
+        alreadyExists: false,
+        externalProductId: "",
+        externalProductCode: wsCode,
+        variantsCreated: 0,
+        errorMsg: `Standart kategori (ID: ${requestedCategoryId}) T-Soft kategorilerinde bulunamadı; başka kategoriye ekleme engellendi.`,
+      };
     }
     if (!defaultCategoryCode) {
       for (const code of catResolved.idToCode.values()) {
@@ -2023,7 +2043,14 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
     }
 
     const currencyCode = params.currency.toUpperCase() === "TRY" ? "TL" : params.currency.toUpperCase();
-    const salePrice = Number((params.discountedPrice && params.discountedPrice > 0 ? params.discountedPrice : params.sellingPrice).toFixed(4));
+    const normalPrice = Number((params.sellingPrice > 0 ? params.sellingPrice : (params.discountedPrice ?? 0)).toFixed(4));
+    const hasValidDiscount =
+      typeof params.discountedPrice === "number" &&
+      Number.isFinite(params.discountedPrice) &&
+      params.discountedPrice > 0 &&
+      normalPrice > 0 &&
+      Math.round(params.discountedPrice * 10000) < Math.round(normalPrice * 10000);
+    const discountedPrice = hasValidDiscount ? Number(params.discountedPrice!.toFixed(4)) : 0;
     const mainBarcode = params.variants[0]?.barcode ?? wsCode;
 
     const productPayload = [
@@ -2031,7 +2058,8 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
         ProductCode: wsCode,
         ProductName: params.productName.trim().slice(0, 200) || wsCode,
         ...(defaultCategoryCode ? { DefaultCategoryCode: defaultCategoryCode } : {}),
-        SellingPrice: salePrice,
+        SellingPrice: normalPrice,
+        ...(discountedPrice > 0 ? { DiscountedSellingPrice: discountedPrice } : {}),
         Currency: currencyCode,
         Stock: Math.max(0, Math.round(params.totalStock)),
         IsActive: 0,
@@ -2073,16 +2101,24 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
     const externalProductId = createdLookup?.id ?? "";
 
     let variantsCreated = 0;
-    const validVariants = params.variants.filter((v) => v.barcode.trim().length > 0);
+    const validVariants = params.skipSubProducts ? [] : params.variants.filter((v) => v.barcode.trim().length > 0);
     if (validVariants.length > 0) {
       const { colorGroupId, sizeGroupId } = await resolveV1PropertyGroupIds(params.storeDomain, token);
-      const colorLabel = formatTurkishTitleCase(params.colorName?.trim() || color || "Standart") || "Standart";
+      const colorLabel = (params.colorName?.trim() || color || "STANDART").toLocaleUpperCase("tr");
       const usedSubCodes = new Set<string>();
       const subRows = validVariants.map((v) => {
         const sizeLabel = v.sizeLabel.trim() || "STD";
         const sizeSuffix = (v.sizeCode ?? "").trim() || sizeLabel;
         const subCode = buildUniqueV1SubProductCode(wsCode, sizeSuffix, usedSubCodes);
         const stockInt = Math.max(0, Math.round(v.stock));
+        const subNormalPrice = Number((v.listPrice > 0 ? v.listPrice : normalPrice).toFixed(4));
+        const rawSubDiscount = v.salePrice > 0 ? v.salePrice : 0;
+        const hasValidSubDiscount =
+          Number.isFinite(rawSubDiscount) &&
+          rawSubDiscount > 0 &&
+          subNormalPrice > 0 &&
+          Math.round(rawSubDiscount * 10000) < Math.round(subNormalPrice * 10000);
+        const subDiscountPrice = hasValidSubDiscount ? Number(rawSubDiscount.toFixed(4)) : 0;
         return {
           MainProductCode: wsCode,
           SubProductCode: subCode,
@@ -2091,8 +2127,8 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
           Property1: colorLabel,
           Property2GroupId: sizeGroupId,
           Property2: sizeLabel,
-          SellingPrice: Number((v.listPrice > 0 ? v.listPrice : salePrice).toFixed(4)),
-          DiscountedSellingPrice: Number((v.salePrice > 0 ? v.salePrice : salePrice).toFixed(4)),
+          SellingPrice: subNormalPrice,
+          ...(subDiscountPrice > 0 ? { DiscountedSellingPrice: subDiscountPrice } : {}),
           Stock: stockInt,
           IsActive: stockInt > 0 ? 1 : 0,
         };
@@ -2189,6 +2225,14 @@ export async function tsoftV1AddMissingSubProducts(params: {
       const sizeSuffix = (v.sizeCode ?? "").trim() || sizeLabel;
       const subCode = buildUniqueV1SubProductCode(mainCode, sizeSuffix, usedSubCodes);
       const stockInt = Math.max(0, Math.round(v.stock));
+      const subNormalPrice = Number((v.listPrice > 0 ? v.listPrice : params.defaultSalePrice).toFixed(4));
+      const rawSubDiscount = v.salePrice > 0 ? v.salePrice : 0;
+      const hasValidSubDiscount =
+        Number.isFinite(rawSubDiscount) &&
+        rawSubDiscount > 0 &&
+        subNormalPrice > 0 &&
+        Math.round(rawSubDiscount * 10000) < Math.round(subNormalPrice * 10000);
+      const subDiscountPrice = hasValidSubDiscount ? Number(rawSubDiscount.toFixed(4)) : 0;
       return {
         MainProductCode: mainCode,
         SubProductCode: subCode,
@@ -2197,8 +2241,8 @@ export async function tsoftV1AddMissingSubProducts(params: {
         Property1: colorLabel,
         Property2GroupId: sizeGroupId,
         Property2: sizeLabel,
-        SellingPrice: Number((v.listPrice > 0 ? v.listPrice : params.defaultSalePrice).toFixed(4)),
-        DiscountedSellingPrice: Number((v.salePrice > 0 ? v.salePrice : params.defaultSalePrice).toFixed(4)),
+        SellingPrice: subNormalPrice,
+        ...(subDiscountPrice > 0 ? { DiscountedSellingPrice: subDiscountPrice } : {}),
         Stock: stockInt,
         IsActive: 1,
       };

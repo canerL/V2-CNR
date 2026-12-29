@@ -1,8 +1,9 @@
-import type {
-  BayiPicklistGroup,
-  PicklistItemRow,
-  PicklistResponse,
-  PicklistSection,
+import {
+  buildOrderPackageKey,
+  type BayiPicklistGroup,
+  type PicklistItemRow,
+  type PicklistResponse,
+  type PicklistSection,
 } from "@omni-commerce/shared-contracts";
 import type { AdapterOrderRecord } from "./adapters.js";
 import { formatIstanbulDate } from "./adapters.js";
@@ -62,7 +63,33 @@ function mergeItems(
     }));
 }
 
-export function buildNormalPicklist(orders: readonly AdapterOrderRecord[]): PicklistResponse {
+function dedupeOrdersByPackageKey(
+  orders: readonly AdapterOrderRecord[],
+  tenantId?: string,
+): Array<{ order: AdapterOrderRecord; packageKey: string }> {
+  const seen = new Set<string>();
+  const result: Array<{ order: AdapterOrderRecord; packageKey: string }> = [];
+  for (const order of orders) {
+    const pkgKey = buildOrderPackageKey({
+      tenantId,
+      channelId: order.channelId,
+      rawOrderCode: order.rawOrderCode || order.orderCode,
+      orderCode: order.orderCode,
+      shipmentPackageId: order.shipmentPackageId,
+      trackingNumber: order.trackingNumber,
+    });
+    if (seen.has(pkgKey)) continue;
+    seen.add(pkgKey);
+    result.push({ order, packageKey: pkgKey });
+  }
+  return result;
+}
+
+export function buildNormalPicklist(
+  orders: readonly AdapterOrderRecord[],
+  tenantId?: string,
+): PicklistResponse {
+  const uniqueOrders = dedupeOrdersByPackageKey(orders, tenantId);
   const buckets = new Map<
     string,
     Array<{ productName: string; variant: string; barcode: string; qty: number; orderCode: string }>
@@ -74,7 +101,7 @@ export function buildNormalPicklist(orders: readonly AdapterOrderRecord[]): Pick
   ]);
 
   let totalQty = 0;
-  for (const order of orders) {
+  for (const { order } of uniqueOrders) {
     const lines =
       order.items.length > 0
         ? order.items
@@ -106,15 +133,20 @@ export function buildNormalPicklist(orders: readonly AdapterOrderRecord[]): Pick
   return {
     scope: "normal",
     generatedAt: formatIstanbulDate(Date.now()),
-    orderCount: orders.length,
+    orderCount: uniqueOrders.length,
     totalQty,
-    orderCodes: orders.map((o) => o.orderCode),
+    orderCodes: uniqueOrders.map((u) => u.order.orderCode),
+    packageKeys: uniqueOrders.map((u) => u.packageKey),
     sections,
     bayiGroups: [],
   };
 }
 
-export function buildBayiPicklist(orders: readonly AdapterOrderRecord[]): PicklistResponse {
+export function buildBayiPicklist(
+  orders: readonly AdapterOrderRecord[],
+  tenantId?: string,
+): PicklistResponse {
+  const uniqueOrders = dedupeOrdersByPackageKey(orders, tenantId);
   const groups = new Map<
     string,
     {
@@ -126,7 +158,7 @@ export function buildBayiPicklist(orders: readonly AdapterOrderRecord[]): Pickli
   >();
 
   let totalQty = 0;
-  for (const order of orders) {
+  for (const { order } of uniqueOrders) {
     const key = order.customerName.toLocaleUpperCase("tr-TR");
     let grp = groups.get(key);
     if (!grp) {
@@ -171,9 +203,10 @@ export function buildBayiPicklist(orders: readonly AdapterOrderRecord[]): Pickli
   return {
     scope: "bayi",
     generatedAt: formatIstanbulDate(Date.now()),
-    orderCount: orders.length,
+    orderCount: uniqueOrders.length,
     totalQty,
-    orderCodes: orders.map((o) => o.orderCode),
+    orderCodes: uniqueOrders.map((u) => u.order.orderCode),
+    packageKeys: uniqueOrders.map((u) => u.packageKey),
     sections: [],
     bayiGroups,
   };

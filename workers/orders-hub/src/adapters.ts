@@ -1,8 +1,9 @@
-import type {
-  CargoLabelFallbackData,
-  CargoQueryStep,
-  OrderChannelProvider,
-  OrderLineItemDetail,
+import {
+  buildOrderPackageKey,
+  type CargoLabelFallbackData,
+  type CargoQueryStep,
+  type OrderChannelProvider,
+  type OrderLineItemDetail,
 } from "@omni-commerce/shared-contracts";
 import { maskSecretValue, unsealSecret } from "./crypto.js";
 import { testDhlMngConnection, testHepsijetConnection } from "./carrierLabels.js";
@@ -64,11 +65,13 @@ export interface AdapterOrderRecord {
 }
 
 export interface FetchChannelOrdersOptions {
+  readonly tenantId?: string;
   readonly includeAllStatuses?: boolean;
   readonly daysBack?: number;
   readonly forceRefresh?: boolean;
   readonly autoApproveN11Weekdays?: boolean;
   readonly includeShippedOrderCodes?: ReadonlySet<string>;
+  readonly includeShippedPackageKeys?: ReadonlySet<string>;
 }
 
 export interface FetchChannelOrdersResult {
@@ -914,12 +917,15 @@ function disambiguateMultiPackageOrderCodes(list: readonly AdapterOrderRecord[])
   for (const o of list) {
     counts.set(o.orderCode, (counts.get(o.orderCode) ?? 0) + 1);
   }
-  const seen = new Map<string, number>();
   return list.map((o) => {
     if ((counts.get(o.orderCode) ?? 0) <= 1) return o;
-    const idx = (seen.get(o.orderCode) ?? 0) + 1;
-    seen.set(o.orderCode, idx);
-    const suffix = o.shipmentPackageId ? o.shipmentPackageId.slice(-6) : `P${idx}`;
+    // Never truncate shipmentPackageId (e.g. last 6 digits) — always use the full package ID,
+    // or full trackingNumber if shipmentPackageId is absent. When both are absent, keep orderCode
+    // un-aliased so the server-side resolver explicitly detects and blocks ambiguous matches.
+    const fullPkg = o.shipmentPackageId.trim();
+    const fullTrk = o.trackingNumber.trim();
+    const suffix = fullPkg || fullTrk;
+    if (!suffix) return o;
     return { ...o, orderCode: `${o.orderCode}#${suffix}` };
   });
 }
@@ -1502,7 +1508,11 @@ async function fetchN11Orders(
 
   const headers = { appKey, appSecret, Accept: "application/json" };
   const shouldFetchShippedForPacking =
-    !opts?.includeAllStatuses && Boolean(opts?.includeShippedOrderCodes && opts.includeShippedOrderCodes.size > 0);
+    !opts?.includeAllStatuses &&
+    Boolean(
+      (opts?.includeShippedOrderCodes && opts.includeShippedOrderCodes.size > 0) ||
+      (opts?.includeShippedPackageKeys && opts.includeShippedPackageKeys.size > 0),
+    );
   const [createdRes, pickingRes, cancelRes, shippedRes, deliveredRes] = await Promise.all([
     fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Created&orderByDirection=DESC&size=100`, {
       headers,
@@ -1668,7 +1678,20 @@ async function fetchN11Orders(
         const key = str(item.id) || str(item.orderNumber);
         if (key && activeIdSet.has(key)) return false;
         const orderNumber = str(item.orderNumber) || str(item.id);
-        return Boolean(opts?.includeShippedOrderCodes?.has(`${prefix}${orderNumber}`));
+        const displayOrderCode = `${prefix}${orderNumber}`;
+        if (opts?.includeShippedPackageKeys && opts.includeShippedPackageKeys.size > 0 && opts.tenantId) {
+          const trackingNumber = str(item.cargoSenderNumber) || str(item.cargoTrackingNumber);
+          const pkgKey = buildOrderPackageKey({
+            tenantId: opts.tenantId,
+            channelId: channel.id,
+            rawOrderCode: orderNumber,
+            orderCode: displayOrderCode,
+            shipmentPackageId: str(item.id),
+            trackingNumber,
+          });
+          if (opts.includeShippedPackageKeys.has(pkgKey)) return true;
+        }
+        return Boolean(opts?.includeShippedOrderCodes?.has(displayOrderCode));
       });
 
   const orders = [

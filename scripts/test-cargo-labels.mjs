@@ -225,8 +225,19 @@ test("ZPL ^PW/^LL degerleri kucuk sizeStr yerine dikkate aliniyor", () => {
   );
 });
 
-test("ZPL 2D barkod (^BQ/^BX/^B7/^BD) ham verisi metin olarak basılmaz", () => {
-  assert.match(zplRendererSrc, /barcodeType\s*=\s*["']skip2d["']/, "2D barkod skip2d korumasi eksik");
+test("ZPL 2D barkod (^BQ/^BX/^B7/^BD) yerel olarak cizilir ve ham verisi metin olarak basilmaz", () => {
+  assert.doesNotMatch(
+    zplRendererSrc,
+    /barcodeType\s*=\s*["']skip2d["']/,
+    "2D barkodlar (skip2d ile) sessizce atlanmamali",
+  );
+  assert.match(zplRendererSrc, /cmd\s*===\s*["']\^BX["']/, "^BX Data Matrix destegi eksik");
+  assert.match(zplRendererSrc, /cmd\s*===\s*["']\^BQ["']/, "^BQ QR Code destegi eksik");
+  assert.match(zplRendererSrc, /cmd\s*===\s*["']\^B7["']/, "^B7 PDF417 destegi eksik");
+  assert.match(zplRendererSrc, /cmd\s*===\s*["']\^BD["']/, "^BD MaxiCode destegi eksik");
+  assert.match(zplRendererSrc, /barcodeType\s*===\s*["']datamatrix["']/, "Data Matrix cizim dali eksik");
+  assert.match(zplRendererSrc, /barcodeType\s*===\s*["']qrcode["']/, "QR Code cizim dali eksik");
+  assert.match(zplRendererSrc, /barcodeType\s*===\s*["']unsupported2d["']/, "Desteklenmeyen 2D komut hata dali eksik");
 });
 
 test("ZPL alan sifirlamasi ^FO/^FT yerine ^FS sinirinda yapiliyor", () => {
@@ -235,6 +246,10 @@ test("ZPL alan sifirlamasi ^FO/^FT yerine ^FS sinirinda yapiliyor", () => {
   assert.ok(foBlockStart !== -1 && fsBlockStart > foBlockStart);
   const foBlock = zplRendererSrc.slice(foBlockStart, fsBlockStart);
   assert.doesNotMatch(foBlock, /fontOrient\s*=\s*defaultOrient/, "^FO/^FT icinde fontOrient sifirlanmamali");
+  assert.doesNotMatch(foBlock, /flushPending2dIfMissing\s*\(/, "^FO/^FT icinde bekleyen barkod erken hataya dusurulmemeli");
+  assert.doesNotMatch(foBlock, /flushPendingBarcodeIfMissing\s*\(/, "^FO/^FT icinde bekleyen barkod erken hataya dusurulmemeli");
+  assert.doesNotMatch(foBlock, /^\s*barcodeType\s*=\s*["']none["']/m, "^FO/^FT icinde barcodeType kosulsuz sifirlanmamali");
+  assert.doesNotMatch(foBlock, /^\s*barcode2dParams\s*=\s*null/m, "^FO/^FT icinde barcode2dParams kosulsuz sifirlanmamali");
 });
 
 test("Ayarlar -> ZPL kalite kontrolleri ve onbellek temizleme bagli", () => {
@@ -416,6 +431,31 @@ test("Outbox eszamanli kilit (processing) ve magaza bazli sayac izolasyonu aktif
   );
 });
 
+test("Yerinde varyant onarimi silmeden yalnizca typeId1/typeId2/sku/variantCode gunceller, onay ve geri okuma zorunludur", () => {
+  const tsoftV3Src = readRel("workers/erp-connect/src/tsoft-v3.ts");
+  const sfRoutesSrc = readRel("workers/erp-connect/src/storefront-routes.ts");
+  const repairFnStart = tsoftV3Src.indexOf("export async function tsoftV3ApplyVariantRepairs");
+  assert.ok(repairFnStart > 0, "tsoftV3ApplyVariantRepairs bulunamadi");
+  const repairFnBody = tsoftV3Src.slice(repairFnStart);
+
+  // Never delete products or variants
+  assert.doesNotMatch(repairFnBody, /method:\s*["']DELETE["']|tsoftDelete/i, "Varyant onariminda silme cagrisi yasak");
+  // Never touch stock, price, category, or images
+  assert.doesNotMatch(
+    repairFnBody,
+    /patchAttrs\.(?:stock|salePrice|salePriceDiscount|isActive|productBarcode)/,
+    "Varyant onarimi stok/fiyat/aktiflik/barkod degistirmemeli",
+  );
+  // Store-wide code uniqueness check before PATCH
+  assert.match(repairFnBody, /tsoftFindVariantByCode/, "Magaza geneli Webservis Kodu benzersizlik kontrolu eksik");
+  // Post-PATCH T-Soft read-back verification
+  assert.match(repairFnBody, /tsoftFetchVariantsByProductId/, "Guncelleme sonrasi T-Soft geri okuma dogrulamasi eksik");
+  // Explicit user approval snapshot required in apply mode
+  assert.match(sfRoutesSrc, /APPROVAL_REQUIRED/, "Toplu/tekil onarimda kullanici onayi zorunlulugu eksik");
+  assert.match(sfRoutesSrc, /approvedByKey\.size === 0/, "approvedChanges bosken apply engellenmeli");
+  assert.match(sfRoutesSrc, /variant_repair_snapshots/, "Geri alma snapshot kaydi eksik");
+});
+
 console.log("\n=== 5. Strict TypeScript (sifir any) Kontrolu ===");
 
 test("Barkod/ZPL ve ERP dosyalarinda any kullanimi yok", () => {
@@ -425,10 +465,13 @@ test("Barkod/ZPL ve ERP dosyalarinda any kullanimi yok", () => {
     "workers/orders-hub/src/adapters.ts",
     "workers/erp-connect/src/delta-engine.ts",
     "workers/erp-connect/src/outbox-drainer.ts",
+    "workers/erp-connect/src/tsoft-v3.ts",
+    "workers/erp-connect/src/storefront-routes.ts",
     "workers/erp-connect/src/adapters/korgun-soap.ts",
     "apps/desktop/src/utils/zplRenderer.ts",
     "apps/desktop/src/utils/printerPrefs.ts",
     "apps/desktop/src/components/SettingsPage.tsx",
+    "apps/desktop/src/components/ConnectPage.tsx",
   ];
   for (const rel of files) {
     const content = readRel(rel);

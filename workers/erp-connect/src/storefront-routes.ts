@@ -11,11 +11,18 @@ import {
   type StorefrontPullProductsResult,
   type StorefrontPushModelResult,
   type StorefrontPushStepResult,
+  type StorefrontRepairVariantsResult,
+  type VariantRepairApplyItemResult,
+  type VariantRepairApprovalSnapshot,
+  type VariantRepairChangeItem,
+  type VariantRepairCheckType,
 } from "@omni-commerce/shared-contracts";
 import { decryptAesGcm, encryptAesGcm } from "@omni-commerce/core-security";
 import {
   buildUniqueVariantMatches,
+  findUniqueVariantInList,
   normalizeStoreDomain,
+  planTsoftV3VariantRepairs,
   tsoftBatchProductAction,
   tsoftCrossRelateProduct,
   tsoftDeleteProductImage,
@@ -34,7 +41,10 @@ import {
   tsoftFindProductByCode,
   tsoftFindProductBySlug,
   tsoftFindVariantByBarcode,
+  tsoftFindVariantByCode,
   tsoftPatchProduct,
+  verifyVariantCodeForSkuBackfill,
+  tsoftPatchProductWithDiscountFallback,
   tsoftPatchVariant,
   tsoftRequestAccessToken,
   tsoftResolveProductCodesByIds,
@@ -43,10 +53,24 @@ import {
   tsoftSortProductImages,
   tsoftTestConnection,
   tsoftUploadProductImage,
+  tsoftV3ApplyVariantRepairs,
+  tsoftV3CreateVariants,
+  tsoftV3RollbackVariantRepairs,
   type TsoftProductRecord,
+  type TsoftV3PlannedVariantRepair,
 } from "./tsoft-v3.js";
 import {
-  tsoftV1AddMissingSubProducts,
+  PARENT_DISCOUNT_STATE_BARCODE,
+  buildParentPriceAndDiscountAttrs,
+  buildVariantPricePatchAttrs,
+  computeRemainingVariantDiscountTl,
+  matchesPriorErpDiscount,
+  nextConfirmedErpSaleTl,
+  planInvalidVariantDiscountRepairs,
+  pricesDifferAt4Decimals,
+  type PlannedInvalidVariantDiscountRepair,
+} from "./pricing-policy.js";
+import {
   tsoftV1FetchProductExtras,
   tsoftV1FetchProductsDealerBatch,
   tsoftV1FindProductByCode,
@@ -60,9 +84,17 @@ import {
   type TSoftV1ProductExtras,
 } from "./tsoft-v1.js";
 import {
+  acquireVariantAddLock,
   computeModelPriceContext,
+  deletePersistentSubproductAddState,
   ensureStorefrontProductLinksTable,
+  ensureStorefrontSubproductAddStateTable,
+  ensureVariantRepairSnapshotsTable,
+  queryModelErpSkus,
+  readPersistentSubproductAddState,
+  releaseVariantAddLock,
   resolveVariantVatExcludedPrices,
+  upsertPersistentSubproductAddState,
 } from "./outbox-drainer.js";
 
 function isPlaceholderImageUrl(url: string): boolean {
@@ -1685,19 +1717,11 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
     let variantFetchError = "";
     if (body.flags?.pushStockPrices) {
       try {
-        const [skuRowsRes, liveVariants] = await Promise.all([
-          c.env.DB.prepare(
-            `SELECT barcode, color_name, color_code, size_name, size_code,
-                    stock_quantity, site_list_minor, site_sale_minor, vat_rate_bps
-             FROM erp_sku_state
-             WHERE tenant_id = ? AND connection_id = ?
-               AND (product_code || '::' || COALESCE(NULLIF(color_code, ''), NULLIF(color_name, ''), 'STD')) IN (?, ?)`,
-          )
-            .bind(tenantId, body.connectionId, body.groupKey, altGroupKey)
-            .all<ManualErpSkuRow>(),
+        const [skuRows, liveVariants] = await Promise.all([
+          queryModelErpSkus(c.env.DB, tenantId, body.connectionId, body.groupKey),
           tsoftFetchVariantsByProductId(sfRow.store_domain, sfRow.api_version, token, externalId),
         ]);
-        preloadedErpSkus = skuRowsRes.results;
+        preloadedErpSkus = skuRows;
         preloadedLiveVariants = liveVariants;
         const skuByKey = new Map(preloadedErpSkus.map((s) => [s.barcode.trim().toUpperCase(), s]));
         preloadedMatch = buildUniqueVariantMatches(liveVariants, skuByKey);
@@ -1774,6 +1798,21 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         let conflictedSkipped = 0;
         let variantErrors = 0;
         let firstVariantErr = "";
+        await ensureStorefrontSubproductAddStateTable(c.env.DB);
+        const priorParentState = await readPersistentSubproductAddState(c.env.DB, {
+          tenantId,
+          connectionId: body.connectionId,
+          storefrontId: sfRow.id,
+          externalProductId: externalId,
+          barcode: PARENT_DISCOUNT_STATE_BARCODE,
+        }).catch(() => null);
+        const priorParentErpDiscountTl = priorParentState?.confirmedSaleTl ?? null;
+        const hadPriorParentErpDiscount = Boolean(priorParentErpDiscountTl !== null && priorParentErpDiscountTl > 0);
+        const finalVariantsForParent: Array<{
+          readonly stock: number;
+          readonly salePrice: number | null;
+          readonly salePriceDiscount: number | null;
+        }> = [];
 
         for (const lv of liveVariants) {
           for (const rawKey of [lv.barcode, lv.sku, lv.variantCode, lv.code]) {
@@ -1784,32 +1823,138 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
           if (lv.code) existingSubCodes.add(lv.code.toUpperCase());
           if (conflictedVariantIds.has(lv.id)) {
             conflictedSkipped += 1;
+            finalVariantsForParent.push({ stock: lv.stock, salePrice: lv.salePrice, salePriceDiscount: lv.salePriceDiscount });
             continue;
           }
           const sku = matchedByVariantId.get(lv.id);
-          const { listTl, saleTl } = resolveVariantVatExcludedPrices(sku, modelCtx);
+          const resolvedV = resolveVariantVatExcludedPrices(sku, modelCtx);
+          const { listTl, saleTl } = resolvedV;
+          const skuBcUpper = sku?.barcode.trim().toUpperCase() ?? "";
+          const priorVState = skuBcUpper
+            ? await readPersistentSubproductAddState(c.env.DB, {
+                tenantId,
+                connectionId: body.connectionId,
+                storefrontId: sfRow.id,
+                externalProductId: externalId,
+                barcode: skuBcUpper,
+              }).catch(() => null)
+            : null;
+          const priorVSaleTl = priorVState?.confirmedSaleTl ?? null;
+          const hadPriorVDiscount = matchesPriorErpDiscount(lv.salePriceDiscount, priorVSaleTl);
           // NEVER zero stock of an unmatched T-Soft variant; only send stock when unique ERP match is verified
-          const vAttrs: Record<string, unknown> = {};
+          const vPricePatch = buildVariantPricePatchAttrs({
+            currentSalePrice: lv.salePrice,
+            currentSalePriceDiscount: lv.salePriceDiscount,
+            desired: resolvedV,
+            protectZeroPrice: true,
+            canClearDiscount: hadPriorVDiscount,
+            priorErpDiscountTl: priorVSaleTl,
+          });
+          const vAttrs: Record<string, unknown> = { ...vPricePatch.attrs };
           const desiredStock = sku ? Math.max(0, Math.round(sku.stock_quantity)) : null;
-          if (desiredStock !== null) {
+          if (desiredStock !== null && lv.stock !== desiredStock) {
             vAttrs.stock = desiredStock;
           }
-          if (listTl > 0) vAttrs.salePrice = listTl;
-          if (saleTl > 0) {
-            vAttrs.salePriceDiscount = saleTl;
-            if (!vAttrs.salePrice) vAttrs.salePrice = saleTl;
+          // Backfill missing Alt Ürün Kodu (sku) from verified variantCode on exact ERP barcode match (fail-closed uniqueness check)
+          if (
+            sku &&
+            skuBcUpper &&
+            lv.barcode.trim().toUpperCase() === skuBcUpper &&
+            lv.sku.trim().length === 0 &&
+            lv.variantCode.trim().length > 0 &&
+            lv.variantCode.trim().toUpperCase() !== skuBcUpper
+          ) {
+            const candidateSku = lv.variantCode.trim();
+            const candidateUpper = candidateSku.toUpperCase();
+            const codeCheck = verifyVariantCodeForSkuBackfill({
+              candidateVariantCode: candidateSku,
+              barcode: sku.barcode,
+              mainProductCode: catRow.external_product_code ?? "",
+              productCode: parsedProdCode ?? "",
+              colorCode: sku.color_code || parsedColorCode || "",
+              sizeCode: sku.size_code,
+              sizeName: sku.size_name,
+            });
+            const hasSiblingCollision = codeCheck.ok && liveVariants.some(
+              (other) =>
+                other.id !== lv.id &&
+                (other.sku.trim().toUpperCase() === candidateUpper || other.variantCode.trim().toUpperCase() === candidateUpper),
+            );
+            if (!codeCheck.ok) {
+              errors.push(`Varyant (${sku.barcode}): ${codeCheck.reason ?? `Webservis Kodu beklenen ERP koduyla uyuşmuyor ("${candidateSku}").`}`);
+            } else if (hasSiblingCollision) {
+              errors.push(`Varyant (${sku.barcode}): Alt Ürün Kodu (sku) çakışması — "${candidateSku}" aynı üründe başka bir varyantta kullanılıyor.`);
+            } else {
+              try {
+                const owner = await tsoftFindVariantByCode(sfRow.store_domain, sfRow.api_version, token, candidateSku, lv.id);
+                if (owner && owner.id !== lv.id) {
+                  errors.push(`Varyant (${sku.barcode}): Alt Ürün Kodu (sku) çakışması — "${candidateSku}" mağazada başka bir varyantta (#${owner.id}) kullanılıyor.`);
+                } else {
+                  vAttrs.sku = candidateSku;
+                }
+              } catch (skuCheckErr) {
+                errors.push(`Varyant (${sku.barcode}): Alt Ürün Kodu benzersizlik kontrolü doğrulanamadı: ${skuCheckErr instanceof Error ? skuCheckErr.message : "Servis hatası"}`);
+              }
+            }
+          }
+          if (resolvedV.invalidDiscount && resolvedV.invalidReason) {
+            errors.push(`Varyant (${sku?.barcode || lv.id}): ${resolvedV.invalidReason}`);
           }
           if (Object.keys(vAttrs).length === 0) {
             if (desiredStock !== null) confirmedStockByVariantId.set(lv.id, desiredStock);
+            finalVariantsForParent.push({
+              stock: desiredStock ?? lv.stock,
+              salePrice: lv.salePrice,
+              salePriceDiscount: lv.salePriceDiscount,
+            });
+            if (sku && skuBcUpper) {
+              const effList = resolvedV.hasValidErpPrice && listTl > 0 ? listTl : lv.salePrice;
+              const effSale = nextConfirmedErpSaleTl(resolvedV, priorVState?.confirmedSaleTl);
+              await upsertPersistentSubproductAddState(c.env.DB, {
+                tenantId,
+                connectionId: body.connectionId,
+                storefrontId: sfRow.id,
+                externalProductId: externalId,
+                barcode: skuBcUpper,
+                status: "confirmed",
+                confirmedStock: desiredStock,
+                confirmedListTl: effList,
+                confirmedSaleTl: effSale,
+              }).catch(() => null);
+            }
             continue;
           }
           try {
             await tsoftPatchVariant(sfRow.store_domain, sfRow.api_version, token, lv.id, vAttrs);
             updatedVariants += 1;
             if (desiredStock !== null) confirmedStockByVariantId.set(lv.id, desiredStock);
-            if (!sku) unmatchedPriceOnly += 1;
+            const resultingPrice = typeof vAttrs.salePrice === "number" ? vAttrs.salePrice : lv.salePrice;
+            const resultingDiscount = typeof vAttrs.salePriceDiscount === "number" ? vAttrs.salePriceDiscount : lv.salePriceDiscount;
+            finalVariantsForParent.push({
+              stock: desiredStock ?? lv.stock,
+              salePrice: resultingPrice,
+              salePriceDiscount: resultingDiscount,
+            });
+            if (!sku) {
+              unmatchedPriceOnly += 1;
+            } else if (skuBcUpper) {
+              const effList = resolvedV.hasValidErpPrice && listTl > 0 ? listTl : lv.salePrice;
+              const effSale = nextConfirmedErpSaleTl(resolvedV, priorVState?.confirmedSaleTl);
+              await upsertPersistentSubproductAddState(c.env.DB, {
+                tenantId,
+                connectionId: body.connectionId,
+                storefrontId: sfRow.id,
+                externalProductId: externalId,
+                barcode: skuBcUpper,
+                status: "confirmed",
+                confirmedStock: desiredStock,
+                confirmedListTl: effList,
+                confirmedSaleTl: effSale,
+              }).catch(() => null);
+            }
           } catch (vErr) {
             variantErrors += 1;
+            finalVariantsForParent.push({ stock: lv.stock, salePrice: lv.salePrice, salePriceDiscount: lv.salePriceDiscount });
             const vErrMsg = `[${sfRow.label || sfRow.store_domain}] Varyant (${sku?.barcode || lv.barcode || lv.id}): ${vErr instanceof Error ? vErr.message : "Varyant güncelleme hatası"}`;
             if (!firstVariantErr) firstVariantErr = vErrMsg;
           }
@@ -1828,10 +1973,10 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
           errors.push(`Varyantlar (${variantErrors} adet): ${firstVariantErr}`);
         }
 
-        // Add missing ERP sizes that do not exist yet on THIS storefront (strictly using storefront-specific pair-verified product code)
+        // Add missing ERP sizes that do not exist yet on THIS storefront via Admin API v3 (explicit Renk/Beden + Webservis Kodu)
         const confirmedAddedBarcodes = new Set<string>();
         let missingAddFailed = false;
-        if (restV1User && restV1Pass && erpSkus.length > 0) {
+        if (erpSkus.length > 0) {
           const missingSkus = erpSkus.filter(
             (s) => s.barcode.trim().length > 0 && !liveKeySet.has(s.barcode.trim().toUpperCase()),
           );
@@ -1870,59 +2015,208 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
             }
           }
           if (missingSkus.length > 0 && mainCode) {
-            const addRes = await tsoftV1AddMissingSubProducts({
-              storeDomain: sfRow.store_domain,
-              username: restV1User,
-              password: restV1Pass,
-              mainProductCode: mainCode,
-              colorName: erpSkus[0]?.color_name || erpSkus[0]?.color_code || "Standart",
-              defaultSalePrice: modelSaleTl > 0 ? modelSaleTl : modelListTl,
-              existingSubCodes,
-              variants: missingSkus.map((s) => {
-                const { listTl, saleTl } = resolveVariantVatExcludedPrices(s, modelCtx);
-                return {
-                  barcode: s.barcode.trim(),
-                  sizeLabel: s.size_name || s.size_code || "STD",
-                  ...(s.size_code?.trim() ? { sizeCode: s.size_code.trim() } : {}),
-                  stock: Math.max(0, Math.round(s.stock_quantity)),
-                  listPrice: listTl,
-                  salePrice: saleTl > 0 ? saleTl : listTl,
-                };
-              }),
-            });
-            if (addRes.ok && addRes.createdCount > 0) {
-              for (const s of missingSkus) confirmedAddedBarcodes.add(s.barcode.trim().toUpperCase());
-              actionsApplied.push(`${addRes.createdCount} eksik ERP bedeni T-Soft'a eklendi`);
-            } else if (addRes.ambiguous) {
-              // Ambiguous V1 response (e.g. empty JSON): verify via V3 read-back before counting in parent total stock
-              const refreshed = await tsoftFetchVariantsByProductId(sfRow.store_domain, sfRow.api_version, token, externalId).catch(() => null);
-              const refreshedKeys = new Set<string>();
-              if (refreshed) {
-                for (const rv of refreshed) {
-                  for (const rk of [rv.barcode, rv.sku, rv.variantCode, rv.code]) {
-                    const k = rk.trim().toUpperCase();
-                    if (k) refreshedKeys.add(k);
+            await ensureStorefrontSubproductAddStateTable(c.env.DB);
+            const manualLockOwner = crypto.randomUUID();
+            const lockedMissing: typeof missingSkus = [];
+            for (const s of missingSkus) {
+              const acquired = await acquireVariantAddLock(c.env.DB, {
+                tenantId,
+                storefrontId: sfRow.id,
+                externalProductId: externalId,
+                barcode: s.barcode.trim().toUpperCase(),
+                ownerToken: manualLockOwner,
+              });
+              if (acquired) {
+                lockedMissing.push(s);
+              } else {
+                missingAddFailed = true;
+                errors.push(`[${sfRow.label || sfRow.store_domain}] Eksik Beden (${s.barcode.trim()}): Eşzamanlı başka bir ekleme işlemi sürüyor.`);
+              }
+            }
+            if (lockedMissing.length > 0) {
+              try {
+                // Re-fetch fresh live T-Soft variants AND check shared storefront_subproduct_add_state INSIDE the lock!
+                const freshLiveVariants = await tsoftFetchVariantsByProductId(sfRow.store_domain, sfRow.api_version, token, externalId);
+                const freshSubCodes = new Set<string>();
+                for (const ev of freshLiveVariants) {
+                  if (ev.sku) freshSubCodes.add(ev.sku.toUpperCase());
+                  if (ev.code) freshSubCodes.add(ev.code.toUpperCase());
+                }
+                const skusToCreate: typeof missingSkus = [];
+                let syncedExistingCount = 0;
+                for (const s of lockedMissing) {
+                  const bc = s.barcode.trim().toUpperCase();
+                  const desiredStock = Math.max(0, Math.round(s.stock_quantity));
+                  const { listTl, saleTl } = resolveVariantVatExcludedPrices(s, modelCtx);
+                  const freshMatch = findUniqueVariantInList(freshLiveVariants, bc);
+                  if (freshMatch.conflicted) {
+                    missingAddFailed = true;
+                    errors.push(`[${sfRow.label || sfRow.store_domain}] Eksik Beden (${s.barcode.trim()}): T-Soft üzerinde birden fazla varyantla çakıştığı için ekleme durduruldu.`);
+                    continue;
+                  }
+                  if (freshMatch.variant) {
+                    // Already created by concurrent/prior path -> PATCH stock/price instead of duplicate POST!
+                    const patchAttrs: Record<string, unknown> = { stock: desiredStock };
+                    if (listTl > 0) patchAttrs.salePrice = listTl;
+                    if (saleTl > 0) {
+                      patchAttrs.salePriceDiscount = saleTl;
+                      if (!patchAttrs.salePrice) patchAttrs.salePrice = saleTl;
+                    }
+                    await tsoftPatchVariant(sfRow.store_domain, sfRow.api_version, token, freshMatch.variant.id, patchAttrs);
+                    confirmedStockByVariantId.set(freshMatch.variant.id, desiredStock);
+                    confirmedAddedBarcodes.add(bc);
+                    syncedExistingCount += 1;
+                    const effList = listTl > 0 ? listTl : (saleTl > 0 ? saleTl : freshMatch.variant.salePrice);
+                    const effSale = saleTl > 0 ? saleTl : null;
+                    await upsertPersistentSubproductAddState(c.env.DB, {
+                      tenantId,
+                      connectionId: body.connectionId,
+                      storefrontId: sfRow.id,
+                      externalProductId: externalId,
+                      barcode: bc,
+                      status: "confirmed",
+                      confirmedStock: desiredStock,
+                      confirmedListTl: effList,
+                      confirmedSaleTl: effSale,
+                    });
+                    continue;
+                  }
+                  const priorState = await readPersistentSubproductAddState(c.env.DB, {
+                    tenantId,
+                    connectionId: body.connectionId,
+                    storefrontId: sfRow.id,
+                    externalProductId: externalId,
+                    barcode: bc,
+                  });
+                  if (priorState?.status === "confirmed") {
+                    // Previously confirmed on T-Soft but not yet visible in GET list -> never send duplicate POST!
+                    const stockMatches = priorState.confirmedStock !== null && priorState.confirmedStock === desiredStock;
+                    const listMatches = listTl <= 0 || (priorState.confirmedListTl !== null && Math.abs(priorState.confirmedListTl - listTl) < 0.0001);
+                    const saleMatches = saleTl <= 0 || (priorState.confirmedSaleTl !== null && Math.abs(priorState.confirmedSaleTl - saleTl) < 0.0001);
+                    if (stockMatches && listMatches && saleMatches) {
+                      confirmedAddedBarcodes.add(bc);
+                    } else {
+                      missingAddFailed = true;
+                      errors.push(`[${sfRow.label || sfRow.store_domain}] Eksik Beden (${s.barcode.trim()}): Beden önceden oluşturuldu ancak güncel stok/fiyat V3 üzerinde henüz doğrulanamadığı için yeniden denenecek.`);
+                    }
+                    continue;
+                  }
+                  if (priorState?.status === "pending_verify") {
+                    // Uncertain prior POST outcome -> never send duplicate POST before live verification!
+                    missingAddFailed = true;
+                    errors.push(`[${sfRow.label || sfRow.store_domain}] Eksik Beden (${s.barcode.trim()}): Önceki beden ekleme sonucu belirsiz; çift kayıt önlemek için doğrulama yeniden denenecek.`);
+                    continue;
+                  }
+                  await upsertPersistentSubproductAddState(c.env.DB, {
+                    tenantId,
+                    connectionId: body.connectionId,
+                    storefrontId: sfRow.id,
+                    externalProductId: externalId,
+                    barcode: bc,
+                    status: "pending_verify",
+                    confirmedStock: null,
+                    confirmedListTl: null,
+                    confirmedSaleTl: null,
+                  });
+                  skusToCreate.push(s);
+                }
+                if (syncedExistingCount > 0) {
+                  actionsApplied.push(`${syncedExistingCount} beden T-Soft'ta zaten mevcut olduğu için güncellendi`);
+                }
+                if (skusToCreate.length > 0) {
+                  let addRes: Awaited<ReturnType<typeof tsoftV3CreateVariants>>;
+                  try {
+                    addRes = await tsoftV3CreateVariants({
+                      storeDomain: sfRow.store_domain,
+                      apiVersion: sfRow.api_version,
+                      accessToken: token,
+                      productId: externalId,
+                      mainProductCode: mainCode,
+                      colorName: erpSkus[0]?.color_name || erpSkus[0]?.color_code || "STANDART",
+                      defaultListPrice: modelListTl,
+                      defaultSalePrice: modelSaleTl,
+                      existingVariants: freshLiveVariants,
+                      existingSubCodes: freshSubCodes,
+                      forceActive: true,
+                      variants: skusToCreate.map((s) => {
+                        const vp = resolveVariantVatExcludedPrices(s, modelCtx);
+                        return {
+                          barcode: s.barcode.trim(),
+                          sizeLabel: s.size_name || s.size_code || "STD",
+                          ...(s.size_code?.trim() ? { sizeCode: s.size_code.trim() } : {}),
+                          stock: Math.max(0, Math.round(s.stock_quantity)),
+                          listPrice: vp.listTl,
+                          salePrice: vp.isDiscounted ? vp.saleTl : 0,
+                        };
+                      }),
+                    });
+                  } catch (manualCreateErr) {
+                    // Unexpected throw has unknown POST status -> fail-closed: KEEP pending_verify!
+                    addRes = {
+                      ok: false,
+                      createdCount: 0,
+                      createdBarcodes: [],
+                      failedCount: skusToCreate.length,
+                      postAttempted: true,
+                      postAttemptedBarcodes: skusToCreate.map((s) => s.barcode.trim().toUpperCase()),
+                      errorMsg: manualCreateErr instanceof Error ? manualCreateErr.message : "Varyant oluşturulamadı.",
+                    };
+                  }
+                  const createdSet = new Set(addRes.createdBarcodes.map((b) => b.trim().toUpperCase()));
+                  const attemptedSet = addRes.postAttemptedBarcodes
+                    ? new Set(addRes.postAttemptedBarcodes.map((b) => b.trim().toUpperCase()))
+                    : null;
+                  for (const s of skusToCreate) {
+                    const bc = s.barcode.trim().toUpperCase();
+                    if (createdSet.has(bc)) {
+                      const resolvedCreated = resolveVariantVatExcludedPrices(s, modelCtx);
+                      const { listTl, saleTl } = resolvedCreated;
+                      const sentList = listTl > 0 ? listTl : (saleTl > 0 ? saleTl : null);
+                      const sentSale = resolvedCreated.isDiscounted && saleTl > 0 ? saleTl : null;
+                      confirmedAddedBarcodes.add(bc);
+                      await upsertPersistentSubproductAddState(c.env.DB, {
+                        tenantId,
+                        connectionId: body.connectionId,
+                        storefrontId: sfRow.id,
+                        externalProductId: externalId,
+                        barcode: bc,
+                        status: "confirmed",
+                        confirmedStock: Math.max(0, Math.round(s.stock_quantity)),
+                        confirmedListTl: sentList,
+                        confirmedSaleTl: sentSale,
+                      });
+                    } else {
+                      const wasPostAttempted = attemptedSet ? attemptedSet.has(bc) : Boolean(addRes.postAttempted);
+                      if (!wasPostAttempted) {
+                        await deletePersistentSubproductAddState(c.env.DB, {
+                          tenantId,
+                          connectionId: body.connectionId,
+                          storefrontId: sfRow.id,
+                          externalProductId: externalId,
+                          barcode: bc,
+                        });
+                      }
+                    }
+                  }
+                  if (addRes.createdCount > 0) {
+                    actionsApplied.push(`${addRes.createdCount} eksik ERP bedeni T-Soft'a eklendi`);
+                  }
+                  if (!addRes.ok) {
+                    missingAddFailed = true;
+                    errors.push(`[${sfRow.label || sfRow.store_domain}] Eksik Beden Ekleme: ${addRes.errorMsg ?? "Varyant oluşturulamadı."}`);
                   }
                 }
-              }
-              let verifiedCount = 0;
-              for (const s of missingSkus) {
-                const bc = s.barcode.trim().toUpperCase();
-                if (refreshedKeys.has(bc)) {
-                  confirmedAddedBarcodes.add(bc);
-                  verifiedCount += 1;
+              } finally {
+                for (const s of lockedMissing) {
+                  await releaseVariantAddLock(c.env.DB, {
+                    tenantId,
+                    storefrontId: sfRow.id,
+                    externalProductId: externalId,
+                    barcode: s.barcode.trim().toUpperCase(),
+                    ownerToken: manualLockOwner,
+                  });
                 }
               }
-              if (verifiedCount > 0) {
-                actionsApplied.push(`${verifiedCount} eksik ERP bedeni geri okuma ile doğrulandı`);
-              }
-              if (verifiedCount < missingSkus.length) {
-                missingAddFailed = true;
-                errors.push(`[${sfRow.label || sfRow.store_domain}] Eksik Beden Ekleme: ${addRes.errorMsg ?? "Belirsiz yanıt; mağazada doğrulanamadı."}`);
-              }
-            } else if (!addRes.ok && addRes.errorMsg) {
-              missingAddFailed = true;
-              errors.push(`[${sfRow.label || sfRow.store_domain}] Eksik Beden Ekleme: ${addRes.errorMsg}`);
             }
           }
         }
@@ -1965,8 +2259,36 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
           parentStockPriceAttrs.stock = erpTotalStock;
         }
         // Note: when liveVariants.length === 0 && missingAddFailed, stock is intentionally omitted to preserve existing parent stock on T-Soft.
-        if (modelListTl > 0) parentStockPriceAttrs.price = modelListTl;
-        if (modelSaleTl > 0) parentStockPriceAttrs.discountPrice = modelSaleTl;
+        let currentManualParent: Awaited<ReturnType<typeof tsoftFetchSingleProduct>> = null;
+        try {
+          currentManualParent = await tsoftFetchSingleProduct(sfRow.store_domain, sfRow.api_version, token, externalId);
+          if (!currentManualParent) {
+            throw new Error(`Ana ürün (#${externalId}) T-Soft üzerinden okunamadı.`);
+          }
+        } catch (parentReadErr) {
+          await upsertPersistentSubproductAddState(c.env.DB, {
+            tenantId,
+            connectionId: body.connectionId,
+            storefrontId: sfRow.id,
+            externalProductId: externalId,
+            barcode: PARENT_DISCOUNT_STATE_BARCODE,
+            status: "pending_verify",
+            confirmedStock: null,
+            confirmedListTl: priorParentState?.confirmedListTl ?? null,
+            confirmedSaleTl: priorParentErpDiscountTl,
+          }).catch(() => null);
+          throw parentReadErr;
+        }
+        const remainingVariantDiscountTl = computeRemainingVariantDiscountTl(finalVariantsForParent);
+        const manualParentDecision = buildParentPriceAndDiscountAttrs({
+          currentParent: currentManualParent,
+          modelCtx,
+          hadPriorErpDiscount: hadPriorParentErpDiscount,
+          priorParentErpDiscountTl,
+          hasRemainingVariantDiscount: remainingVariantDiscountTl > 0,
+          remainingVariantDiscountTl,
+        });
+        Object.assign(parentStockPriceAttrs, manualParentDecision.priceAttrs);
         if (deferActivationUntilStockVerified) {
           if (variantErrors === 0 && conflictedSkipped === 0 && !missingAddFailed) {
             parentStockPriceAttrs.visibility = 1;
@@ -1975,8 +2297,72 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
             errors.push("Stok/varyant güncellemesinde hata oluştuğu için ürün satışa açılmadı.");
           }
         }
-        if (Object.keys(parentStockPriceAttrs).length > 0) {
-          await tsoftPatchProduct(sfRow.store_domain, sfRow.api_version, token, externalId, parentStockPriceAttrs);
+        const desiredParentErpSaleTl = modelCtx.hasAnyValidDiscount && modelSaleTl > 0 ? modelSaleTl : null;
+        const desiredParentListTl = modelCtx.hasValidErpPrice && modelListTl > 0 ? modelListTl : (currentManualParent?.price ?? null);
+        if (Object.keys(parentStockPriceAttrs).length > 0 || manualParentDecision.showWithDiscount !== undefined) {
+          try {
+            const patchRes = await tsoftPatchProductWithDiscountFallback(
+              sfRow.store_domain,
+              sfRow.api_version,
+              token,
+              externalId,
+              parentStockPriceAttrs,
+              manualParentDecision.showWithDiscount,
+            );
+            if (!patchRes.showWithDiscountSaved && patchRes.showWithDiscountError) {
+              errors.push(`İndirimli Göster (showWithDiscount): ${patchRes.showWithDiscountError}`);
+              await upsertPersistentSubproductAddState(c.env.DB, {
+                tenantId,
+                connectionId: body.connectionId,
+                storefrontId: sfRow.id,
+                externalProductId: externalId,
+                barcode: PARENT_DISCOUNT_STATE_BARCODE,
+                status: "pending_verify",
+                confirmedStock: null,
+                confirmedListTl: desiredParentListTl,
+                confirmedSaleTl: modelCtx.hasAnyValidDiscount && modelSaleTl > 0
+                  ? (patchRes.priceSaved ? modelSaleTl : priorParentErpDiscountTl)
+                  : priorParentErpDiscountTl,
+              }).catch(() => null);
+            } else {
+              await upsertPersistentSubproductAddState(c.env.DB, {
+                tenantId,
+                connectionId: body.connectionId,
+                storefrontId: sfRow.id,
+                externalProductId: externalId,
+                barcode: PARENT_DISCOUNT_STATE_BARCODE,
+                status: "confirmed",
+                confirmedStock: null,
+                confirmedListTl: desiredParentListTl,
+                confirmedSaleTl: desiredParentErpSaleTl,
+              }).catch(() => null);
+            }
+          } catch (parentPatchErr) {
+            await upsertPersistentSubproductAddState(c.env.DB, {
+              tenantId,
+              connectionId: body.connectionId,
+              storefrontId: sfRow.id,
+              externalProductId: externalId,
+              barcode: PARENT_DISCOUNT_STATE_BARCODE,
+              status: "pending_verify",
+              confirmedStock: null,
+              confirmedListTl: desiredParentListTl,
+              confirmedSaleTl: priorParentErpDiscountTl,
+            }).catch(() => null);
+            throw parentPatchErr;
+          }
+        } else if (currentManualParent !== null) {
+          await upsertPersistentSubproductAddState(c.env.DB, {
+            tenantId,
+            connectionId: body.connectionId,
+            storefrontId: sfRow.id,
+            externalProductId: externalId,
+            barcode: PARENT_DISCOUNT_STATE_BARCODE,
+            status: "confirmed",
+            confirmedStock: null,
+            confirmedListTl: desiredParentListTl,
+            confirmedSaleTl: desiredParentErpSaleTl,
+          }).catch(() => null);
         }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : "Varyant güncelleme hatası";
@@ -3166,4 +3552,1866 @@ storefrontRoutes.post("/:id/check-slug", async (c) => {
         : "Geçerli link formatı · Kullanılabilir",
     },
   });
+});
+
+/**
+ * Single-product (when groupKey is provided) or bulk (when groupKey is omitted) in-place variant repair.
+ * - mode="preview": strictly read-only, paginated (offset/limit), returns exact old -> new diff for broken variants only,
+ *   with separate counters for unreadableProducts, unmatchedProducts, skippedConflictedVariants, and untouchedHealthyProducts.
+ * - mode="apply": requires explicit approvedChanges snapshots from user confirmation bound to storefrontId + exact old/new values,
+ *   re-verifies live T-Soft + ERP state against approved snapshots (aborting drifted rows), patches ONLY typeId1/typeId2/sku/variantCode,
+ *   persists variant_repair_snapshots for rollback, and verifies every change via T-Soft read-back.
+ * - mode="rollback": reverts previously applied variant_repair_snapshots by batchId (or snapshotIds) after verifying no post-repair drift.
+ */
+storefrontRoutes.post("/:id/repair-variants", async (c) => {
+  if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
+    return c.json({ ok: false, error: { code: "CONFIG_ERROR", message: "DB veya anahtar eksik.", retryable: false } }, 503);
+  }
+  const tenantId = c.get("tenantId");
+  const id = c.req.param("id");
+  const body = (await c.req.json().catch(() => null)) as {
+    connectionId?: string;
+    groupKey?: string;
+    mode?: "preview" | "apply" | "rollback";
+    checkTypes?: readonly VariantRepairCheckType[];
+    approvedChanges?: readonly VariantRepairApprovalSnapshot[];
+    batchId?: string;
+    snapshotIds?: readonly string[];
+    offset?: number;
+    limit?: number;
+  } | null;
+
+  const connectionId = body?.connectionId?.trim() ?? "";
+  const mode: "preview" | "apply" | "rollback" =
+    body?.mode === "apply" ? "apply" : body?.mode === "rollback" ? "rollback" : "preview";
+  const singleGroupKey = body?.groupKey?.trim() ?? "";
+
+  const ALLOWED_CHECK_TYPES = new Set<VariantRepairCheckType>([
+    "color_size",
+    "ws_code",
+    "missing_sku",
+    "invalid_discount",
+    "show_with_discount",
+  ]);
+  const LEGACY_DEFAULT_CHECKS: readonly VariantRepairCheckType[] = ["color_size", "ws_code", "missing_sku"];
+  let selectedCheckTypes: VariantRepairCheckType[];
+  if (Array.isArray(body?.checkTypes)) {
+    selectedCheckTypes = Array.from(
+      new Set(body.checkTypes.filter((t): t is VariantRepairCheckType => ALLOWED_CHECK_TYPES.has(t))),
+    );
+    if (mode !== "rollback" && selectedCheckTypes.length === 0) {
+      return c.json(
+        { ok: false, error: { code: "INVALID_PAYLOAD", message: "En az bir kontrol türü seçilmelidir.", retryable: false } },
+        400,
+      );
+    }
+  } else {
+    selectedCheckTypes = [...LEGACY_DEFAULT_CHECKS];
+    if (mode === "apply" && Array.isArray(body?.approvedChanges)) {
+      if (body.approvedChanges.some((a) => a?.needsDiscountFix || a?.issueType === "invalid_discount")) {
+        selectedCheckTypes.push("invalid_discount");
+      }
+      if (body.approvedChanges.some((a) => a?.needsShowWithDiscountFix || a?.issueType === "show_with_discount")) {
+        selectedCheckTypes.push("show_with_discount");
+      }
+    }
+  }
+  const selectedCheckSet = new Set<VariantRepairCheckType>(selectedCheckTypes);
+  const buildApprovalKey = (extId: string, vid: string, issueType?: VariantRepairCheckType): string => {
+    if (issueType === "invalid_discount" || issueType === "show_with_discount") {
+      return `${extId}::${vid}::${issueType}`;
+    }
+    return `${extId}::${vid}`;
+  };
+  if (!connectionId) {
+    return c.json({ ok: false, error: { code: "INVALID_PAYLOAD", message: "connectionId gerekli.", retryable: false } }, 400);
+  }
+
+  const sfRow = await c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
+    .bind(tenantId, id)
+    .first<StorefrontDbRow>();
+  if (!sfRow) {
+    return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Mağaza bağlantısı bulunamadı.", retryable: false } }, 404);
+  }
+  // A3: Verify storefront belongs to the requested ERP connection
+  if (sfRow.erp_connection_id !== connectionId) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "STOREFRONT_CONNECTION_MISMATCH",
+          message: "Seçilen mağaza bağlantısı belirtilen ERP bağlantısına ait değil.",
+          retryable: false,
+        },
+      },
+      400,
+    );
+  }
+
+  await ensureStorefrontProductLinksTable(c.env.DB);
+  await ensureVariantRepairSnapshotsTable(c.env.DB);
+
+  // Mode: rollback
+  if (mode === "rollback") {
+    const batchId = body?.batchId?.trim() ?? "";
+    const reqSnapshotIds = Array.isArray(body?.snapshotIds)
+      ? body.snapshotIds.map((s) => String(s ?? "").trim()).filter(Boolean)
+      : [];
+    if (!batchId && reqSnapshotIds.length === 0) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: "ROLLBACK_TARGET_REQUIRED",
+            message: "Geri alma için batchId veya snapshotIds gerekli.",
+            retryable: false,
+          },
+        },
+        400,
+      );
+    }
+
+    interface SnapshotDbRow {
+      readonly id: string;
+      readonly batch_id: string;
+      readonly external_product_id: string;
+      readonly variant_id: string;
+      readonly barcode: string;
+      readonly product_code: string;
+      readonly old_type_id1: number | null;
+      readonly old_type_id2: number | null;
+      readonly old_sku: string;
+      readonly old_variant_code: string;
+      readonly new_type_id1: number | null;
+      readonly new_type_id2: number | null;
+      readonly new_sku: string;
+      readonly new_variant_code: string;
+      readonly repair_kind: string | null;
+      readonly old_sale_price: number | null;
+      readonly old_sale_price_discount: number | null;
+      readonly new_sale_price: number | null;
+      readonly new_sale_price_discount: number | null;
+      readonly old_show_with_discount: number | null;
+      readonly new_show_with_discount: number | null;
+    }
+
+    let snapRows: SnapshotDbRow[] = [];
+    if (batchId) {
+      const res = await c.env.DB.prepare(
+        `SELECT id, batch_id, external_product_id, variant_id, barcode, product_code,
+                old_type_id1, old_type_id2, old_sku, old_variant_code,
+                new_type_id1, new_type_id2, new_sku, new_variant_code,
+                repair_kind, old_sale_price, old_sale_price_discount, new_sale_price, new_sale_price_discount,
+                old_show_with_discount, new_show_with_discount
+         FROM variant_repair_snapshots
+         WHERE tenant_id = ? AND connection_id = ? AND storefront_id = ? AND batch_id = ? AND status = 'applied'
+         ORDER BY applied_at DESC`,
+      )
+        .bind(tenantId, connectionId, sfRow.id, batchId)
+        .all<SnapshotDbRow>();
+      snapRows = res.results;
+      if (reqSnapshotIds.length > 0) {
+        const allowSet = new Set(reqSnapshotIds);
+        snapRows = snapRows.filter((r) => allowSet.has(r.id));
+      }
+    } else {
+      const placeholders = reqSnapshotIds.map(() => "?").join(", ");
+      const res = await c.env.DB.prepare(
+        `SELECT id, batch_id, external_product_id, variant_id, barcode, product_code,
+                old_type_id1, old_type_id2, old_sku, old_variant_code,
+                new_type_id1, new_type_id2, new_sku, new_variant_code,
+                repair_kind, old_sale_price, old_sale_price_discount, new_sale_price, new_sale_price_discount,
+                old_show_with_discount, new_show_with_discount
+         FROM variant_repair_snapshots
+         WHERE tenant_id = ? AND connection_id = ? AND storefront_id = ? AND status = 'applied'
+           AND id IN (${placeholders})`,
+      )
+        .bind(tenantId, connectionId, sfRow.id, ...reqSnapshotIds)
+        .all<SnapshotDbRow>();
+      snapRows = res.results;
+    }
+
+    if (snapRows.length === 0) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: "NO_ROLLBACK_SNAPSHOTS",
+            message: "Geri alınabilecek uygulanmış onarım kaydı bulunamadı.",
+            retryable: false,
+          },
+        },
+        404,
+      );
+    }
+
+    try {
+      const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, sfRow);
+      const byProduct = new Map<string, SnapshotDbRow[]>();
+      for (const row of snapRows) {
+        const list = byProduct.get(row.external_product_id) ?? [];
+        list.push(row);
+        byProduct.set(row.external_product_id, list);
+      }
+
+      let rolledBackCount = 0;
+      let failedCount = 0;
+      let skippedCount = 0;
+      const rollbackResults: VariantRepairApplyItemResult[] = [];
+      const nowIso = new Date().toISOString();
+
+      for (const [extId, rows] of byProduct.entries()) {
+        const structRows = rows.filter((r) => r.repair_kind !== "invalid_discount" && r.repair_kind !== "show_with_discount");
+        const discountRows = rows.filter((r) => r.repair_kind === "invalid_discount");
+        const swdRows = rows.filter((r) => r.repair_kind === "show_with_discount");
+
+        if (structRows.length > 0) {
+          const rbRes = await tsoftV3RollbackVariantRepairs({
+            storeDomain: sfRow.store_domain,
+            apiVersion: sfRow.api_version,
+            accessToken: token,
+            externalProductId: extId,
+            snapshots: structRows.map((r) => ({
+              snapshotId: r.id,
+              externalProductId: r.external_product_id,
+              variantId: r.variant_id,
+              barcode: r.barcode,
+              productCode: r.product_code,
+              oldTypeId1: r.old_type_id1,
+              oldTypeId2: r.old_type_id2,
+              oldSku: r.old_sku,
+              oldVariantCode: r.old_variant_code,
+              newTypeId1: r.new_type_id1,
+              newTypeId2: r.new_type_id2,
+              newSku: r.new_sku,
+              newVariantCode: r.new_variant_code,
+            })),
+          });
+          rolledBackCount += rbRes.rolledBackCount;
+          failedCount += rbRes.failedCount;
+          for (const r of rbRes.results) {
+            if (r.verified) {
+              await c.env.DB.prepare(
+                `UPDATE variant_repair_snapshots
+                 SET status = 'rolled_back', rolled_back_at = ?
+                 WHERE tenant_id = ? AND id = ?`,
+              )
+                .bind(nowIso, tenantId, r.snapshotId)
+                .run();
+            }
+            rollbackResults.push({
+              variantId: r.variantId,
+              externalProductId: r.externalProductId,
+              barcode: r.barcode,
+              productCode: r.productCode,
+              verified: r.verified,
+              status: r.verified ? "repaired" : "failed",
+              snapshotId: r.snapshotId,
+              ...(r.error ? { error: r.error } : {}),
+            });
+          }
+        }
+
+        if (discountRows.length > 0) {
+          let liveVariants: Awaited<ReturnType<typeof tsoftFetchVariantsByProductId>> = [];
+          try {
+            liveVariants = await tsoftFetchVariantsByProductId(sfRow.store_domain, sfRow.api_version, token, extId);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "T-Soft varyantları okunamadı";
+            for (const r of discountRows) {
+              failedCount += 1;
+              rollbackResults.push({
+                variantId: r.variant_id,
+                externalProductId: extId,
+                barcode: r.barcode,
+                productCode: r.product_code,
+                verified: false,
+                status: "failed",
+                issueType: "invalid_discount",
+                snapshotId: r.id,
+                error: `Geri alma öncesi okuma hatası: ${msg}`,
+              });
+            }
+            liveVariants = [];
+          }
+          if (liveVariants.length > 0) {
+            const liveById = new Map(liveVariants.map((v) => [v.id, v]));
+            const patchedIds: SnapshotDbRow[] = [];
+            for (const r of discountRows) {
+              const live = liveById.get(r.variant_id);
+              if (!live) {
+                failedCount += 1;
+                rollbackResults.push({
+                  variantId: r.variant_id,
+                  externalProductId: extId,
+                  barcode: r.barcode,
+                  productCode: r.product_code,
+                  verified: false,
+                  status: "failed",
+                  issueType: "invalid_discount",
+                  snapshotId: r.id,
+                  error: "Varyant T-Soft'ta bulunamadı.",
+                });
+                continue;
+              }
+              const drifted =
+                (r.new_sale_price !== null && pricesDifferAt4Decimals(live.salePrice, r.new_sale_price)) ||
+                (r.new_sale_price_discount !== null && pricesDifferAt4Decimals(live.salePriceDiscount, r.new_sale_price_discount));
+              if (drifted) {
+                failedCount += 1;
+                skippedCount += 1;
+                rollbackResults.push({
+                  variantId: r.variant_id,
+                  externalProductId: extId,
+                  barcode: r.barcode,
+                  productCode: r.product_code,
+                  verified: false,
+                  status: "skipped",
+                  issueType: "invalid_discount",
+                  snapshotId: r.id,
+                  error: "Fiyat onarım sonrasında değiştirildiği için geri alma engellendi (mevcut değer korundu).",
+                });
+                continue;
+              }
+              const rbAttrs: Record<string, unknown> = {};
+              if (r.old_sale_price !== null && pricesDifferAt4Decimals(live.salePrice, r.old_sale_price)) {
+                rbAttrs.salePrice = r.old_sale_price;
+              }
+              if (r.old_sale_price_discount !== null && pricesDifferAt4Decimals(live.salePriceDiscount, r.old_sale_price_discount)) {
+                rbAttrs.salePriceDiscount = r.old_sale_price_discount;
+              }
+              try {
+                if (Object.keys(rbAttrs).length > 0) {
+                  await tsoftPatchVariant(sfRow.store_domain, sfRow.api_version, token, r.variant_id, rbAttrs);
+                }
+                patchedIds.push(r);
+              } catch (patchErr) {
+                failedCount += 1;
+                rollbackResults.push({
+                  variantId: r.variant_id,
+                  externalProductId: extId,
+                  barcode: r.barcode,
+                  productCode: r.product_code,
+                  verified: false,
+                  status: "failed",
+                  issueType: "invalid_discount",
+                  snapshotId: r.id,
+                  error: patchErr instanceof Error ? patchErr.message : "Fiyat geri alma PATCH hatası",
+                });
+              }
+            }
+            if (patchedIds.length > 0) {
+              let verifyMap = new Map<string, (typeof liveVariants)[number]>();
+              try {
+                const fresh = await tsoftFetchVariantsByProductId(sfRow.store_domain, sfRow.api_version, token, extId);
+                verifyMap = new Map(fresh.map((v) => [v.id, v]));
+              } catch {
+                verifyMap = new Map();
+              }
+              for (const r of patchedIds) {
+                const v = verifyMap.get(r.variant_id);
+                const verified = Boolean(
+                  v &&
+                    (r.old_sale_price === null || !pricesDifferAt4Decimals(v.salePrice, r.old_sale_price)) &&
+                    (r.old_sale_price_discount === null || !pricesDifferAt4Decimals(v.salePriceDiscount, r.old_sale_price_discount)),
+                );
+                if (verified) {
+                  rolledBackCount += 1;
+                  await c.env.DB.prepare(
+                    `UPDATE variant_repair_snapshots SET status = 'rolled_back', rolled_back_at = ? WHERE tenant_id = ? AND id = ?`,
+                  )
+                    .bind(nowIso, tenantId, r.id)
+                    .run();
+                } else {
+                  failedCount += 1;
+                }
+                rollbackResults.push({
+                  variantId: r.variant_id,
+                  externalProductId: extId,
+                  barcode: r.barcode,
+                  productCode: r.product_code,
+                  verified,
+                  status: verified ? "repaired" : "failed",
+                  issueType: "invalid_discount",
+                  snapshotId: r.id,
+                  ...(!verified ? { error: "Geri alma sonrası T-Soft doğrulaması başarısız oldu." } : {}),
+                });
+              }
+            }
+          }
+        }
+
+        if (swdRows.length > 0) {
+          for (const r of swdRows) {
+            let liveParent: Awaited<ReturnType<typeof tsoftFetchSingleProduct>> | null = null;
+            try {
+              liveParent = await tsoftFetchSingleProduct(sfRow.store_domain, sfRow.api_version, token, extId);
+            } catch {
+              liveParent = null;
+            }
+            if (!liveParent) {
+              failedCount += 1;
+              rollbackResults.push({
+                variantId: r.variant_id,
+                externalProductId: extId,
+                barcode: r.barcode,
+                productCode: r.product_code,
+                verified: false,
+                status: "failed",
+                issueType: "show_with_discount",
+                snapshotId: r.id,
+                error: "Ana ürün T-Soft'tan okunamadığı için İndirimli Göster geri alınamadı.",
+              });
+              continue;
+            }
+            const expectedNow = r.new_show_with_discount === 1;
+            if (liveParent.showWithDiscount !== expectedNow) {
+              failedCount += 1;
+              skippedCount += 1;
+              rollbackResults.push({
+                variantId: r.variant_id,
+                externalProductId: extId,
+                barcode: r.barcode,
+                productCode: r.product_code,
+                verified: false,
+                status: "skipped",
+                issueType: "show_with_discount",
+                snapshotId: r.id,
+                error: "İndirimli Göster durumu onarım sonrasında değiştirildiği için geri alma engellendi.",
+              });
+              continue;
+            }
+            const restoreVal = r.old_show_with_discount === 1;
+            try {
+              const patchRes = await tsoftPatchProductWithDiscountFallback(
+                sfRow.store_domain,
+                sfRow.api_version,
+                token,
+                extId,
+                {},
+                restoreVal,
+              );
+              if (!patchRes.showWithDiscountSaved) {
+                throw new Error(patchRes.showWithDiscountError || "İndirimli Göster geri alınamadı");
+              }
+              const readBack = await tsoftFetchSingleProduct(sfRow.store_domain, sfRow.api_version, token, extId);
+              const verified = Boolean(readBack && readBack.showWithDiscount === restoreVal);
+              if (verified) {
+                rolledBackCount += 1;
+                await c.env.DB.prepare(
+                  `UPDATE variant_repair_snapshots SET status = 'rolled_back', rolled_back_at = ? WHERE tenant_id = ? AND id = ?`,
+                )
+                  .bind(nowIso, tenantId, r.id)
+                  .run();
+              } else {
+                failedCount += 1;
+              }
+              rollbackResults.push({
+                variantId: r.variant_id,
+                externalProductId: extId,
+                barcode: r.barcode,
+                productCode: r.product_code,
+                verified,
+                status: verified ? "repaired" : "failed",
+                issueType: "show_with_discount",
+                snapshotId: r.id,
+                ...(!verified ? { error: "İndirimli Göster geri alma sonrası T-Soft doğrulaması başarısız." } : {}),
+              });
+            } catch (rbErr) {
+              failedCount += 1;
+              rollbackResults.push({
+                variantId: r.variant_id,
+                externalProductId: extId,
+                barcode: r.barcode,
+                productCode: r.product_code,
+                verified: false,
+                status: "failed",
+                issueType: "show_with_discount",
+                snapshotId: r.id,
+                error: rbErr instanceof Error ? rbErr.message : "İndirimli Göster geri alma hatası",
+              });
+            }
+          }
+        }
+      }
+
+      const rbResponse: StorefrontRepairVariantsResult = {
+        mode: "rollback",
+        ...(batchId ? { batchId } : {}),
+        totalLinkedProducts: byProduct.size,
+        offset: 0,
+        limit: byProduct.size,
+        hasMore: false,
+        scannedProducts: byProduct.size,
+        affectedProducts: byProduct.size,
+        untouchedHealthyProducts: 0,
+        unreadableProducts: 0,
+        unmatchedProducts: 0,
+        skippedConflictedVariants: 0,
+        changes: [],
+        repairedCount: rolledBackCount,
+        failedCount,
+        skippedCount,
+        results: rollbackResults,
+        message:
+          failedCount === 0
+            ? `${rolledBackCount} kayıt başarıyla eski haline geri alındı ve T-Soft'tan doğrulandı.`
+            : `${rolledBackCount} kayıt geri alındı, ${failedCount} kayıt geri alınamadı${skippedCount > 0 ? ` (${skippedCount} atlandı)` : ""}.`,
+      };
+      return c.json({ ok: true, data: rbResponse });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Geri alma işlemi başarısız.";
+      return c.json({ ok: false, error: { code: "TSOFT_ROLLBACK_FAILED", message: msg, retryable: true } }, 502);
+    }
+  }
+
+  // Validate approvedChanges snapshot for mode="apply" (A3)
+  const approvedByKey = new Map<string, VariantRepairApprovalSnapshot>();
+  if (mode === "apply") {
+    const rawApproved = Array.isArray(body?.approvedChanges) ? body.approvedChanges : [];
+    for (const item of rawApproved) {
+      if (!item || typeof item !== "object") continue;
+      const vid = String(item.variantId ?? "").trim();
+      const extId = String(item.externalProductId ?? "").trim();
+      const sfId = String(item.storefrontId ?? "").trim();
+      if (!vid || !extId || !sfId) continue;
+      if (sfId !== sfRow.id) {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: "STOREFRONT_SNAPSHOT_MISMATCH",
+              message: "Onaylanan değişikliklerden biri farklı bir mağaza kimliğine ait.",
+              retryable: false,
+            },
+          },
+          400,
+        );
+      }
+      const inferredType: VariantRepairCheckType | undefined =
+        item.issueType ??
+        (item.needsDiscountFix ? "invalid_discount" : item.needsShowWithDiscountFix ? "show_with_discount" : undefined);
+      approvedByKey.set(buildApprovalKey(extId, vid, inferredType), item);
+    }
+    if (approvedByKey.size === 0) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: "APPROVAL_REQUIRED",
+            message: "Kullanıcı onayı ve onaylanmış değişiklik listesi (approvedChanges) olmadan güncelleme yapılamaz.",
+            retryable: false,
+          },
+        },
+        400,
+      );
+    }
+  }
+
+  interface LinkedModelRow {
+    readonly group_key: string;
+    readonly product_code: string;
+    readonly color_code: string;
+    readonly custom_title: string;
+    readonly external_product_id: string;
+    readonly external_product_code: string;
+  }
+
+  // A3: Check how many enabled storefronts share this ERP connection so multi-storefront links never cross-contaminate
+  const sfCountRow = await c.env.DB.prepare(
+    `SELECT COUNT(*) AS cnt FROM storefront_connections
+     WHERE tenant_id = ? AND erp_connection_id = ? AND is_enabled = 1`,
+  )
+    .bind(tenantId, connectionId)
+    .first<{ cnt: number }>();
+  const allowCatalogFallback = Number(sfCountRow?.cnt ?? 1) <= 1;
+
+  const limit = Math.min(100, Math.max(1, Math.round(Number(body?.limit ?? 60))));
+  const offset = Math.max(0, Math.round(Number(body?.offset ?? 0)));
+  let totalLinkedProducts = 0;
+  let targetModels: LinkedModelRow[] = [];
+
+  if (singleGroupKey) {
+    const altGroupKey = singleGroupKey.includes("::")
+      ? singleGroupKey.replace("::", "__")
+      : singleGroupKey.replace("__", "::");
+    const row = allowCatalogFallback
+      ? await c.env.DB.prepare(
+          `SELECT cm.group_key,
+                  cm.product_code,
+                  cm.color_code,
+                  cm.custom_title,
+                  COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) AS external_product_id,
+                  COALESCE(NULLIF(spl.external_product_code, ''), cm.external_product_code) AS external_product_code
+           FROM catalog_models cm
+           LEFT JOIN storefront_product_links spl
+             ON spl.tenant_id = cm.tenant_id AND spl.connection_id = cm.connection_id
+            AND spl.storefront_id = ? AND spl.group_key = cm.group_key
+           WHERE cm.tenant_id = ? AND cm.connection_id = ? AND cm.group_key IN (?, ?)
+             AND COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) IS NOT NULL
+             AND COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) != ''
+           ORDER BY CASE WHEN cm.group_key = ? THEN 0 ELSE 1 END
+           LIMIT 1`,
+        )
+          .bind(sfRow.id, tenantId, connectionId, singleGroupKey, altGroupKey, singleGroupKey)
+          .first<LinkedModelRow>()
+      : await c.env.DB.prepare(
+          `SELECT spl.group_key,
+                  COALESCE(cm.product_code, '') AS product_code,
+                  COALESCE(cm.color_code, '') AS color_code,
+                  COALESCE(cm.custom_title, '') AS custom_title,
+                  spl.external_product_id,
+                  spl.external_product_code
+           FROM storefront_product_links spl
+           LEFT JOIN catalog_models cm
+             ON cm.tenant_id = spl.tenant_id AND cm.connection_id = spl.connection_id AND cm.group_key = spl.group_key
+           WHERE spl.tenant_id = ? AND spl.connection_id = ? AND spl.storefront_id = ? AND spl.group_key IN (?, ?)
+             AND spl.external_product_id IS NOT NULL AND spl.external_product_id != ''
+           ORDER BY CASE WHEN spl.group_key = ? THEN 0 ELSE 1 END
+           LIMIT 1`,
+        )
+          .bind(tenantId, connectionId, sfRow.id, singleGroupKey, altGroupKey, singleGroupKey)
+          .first<LinkedModelRow>();
+    if (!row) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: "NO_EXTERNAL_ID",
+            message: "Bu ürün seçili T-Soft mağazasıyla eşleşmemiş olduğu için varyant onarımı yapılamaz.",
+            retryable: false,
+          },
+        },
+        422,
+      );
+    }
+    targetModels = [row];
+    totalLinkedProducts = 1;
+  } else if (mode === "apply") {
+    // Load strictly the storefront-linked models referenced by the user's approvedChanges
+    const approvedExtIds = Array.from(new Set(Array.from(approvedByKey.values(), (a) => a.externalProductId)));
+    const placeholders = approvedExtIds.map(() => "?").join(", ");
+    const rows = allowCatalogFallback
+      ? await c.env.DB.prepare(
+          `SELECT cm.group_key,
+                  cm.product_code,
+                  cm.color_code,
+                  cm.custom_title,
+                  COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) AS external_product_id,
+                  COALESCE(NULLIF(spl.external_product_code, ''), cm.external_product_code) AS external_product_code
+           FROM catalog_models cm
+           LEFT JOIN storefront_product_links spl
+             ON spl.tenant_id = cm.tenant_id AND spl.connection_id = cm.connection_id
+            AND spl.storefront_id = ? AND spl.group_key = cm.group_key
+           WHERE cm.tenant_id = ? AND cm.connection_id = ?
+             AND COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) IN (${placeholders})`,
+        )
+          .bind(sfRow.id, tenantId, connectionId, ...approvedExtIds)
+          .all<LinkedModelRow>()
+      : await c.env.DB.prepare(
+          `SELECT spl.group_key,
+                  COALESCE(cm.product_code, '') AS product_code,
+                  COALESCE(cm.color_code, '') AS color_code,
+                  COALESCE(cm.custom_title, '') AS custom_title,
+                  spl.external_product_id,
+                  spl.external_product_code
+           FROM storefront_product_links spl
+           LEFT JOIN catalog_models cm
+             ON cm.tenant_id = spl.tenant_id AND cm.connection_id = spl.connection_id AND cm.group_key = spl.group_key
+           WHERE spl.tenant_id = ? AND spl.connection_id = ? AND spl.storefront_id = ?
+             AND spl.external_product_id IN (${placeholders})`,
+        )
+          .bind(tenantId, connectionId, sfRow.id, ...approvedExtIds)
+          .all<LinkedModelRow>();
+    targetModels = rows.results;
+    totalLinkedProducts = targetModels.length;
+  } else {
+    const countRow = allowCatalogFallback
+      ? await c.env.DB.prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM catalog_models cm
+           LEFT JOIN storefront_product_links spl
+             ON spl.tenant_id = cm.tenant_id AND spl.connection_id = cm.connection_id
+            AND spl.storefront_id = ? AND spl.group_key = cm.group_key
+           WHERE cm.tenant_id = ? AND cm.connection_id = ?
+             AND COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) IS NOT NULL
+             AND COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) != ''`,
+        )
+          .bind(sfRow.id, tenantId, connectionId)
+          .first<{ cnt: number }>()
+      : await c.env.DB.prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM storefront_product_links
+           WHERE tenant_id = ? AND connection_id = ? AND storefront_id = ?
+             AND external_product_id IS NOT NULL AND external_product_id != ''`,
+        )
+          .bind(tenantId, connectionId, sfRow.id)
+          .first<{ cnt: number }>();
+    totalLinkedProducts = Number(countRow?.cnt ?? 0);
+
+    const rows = allowCatalogFallback
+      ? await c.env.DB.prepare(
+          `SELECT cm.group_key,
+                  cm.product_code,
+                  cm.color_code,
+                  cm.custom_title,
+                  COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) AS external_product_id,
+                  COALESCE(NULLIF(spl.external_product_code, ''), cm.external_product_code) AS external_product_code
+           FROM catalog_models cm
+           LEFT JOIN storefront_product_links spl
+             ON spl.tenant_id = cm.tenant_id AND spl.connection_id = cm.connection_id
+            AND spl.storefront_id = ? AND spl.group_key = cm.group_key
+           WHERE cm.tenant_id = ? AND cm.connection_id = ?
+             AND COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) IS NOT NULL
+             AND COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) != ''
+           ORDER BY cm.updated_at DESC, cm.group_key ASC
+           LIMIT ? OFFSET ?`,
+        )
+          .bind(sfRow.id, tenantId, connectionId, limit, offset)
+          .all<LinkedModelRow>()
+      : await c.env.DB.prepare(
+          `SELECT spl.group_key,
+                  COALESCE(cm.product_code, '') AS product_code,
+                  COALESCE(cm.color_code, '') AS color_code,
+                  COALESCE(cm.custom_title, '') AS custom_title,
+                  spl.external_product_id,
+                  spl.external_product_code
+           FROM storefront_product_links spl
+           LEFT JOIN catalog_models cm
+             ON cm.tenant_id = spl.tenant_id AND cm.connection_id = spl.connection_id AND cm.group_key = spl.group_key
+           WHERE spl.tenant_id = ? AND spl.connection_id = ? AND spl.storefront_id = ?
+             AND spl.external_product_id IS NOT NULL AND spl.external_product_id != ''
+           ORDER BY spl.updated_at DESC, spl.group_key ASC
+           LIMIT ? OFFSET ?`,
+        )
+          .bind(tenantId, connectionId, sfRow.id, limit, offset)
+          .all<LinkedModelRow>();
+    targetModels = rows.results;
+  }
+
+  try {
+    const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, sfRow);
+    const batchUsedCodes = new Set<string>();
+    const allChanges: VariantRepairChangeItem[] = [];
+    const allCodeMismatches: string[] = [];
+    const issueCounts: Record<VariantRepairCheckType, number> = {
+      color_size: 0,
+      ws_code: 0,
+      missing_sku: 0,
+      invalid_discount: 0,
+      show_with_discount: 0,
+    };
+    const plannedByProduct = new Map<string, { readonly model: LinkedModelRow; readonly changes: TsoftV3PlannedVariantRepair[] }>();
+    const plannedDiscountsByProduct = new Map<string, { readonly model: LinkedModelRow; readonly changes: VariantRepairChangeItem[]; readonly liveVariants: Awaited<ReturnType<typeof tsoftFetchVariantsByProductId>> }>();
+    const plannedShowWithDiscountByProduct = new Map<string, { readonly model: LinkedModelRow; readonly change: VariantRepairChangeItem; readonly liveParent: TsoftProductRecord }>();
+
+    const runStructCheck =
+      selectedCheckSet.has("color_size") || selectedCheckSet.has("ws_code") || selectedCheckSet.has("missing_sku");
+    const runDiscountCheck = selectedCheckSet.has("invalid_discount");
+    const runShowWithDiscountCheck = selectedCheckSet.has("show_with_discount");
+
+    let scannedProducts = 0;
+    let affectedProducts = 0;
+    let untouchedHealthyProducts = 0;
+    let unreadableProducts = 0;
+    let unmatchedProducts = 0;
+    let skippedConflictedVariants = 0;
+
+    for (const model of targetModels) {
+      const extId = model.external_product_id.trim();
+      if (!extId) continue;
+      scannedProducts += 1;
+
+      // A1: Load ERP SKUs via shared helper (never referencing nonexistent erp_sku_state.group_key)
+      const erpSkus = await queryModelErpSkus(
+        c.env.DB,
+        tenantId,
+        connectionId,
+        model.group_key,
+        model.product_code,
+        model.color_code,
+      );
+      if (erpSkus.length === 0) {
+        unmatchedProducts += 1;
+        continue;
+      }
+
+      // A2: Separate unreadable (503/network) products from healthy products
+      let liveVariants: Awaited<ReturnType<typeof tsoftFetchVariantsByProductId>>;
+      try {
+        liveVariants = await tsoftFetchVariantsByProductId(sfRow.store_domain, sfRow.api_version, token, extId);
+      } catch {
+        unreadableProducts += 1;
+        continue;
+      }
+      if (liveVariants.length === 0) {
+        unmatchedProducts += 1;
+        continue;
+      }
+
+      let liveParent: TsoftProductRecord | null = null;
+      let mainCode = model.external_product_code.trim();
+      if (!mainCode || runShowWithDiscountCheck) {
+        try {
+          liveParent = await tsoftFetchSingleProduct(sfRow.store_domain, sfRow.api_version, token, extId);
+        } catch {
+          if (runShowWithDiscountCheck) {
+            unreadableProducts += 1;
+            continue;
+          }
+        }
+        if (!mainCode) {
+          mainCode = (liveParent?.productCode ?? "").trim();
+        }
+      }
+      if (!mainCode) {
+        const colorPart = model.color_code.trim();
+        const pc = model.product_code.trim();
+        mainCode = (
+          colorPart && colorPart.toUpperCase() !== "STD" && !pc.toUpperCase().endsWith(`-${colorPart.toUpperCase()}`)
+            ? `${pc.slice(0, Math.max(1, 30 - colorPart.length - 1))}-${colorPart}`
+            : pc
+        ).slice(0, 30);
+      }
+
+      const displayProductName = model.custom_title.trim() || erpSkus[0]?.product_name?.trim() || model.product_code;
+      const productCodeClean = model.product_code || model.group_key.split("::")[0] || "";
+      const defaultColorLabel = erpSkus[0]?.color_name?.trim() || model.color_code.trim() || "";
+      let productMatchedUnique = 0;
+      let productHadAnyChange = false;
+
+      if (runStructCheck) {
+        const plan = planTsoftV3VariantRepairs({
+          storefrontId: sfRow.id,
+          groupKey: model.group_key,
+          productCode: productCodeClean,
+          productName: displayProductName,
+          externalProductId: extId,
+          mainProductCode: mainCode,
+          liveVariants,
+          erpSkus: erpSkus.map((s) => ({
+            barcode: s.barcode,
+            colorName: s.color_name ?? "",
+            colorCode: s.color_code ?? "",
+            sizeName: s.size_name ?? "",
+            sizeCode: s.size_code ?? "",
+          })),
+          batchUsedCodes,
+          includeColorSize: selectedCheckSet.has("color_size"),
+          includeWsCode: selectedCheckSet.has("ws_code"),
+          includeMissingSku: selectedCheckSet.has("missing_sku"),
+        });
+        skippedConflictedVariants += plan.skippedConflictedVariants;
+        productMatchedUnique = Math.max(productMatchedUnique, plan.matchedUniqueVariants);
+        if (plan.codeMismatches && plan.codeMismatches.length > 0) {
+          allCodeMismatches.push(...plan.codeMismatches);
+        }
+        if (plan.changes.length > 0) {
+          productHadAnyChange = true;
+          for (const ch of plan.changes) {
+            allChanges.push(ch);
+            const types = ch.issueTypes ?? (ch.issueType ? [ch.issueType] : []);
+            for (const t of types) issueCounts[t] += 1;
+          }
+          plannedByProduct.set(extId, { model, changes: [...plan.changes] });
+        }
+      }
+
+      if (runDiscountCheck) {
+        const discPlan = planInvalidVariantDiscountRepairs({
+          storefrontId: sfRow.id,
+          groupKey: model.group_key,
+          productCode: productCodeClean,
+          productName: displayProductName,
+          externalProductId: extId,
+          liveVariants,
+          erpSkus,
+        });
+        productMatchedUnique = Math.max(productMatchedUnique, discPlan.matchedUniqueVariants);
+        if (!runStructCheck) {
+          skippedConflictedVariants += discPlan.skippedConflictedVariants;
+        }
+        if (discPlan.changes.length > 0) {
+          productHadAnyChange = true;
+          const discItems: VariantRepairChangeItem[] = [];
+          for (const d of discPlan.changes) {
+            const item: VariantRepairChangeItem = {
+              storefrontId: sfRow.id,
+              groupKey: d.groupKey,
+              productCode: d.productCode,
+              productName: d.productName,
+              externalProductId: d.externalProductId,
+              variantId: d.variantId,
+              barcode: d.barcode,
+              oldColor: defaultColorLabel,
+              newColor: defaultColorLabel,
+              oldSize: d.sizeLabel,
+              newSize: d.sizeLabel,
+              oldWsCode: "",
+              newWsCode: "",
+              needsColorSizeFix: false,
+              needsCodeFix: false,
+              reasons: [d.reason],
+              issueType: "invalid_discount",
+              issueTypes: ["invalid_discount"],
+              currentValue: `Satış: ${d.oldSalePrice} / İnd: ${d.oldSalePriceDiscount}`,
+              proposedValue: `Satış: ${d.newSalePrice} / İnd: ${d.newSalePriceDiscount}`,
+              needsDiscountFix: true,
+              oldSalePrice: d.oldSalePrice,
+              oldSalePriceDiscount: d.oldSalePriceDiscount,
+              newSalePrice: d.newSalePrice,
+              newSalePriceDiscount: d.newSalePriceDiscount,
+            };
+            allChanges.push(item);
+            discItems.push(item);
+            issueCounts.invalid_discount += 1;
+          }
+          plannedDiscountsByProduct.set(extId, { model, changes: discItems, liveVariants });
+        }
+      }
+
+      if (runShowWithDiscountCheck && liveParent) {
+        if (productMatchedUnique === 0) {
+          const erpByBc = new Map(erpSkus.map((s) => [s.barcode.trim().toUpperCase(), s]));
+          const { matchedByVariantId } = buildUniqueVariantMatches(liveVariants, erpByBc);
+          productMatchedUnique = matchedByVariantId.size;
+        }
+        if (productMatchedUnique > 0) {
+          // Equal prices (salePrice === salePriceDiscount) and corrupt higher prices (> salePrice) are NEVER real discounts;
+          // valid manual campaigns (< salePrice && > 0) ARE real discounts.
+          const validVariantDiscountTl = computeRemainingVariantDiscountTl(liveVariants);
+          const parentHasRealDiscount =
+            liveParent.discountPrice > 0 &&
+            liveParent.price > 0 &&
+            Math.round(liveParent.discountPrice * 10000) < Math.round(liveParent.price * 10000);
+          const expectedShowWithDiscount = validVariantDiscountTl > 0 || parentHasRealDiscount;
+          if (liveParent.showWithDiscount !== expectedShowWithDiscount) {
+            productHadAnyChange = true;
+            const currentLabel =
+              liveParent.showWithDiscount === true
+                ? "İndirimli Göster: Açık"
+                : liveParent.showWithDiscount === false
+                  ? "İndirimli Göster: Kapalı"
+                  : "İndirimli Göster: Belirsiz";
+            const proposedLabel = expectedShowWithDiscount ? "İndirimli Göster: Açık" : "İndirimli Göster: Kapalı";
+            const swdItem: VariantRepairChangeItem = {
+              storefrontId: sfRow.id,
+              groupKey: model.group_key,
+              productCode: productCodeClean,
+              productName: displayProductName,
+              externalProductId: extId,
+              variantId: "__PARENT__",
+              barcode: mainCode || productCodeClean,
+              oldColor: defaultColorLabel,
+              newColor: defaultColorLabel,
+              oldSize: "Ana Ürün",
+              newSize: "Ana Ürün",
+              oldWsCode: mainCode,
+              newWsCode: mainCode,
+              needsColorSizeFix: false,
+              needsCodeFix: false,
+              reasons: [expectedShowWithDiscount ? "Geçerli indirim mevcut ancak İndirimli Göster kapalı" : "Geçerli indirim yok ancak İndirimli Göster açık"],
+              issueType: "show_with_discount",
+              issueTypes: ["show_with_discount"],
+              currentValue: currentLabel,
+              proposedValue: proposedLabel,
+              needsShowWithDiscountFix: true,
+              oldShowWithDiscount: liveParent.showWithDiscount,
+              newShowWithDiscount: expectedShowWithDiscount,
+            };
+            allChanges.push(swdItem);
+            issueCounts.show_with_discount += 1;
+            plannedShowWithDiscountByProduct.set(extId, { model, change: swdItem, liveParent });
+          }
+        }
+      }
+
+      if (productMatchedUnique === 0) {
+        unmatchedProducts += 1;
+        continue;
+      }
+      if (!productHadAnyChange) {
+        untouchedHealthyProducts += 1;
+        continue;
+      }
+      affectedProducts += 1;
+    }
+
+    const hasMore = !singleGroupKey && offset + targetModels.length < totalLinkedProducts;
+
+    if (mode === "preview") {
+      const statusBits = [
+        `${scannedProducts} ürün tarandı`,
+        allChanges.length > 0 ? `${affectedProducts} üründe ${allChanges.length} hatalı kayıt bulundu` : "hatalı kayıt bulunmadı",
+        `${untouchedHealthyProducts} sağlıklı`,
+        unreadableProducts > 0 ? `${unreadableProducts} okunamadı` : "",
+        unmatchedProducts > 0 ? `${unmatchedProducts} eşleşmedi` : "",
+        allCodeMismatches.length > 0 ? `Kod uyuşmazlığı (${allCodeMismatches.length}): ${allCodeMismatches.slice(0, 3).join("; ")}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      const previewRes: StorefrontRepairVariantsResult = {
+        mode: "preview",
+        totalLinkedProducts,
+        offset,
+        limit,
+        hasMore,
+        scannedProducts,
+        affectedProducts,
+        untouchedHealthyProducts,
+        unreadableProducts,
+        unmatchedProducts,
+        skippedConflictedVariants,
+        changes: allChanges,
+        repairedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        selectedCheckTypes,
+        issueCounts,
+        results: [],
+        message: statusBits,
+      };
+      return c.json({ ok: true, data: previewRes });
+    }
+
+    // mode === "apply": bind user approval to exact previewed snapshot values; reject/skip drifted items (A3)
+    const batchId = body?.batchId?.trim() || crypto.randomUUID();
+    let repairedCount = 0;
+    let failedCount = 0;
+    let skippedCount = 0;
+    const applyResults: VariantRepairApplyItemResult[] = [];
+    const matchedApprovedKeys = new Set<string>();
+    const appliedPlannedChanges: VariantRepairChangeItem[] = [];
+
+    const snapshotMatchesPlan = (snap: VariantRepairApprovalSnapshot, plan: TsoftV3PlannedVariantRepair): string | null => {
+      if (snap.barcode.trim().toUpperCase() !== plan.barcode.trim().toUpperCase()) {
+        return `Barkod değişmiş (onaylanan ${snap.barcode}, güncel ${plan.barcode})`;
+      }
+      if (snap.needsColorSizeFix !== plan.needsColorSizeFix || snap.needsCodeFix !== plan.needsCodeFix) {
+        return "Onarım kapsamı önizlemeden sonra değişmiş";
+      }
+      if (
+        snap.oldColor.trim().toUpperCase() !== plan.oldColor.trim().toUpperCase() ||
+        snap.newColor.trim().toUpperCase() !== plan.newColor.trim().toUpperCase() ||
+        snap.oldSize.trim().toUpperCase() !== plan.oldSize.trim().toUpperCase() ||
+        snap.newSize.trim().toUpperCase() !== plan.newSize.trim().toUpperCase()
+      ) {
+        return `Renk/Beden değerleri önizlemeden sonra değişmiş (onaylanan ${snap.oldColor}/${snap.oldSize}→${snap.newColor}/${snap.newSize}, güncel ${plan.oldColor}/${plan.oldSize}→${plan.newColor}/${plan.newSize})`;
+      }
+      if (
+        snap.oldWsCode.trim().toUpperCase() !== plan.oldWsCode.trim().toUpperCase() ||
+        snap.newWsCode.trim().toUpperCase() !== plan.newWsCode.trim().toUpperCase()
+      ) {
+        return `Webservis Kodu önizlemeden sonra değişmiş (onaylanan ${snap.oldWsCode}→${snap.newWsCode}, güncel ${plan.oldWsCode}→${plan.newWsCode})`;
+      }
+      return null;
+    };
+
+    // 1. Apply structural / Webservis Kodu / missing SKU repairs via tsoftV3ApplyVariantRepairs (never touches prices/stock)
+    for (const [extId, entry] of plannedByProduct.entries()) {
+      const verifiedToApply: TsoftV3PlannedVariantRepair[] = [];
+      for (const ch of entry.changes) {
+        const key = buildApprovalKey(extId, ch.variantId, ch.issueType);
+        const snap = approvedByKey.get(key);
+        if (!snap) continue;
+        matchedApprovedKeys.add(key);
+        const driftReason = snapshotMatchesPlan(snap, ch);
+        if (driftReason) {
+          failedCount += 1;
+          skippedCount += 1;
+          applyResults.push({
+            variantId: ch.variantId,
+            externalProductId: extId,
+            barcode: ch.barcode,
+            productCode: ch.productCode,
+            verified: false,
+            status: "skipped",
+            ...(ch.issueType ? { issueType: ch.issueType } : {}),
+            error: `Önizleme sonrası veri değiştiği için güncelleme engellendi: ${driftReason}`,
+          });
+          continue;
+        }
+        verifiedToApply.push(ch);
+        appliedPlannedChanges.push(ch);
+      }
+
+      if (verifiedToApply.length === 0) continue;
+
+      const res = await tsoftV3ApplyVariantRepairs({
+        storeDomain: sfRow.store_domain,
+        apiVersion: sfRow.api_version,
+        accessToken: token,
+        externalProductId: extId,
+        plannedChanges: verifiedToApply,
+      });
+      repairedCount += res.repairedCount;
+      failedCount += res.failedCount;
+      const appliedAt = new Date().toISOString();
+
+      for (const r of res.results) {
+        let snapshotId: string | undefined;
+        if (r.verified) {
+          snapshotId = crypto.randomUUID();
+          await c.env.DB.prepare(
+            `INSERT INTO variant_repair_snapshots (
+               id, batch_id, tenant_id, connection_id, storefront_id, group_key, product_code,
+               external_product_id, variant_id, barcode,
+               old_type_id1, old_type_id2, old_sku, old_variant_code,
+               new_type_id1, new_type_id2, new_sku, new_variant_code,
+               repair_kind, status, applied_by, applied_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'variant_code', 'applied', 'user', ?)`,
+          )
+            .bind(
+              snapshotId,
+              batchId,
+              tenantId,
+              connectionId,
+              sfRow.id,
+              entry.model.group_key,
+              r.productCode,
+              r.externalProductId,
+              r.variantId,
+              r.barcode,
+              r.oldTypeId1 ?? null,
+              r.oldTypeId2 ?? null,
+              r.oldSku ?? "",
+              r.oldVariantCode ?? "",
+              r.newTypeId1 ?? null,
+              r.newTypeId2 ?? null,
+              r.newSku ?? "",
+              r.newVariantCode ?? "",
+              appliedAt,
+            )
+            .run();
+        }
+        const matchedItem = verifiedToApply.find((v) => v.variantId === r.variantId);
+        applyResults.push({
+          variantId: r.variantId,
+          externalProductId: r.externalProductId,
+          barcode: r.barcode,
+          productCode: r.productCode,
+          verified: r.verified,
+          status: r.verified ? "repaired" : "failed",
+          ...(matchedItem?.issueType ? { issueType: matchedItem.issueType } : {}),
+          ...(snapshotId ? { snapshotId } : {}),
+          ...(r.error ? { error: r.error } : {}),
+        });
+      }
+    }
+
+    // 2. Apply approved invalid_discount repairs (minimal price-only PATCH + read-back verification + snapshot)
+    for (const [extId, entry] of plannedDiscountsByProduct.entries()) {
+      const liveById = new Map(entry.liveVariants.map((v) => [v.id, v]));
+      const patchedDiscounts: VariantRepairChangeItem[] = [];
+      for (const ch of entry.changes) {
+        const key = buildApprovalKey(extId, ch.variantId, "invalid_discount");
+        const snap = approvedByKey.get(key);
+        if (!snap) continue;
+        matchedApprovedKeys.add(key);
+        const live = liveById.get(ch.variantId);
+        const drifted =
+          !live ||
+          snap.oldSalePrice === undefined ||
+          snap.oldSalePriceDiscount === undefined ||
+          snap.newSalePrice === undefined ||
+          snap.newSalePriceDiscount === undefined ||
+          pricesDifferAt4Decimals(live.salePrice, snap.oldSalePrice) ||
+          pricesDifferAt4Decimals(live.salePriceDiscount, snap.oldSalePriceDiscount) ||
+          pricesDifferAt4Decimals(ch.newSalePrice, snap.newSalePrice) ||
+          pricesDifferAt4Decimals(ch.newSalePriceDiscount, snap.newSalePriceDiscount);
+        if (drifted) {
+          failedCount += 1;
+          skippedCount += 1;
+          applyResults.push({
+            variantId: ch.variantId,
+            externalProductId: extId,
+            barcode: ch.barcode,
+            productCode: ch.productCode,
+            verified: false,
+            status: "skipped",
+            issueType: "invalid_discount",
+            error: "Önizleme sonrası fiyat verisi değiştiği için güncelleme atlandı.",
+          });
+          continue;
+        }
+        const pricePatch: Record<string, unknown> = { salePriceDiscount: ch.newSalePriceDiscount };
+        if (ch.newSalePrice !== undefined && pricesDifferAt4Decimals(live.salePrice, ch.newSalePrice)) {
+          pricePatch.salePrice = ch.newSalePrice;
+        }
+        try {
+          await tsoftPatchVariant(sfRow.store_domain, sfRow.api_version, token, ch.variantId, pricePatch);
+          patchedDiscounts.push(ch);
+          appliedPlannedChanges.push(ch);
+        } catch (patchErr) {
+          failedCount += 1;
+          applyResults.push({
+            variantId: ch.variantId,
+            externalProductId: extId,
+            barcode: ch.barcode,
+            productCode: ch.productCode,
+            verified: false,
+            status: "failed",
+            issueType: "invalid_discount",
+            error: patchErr instanceof Error ? patchErr.message : "Fiyat PATCH hatası",
+          });
+        }
+      }
+      if (patchedDiscounts.length > 0) {
+        let verifiedById = new Map<string, (typeof entry.liveVariants)[number]>();
+        try {
+          const fresh = await tsoftFetchVariantsByProductId(sfRow.store_domain, sfRow.api_version, token, extId);
+          verifiedById = new Map(fresh.map((v) => [v.id, v]));
+        } catch {
+          verifiedById = new Map();
+        }
+        const appliedAt = new Date().toISOString();
+        for (const ch of patchedDiscounts) {
+          const v = verifiedById.get(ch.variantId);
+          const verified = Boolean(
+            v &&
+              ch.newSalePrice !== undefined &&
+              ch.newSalePriceDiscount !== undefined &&
+              !pricesDifferAt4Decimals(v.salePrice, ch.newSalePrice) &&
+              !pricesDifferAt4Decimals(v.salePriceDiscount, ch.newSalePriceDiscount),
+          );
+          let snapshotId: string | undefined;
+          if (verified) {
+            repairedCount += 1;
+            snapshotId = crypto.randomUUID();
+            await c.env.DB.prepare(
+              `INSERT INTO variant_repair_snapshots (
+                 id, batch_id, tenant_id, connection_id, storefront_id, group_key, product_code,
+                 external_product_id, variant_id, barcode,
+                 old_type_id1, old_type_id2, old_sku, old_variant_code,
+                 new_type_id1, new_type_id2, new_sku, new_variant_code,
+                 repair_kind, old_sale_price, old_sale_price_discount, new_sale_price, new_sale_price_discount,
+                 status, applied_by, applied_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', '', NULL, NULL, '', '', 'invalid_discount', ?, ?, ?, ?, 'applied', 'user', ?)`,
+            )
+              .bind(
+                snapshotId,
+                batchId,
+                tenantId,
+                connectionId,
+                sfRow.id,
+                entry.model.group_key,
+                ch.productCode,
+                extId,
+                ch.variantId,
+                ch.barcode,
+                ch.oldSalePrice ?? null,
+                ch.oldSalePriceDiscount ?? null,
+                ch.newSalePrice ?? null,
+                ch.newSalePriceDiscount ?? null,
+                appliedAt,
+              )
+              .run();
+          } else {
+            failedCount += 1;
+          }
+          applyResults.push({
+            variantId: ch.variantId,
+            externalProductId: extId,
+            barcode: ch.barcode,
+            productCode: ch.productCode,
+            verified,
+            status: verified ? "repaired" : "failed",
+            issueType: "invalid_discount",
+            ...(snapshotId ? { snapshotId } : {}),
+            ...(!verified ? { error: "Güncelleme sonrası T-Soft geri okuma doğrulaması başarısız oldu." } : {}),
+          });
+        }
+      }
+    }
+
+    // 3. Apply approved show_with_discount repairs (only showWithDiscount flag + read-back verification + snapshot)
+    for (const [extId, entry] of plannedShowWithDiscountByProduct.entries()) {
+      const ch = entry.change;
+      const key = buildApprovalKey(extId, ch.variantId, "show_with_discount");
+      const snap = approvedByKey.get(key);
+      if (!snap) continue;
+      matchedApprovedKeys.add(key);
+      const drifted =
+        snap.oldShowWithDiscount !== entry.liveParent.showWithDiscount ||
+        snap.newShowWithDiscount !== ch.newShowWithDiscount ||
+        ch.newShowWithDiscount === undefined;
+      if (drifted) {
+        failedCount += 1;
+        skippedCount += 1;
+        applyResults.push({
+          variantId: ch.variantId,
+          externalProductId: extId,
+          barcode: ch.barcode,
+          productCode: ch.productCode,
+          verified: false,
+          status: "skipped",
+          issueType: "show_with_discount",
+          error: "Önizleme sonrası İndirimli Göster durumu değiştiği için güncelleme atlandı.",
+        });
+        continue;
+      }
+      try {
+        const patchRes = await tsoftPatchProductWithDiscountFallback(
+          sfRow.store_domain,
+          sfRow.api_version,
+          token,
+          extId,
+          {},
+          ch.newShowWithDiscount,
+        );
+        if (!patchRes.showWithDiscountSaved) {
+          throw new Error(patchRes.showWithDiscountError || "İndirimli Göster güncellenemedi");
+        }
+        const readBack = await tsoftFetchSingleProduct(sfRow.store_domain, sfRow.api_version, token, extId);
+        const verified = Boolean(readBack && readBack.showWithDiscount === ch.newShowWithDiscount);
+        let snapshotId: string | undefined;
+        if (verified) {
+          repairedCount += 1;
+          appliedPlannedChanges.push(ch);
+          snapshotId = crypto.randomUUID();
+          await c.env.DB.prepare(
+            `INSERT INTO variant_repair_snapshots (
+               id, batch_id, tenant_id, connection_id, storefront_id, group_key, product_code,
+               external_product_id, variant_id, barcode,
+               old_type_id1, old_type_id2, old_sku, old_variant_code,
+               new_type_id1, new_type_id2, new_sku, new_variant_code,
+               repair_kind, old_show_with_discount, new_show_with_discount,
+               status, applied_by, applied_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', '', NULL, NULL, '', '', 'show_with_discount', ?, ?, 'applied', 'user', ?)`,
+          )
+            .bind(
+              snapshotId,
+              batchId,
+              tenantId,
+              connectionId,
+              sfRow.id,
+              entry.model.group_key,
+              ch.productCode,
+              extId,
+              ch.variantId,
+              ch.barcode,
+              ch.oldShowWithDiscount === true ? 1 : 0,
+              ch.newShowWithDiscount === true ? 1 : 0,
+              new Date().toISOString(),
+            )
+            .run();
+        } else {
+          failedCount += 1;
+        }
+        applyResults.push({
+          variantId: ch.variantId,
+          externalProductId: extId,
+          barcode: ch.barcode,
+          productCode: ch.productCode,
+          verified,
+          status: verified ? "repaired" : "failed",
+          issueType: "show_with_discount",
+          ...(snapshotId ? { snapshotId } : {}),
+          ...(!verified ? { error: "Güncelleme sonrası T-Soft geri okuma doğrulaması başarısız oldu." } : {}),
+        });
+      } catch (swdErr) {
+        failedCount += 1;
+        applyResults.push({
+          variantId: ch.variantId,
+          externalProductId: extId,
+          barcode: ch.barcode,
+          productCode: ch.productCode,
+          verified: false,
+          status: "failed",
+          issueType: "show_with_discount",
+          error: swdErr instanceof Error ? swdErr.message : "İndirimli Göster PATCH hatası",
+        });
+      }
+    }
+
+    // Any approved snapshot that was no longer in the freshly planned changes (drifted, unreadable, or disappeared) MUST fail/skip explicitly
+    for (const [key, snap] of approvedByKey.entries()) {
+      if (matchedApprovedKeys.has(key)) continue;
+      failedCount += 1;
+      skippedCount += 1;
+      applyResults.push({
+        variantId: snap.variantId,
+        externalProductId: snap.externalProductId,
+        barcode: snap.barcode,
+        productCode: "",
+        verified: false,
+        status: "skipped",
+        ...(snap.issueType ? { issueType: snap.issueType } : {}),
+        error: "Onaylanan kayıt güncel taramada bulunamadı veya canlı/ERP verisi önizlemeden sonra değişmiş (güncelleme engellendi).",
+      });
+    }
+
+    const applyResponse: StorefrontRepairVariantsResult = {
+      mode: "apply",
+      ...(repairedCount > 0 ? { batchId } : {}),
+      totalLinkedProducts,
+      offset,
+      limit,
+      hasMore: false,
+      scannedProducts,
+      affectedProducts,
+      untouchedHealthyProducts,
+      unreadableProducts,
+      unmatchedProducts,
+      skippedConflictedVariants,
+      changes: appliedPlannedChanges,
+      repairedCount,
+      failedCount,
+      skippedCount,
+      selectedCheckTypes,
+      issueCounts,
+      results: applyResults,
+      message:
+        failedCount === 0 && repairedCount > 0
+          ? `${repairedCount} kayıt yerinde güncellendi ve T-Soft'tan geri okuma ile doğrulandı.`
+          : repairedCount === 0 && failedCount > 0
+            ? `${failedCount} kayıt güncellenemedi veya önizleme sonrası değiştiği için atlandı.`
+            : `${repairedCount} kayıt doğrulandı, ${failedCount} kayıt güncellenemedi${skippedCount > 0 ? ` (${skippedCount} atlandı)` : ""}.`,
+    };
+    return c.json({ ok: true, data: applyResponse });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Varyant onarım işlemi başarısız.";
+    return c.json({ ok: false, error: { code: "TSOFT_REPAIR_FAILED", message: msg, retryable: true } }, 502);
+  }
+});
+
+/**
+ * Preview & user-approved bulk repair for existing variants whose T-Soft `salePriceDiscount` is strictly
+ * greater than their VAT-excluded normal price (e.g. VAT-inclusive price leaked into `salePriceDiscount`).
+ * Never deletes/recreates products or variants, never touches healthy products, valid manual campaigns,
+ * stock, images, categories, SEO, color, size, barcode, or SKU.
+ */
+storefrontRoutes.post("/:id/repair-invalid-discounts", async (c) => {
+  if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
+    return c.json({ ok: false, error: { code: "CONFIG_ERROR", message: "DB veya anahtar eksik.", retryable: false } }, 503);
+  }
+  const tenantId = c.get("tenantId");
+  const storefrontId = c.req.param("id");
+  const body = await c.req
+    .json<{
+      readonly connectionId?: string;
+      readonly mode?: "preview" | "apply";
+      readonly groupKey?: string;
+      readonly offset?: number;
+      readonly limit?: number;
+      readonly approvedChanges?: ReadonlyArray<{
+        readonly externalProductId: string;
+        readonly variantId: string;
+        readonly barcode: string;
+        readonly oldSalePrice: number;
+        readonly oldSalePriceDiscount: number;
+        readonly newSalePrice: number;
+        readonly newSalePriceDiscount: number;
+      }>;
+    }>()
+    .catch(() => null);
+  const connectionId = body?.connectionId?.trim() ?? "";
+  const mode = body?.mode === "apply" ? "apply" : "preview";
+  if (!connectionId) {
+    return c.json({ ok: false, error: { code: "VALIDATION_ERROR", message: "connectionId zorunludur.", retryable: false } }, 400);
+  }
+
+  const sfRow = await c.env.DB.prepare(
+    `SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`,
+  )
+    .bind(tenantId, storefrontId)
+    .first<StorefrontDbRow>();
+  if (!sfRow) {
+    return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Mağaza bağlantısı bulunamadı.", retryable: false } }, 404);
+  }
+  if (sfRow.erp_connection_id !== connectionId) {
+    return c.json(
+      { ok: false, error: { code: "CONNECTION_MISMATCH", message: "Mağaza bağlantısı seçili ERP bağlantısıyla eşleşmiyor.", retryable: false } },
+      400,
+    );
+  }
+
+  const approvedByKey = new Map<string, NonNullable<NonNullable<typeof body>["approvedChanges"]>[number]>();
+  if (mode === "apply") {
+    const rawApproved = Array.isArray(body?.approvedChanges) ? body.approvedChanges : [];
+    if (rawApproved.length === 0) {
+      return c.json(
+        { ok: false, error: { code: "VALIDATION_ERROR", message: "Uygulama için önizlemeden onaylanmış en az bir varyant seçilmelidir.", retryable: false } },
+        400,
+      );
+    }
+    for (const snap of rawApproved) {
+      const extId = String(snap?.externalProductId ?? "").trim();
+      const varId = String(snap?.variantId ?? "").trim();
+      if (extId && varId) approvedByKey.set(`${extId}::${varId}`, snap);
+    }
+    if (approvedByKey.size === 0) {
+      return c.json(
+        { ok: false, error: { code: "VALIDATION_ERROR", message: "Geçerli onay kaydı bulunamadı.", retryable: false } },
+        400,
+      );
+    }
+  }
+
+  const singleGroupKey = body?.groupKey?.trim() ?? "";
+  const offset = Math.max(0, Math.floor(Number(body?.offset ?? 0) || 0));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(body?.limit ?? 60) || 60)));
+
+  interface DiscountLinkedModelRow {
+    readonly group_key: string;
+    readonly product_code: string;
+    readonly color_code: string;
+    readonly custom_title: string;
+    readonly external_product_id: string;
+  }
+
+  const activeStorefrontsRes = await c.env.DB.prepare(
+    `SELECT COUNT(*) AS cnt FROM storefront_connections WHERE tenant_id = ? AND erp_connection_id = ? AND is_enabled = 1`,
+  )
+    .bind(tenantId, connectionId)
+    .first<{ cnt: number }>();
+  const allowCatalogFallback = Number(activeStorefrontsRes?.cnt ?? 0) <= 1;
+
+  let targetModels: DiscountLinkedModelRow[] = [];
+  let totalLinkedProducts = 0;
+
+  if (singleGroupKey) {
+    const singleRow = allowCatalogFallback
+      ? await c.env.DB.prepare(
+          `SELECT cm.group_key, cm.product_code, cm.color_code, cm.custom_title,
+                  COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) AS external_product_id
+           FROM catalog_models cm
+           LEFT JOIN storefront_product_links spl
+             ON spl.tenant_id = cm.tenant_id AND spl.connection_id = cm.connection_id
+            AND spl.storefront_id = ? AND spl.group_key = cm.group_key
+           WHERE cm.tenant_id = ? AND cm.connection_id = ? AND cm.group_key = ?
+           LIMIT 1`,
+        )
+          .bind(sfRow.id, tenantId, connectionId, singleGroupKey)
+          .first<DiscountLinkedModelRow>()
+      : await c.env.DB.prepare(
+          `SELECT spl.group_key, COALESCE(cm.product_code, '') AS product_code, COALESCE(cm.color_code, '') AS color_code,
+                  COALESCE(cm.custom_title, '') AS custom_title, spl.external_product_id
+           FROM storefront_product_links spl
+           LEFT JOIN catalog_models cm
+             ON cm.tenant_id = spl.tenant_id AND cm.connection_id = spl.connection_id AND cm.group_key = spl.group_key
+           WHERE spl.tenant_id = ? AND spl.connection_id = ? AND spl.storefront_id = ? AND spl.group_key = ?
+           LIMIT 1`,
+        )
+          .bind(tenantId, connectionId, sfRow.id, singleGroupKey)
+          .first<DiscountLinkedModelRow>();
+    if (singleRow?.external_product_id?.trim()) {
+      targetModels = [singleRow];
+      totalLinkedProducts = 1;
+    }
+  } else {
+    const countRow = allowCatalogFallback
+      ? await c.env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM catalog_models cm
+           LEFT JOIN storefront_product_links spl
+             ON spl.tenant_id = cm.tenant_id AND spl.connection_id = cm.connection_id
+            AND spl.storefront_id = ? AND spl.group_key = cm.group_key
+           WHERE cm.tenant_id = ? AND cm.connection_id = ?
+             AND COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) IS NOT NULL
+             AND COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) != ''`,
+        )
+          .bind(sfRow.id, tenantId, connectionId)
+          .first<{ cnt: number }>()
+      : await c.env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM storefront_product_links
+           WHERE tenant_id = ? AND connection_id = ? AND storefront_id = ?
+             AND external_product_id IS NOT NULL AND external_product_id != ''`,
+        )
+          .bind(tenantId, connectionId, sfRow.id)
+          .first<{ cnt: number }>();
+    totalLinkedProducts = Number(countRow?.cnt ?? 0);
+    const rows = allowCatalogFallback
+      ? await c.env.DB.prepare(
+          `SELECT cm.group_key, cm.product_code, cm.color_code, cm.custom_title,
+                  COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) AS external_product_id
+           FROM catalog_models cm
+           LEFT JOIN storefront_product_links spl
+             ON spl.tenant_id = cm.tenant_id AND spl.connection_id = cm.connection_id
+            AND spl.storefront_id = ? AND spl.group_key = cm.group_key
+           WHERE cm.tenant_id = ? AND cm.connection_id = ?
+             AND COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) IS NOT NULL
+             AND COALESCE(NULLIF(spl.external_product_id, ''), cm.external_product_id) != ''
+           ORDER BY cm.updated_at DESC, cm.group_key ASC
+           LIMIT ? OFFSET ?`,
+        )
+          .bind(sfRow.id, tenantId, connectionId, limit, offset)
+          .all<DiscountLinkedModelRow>()
+      : await c.env.DB.prepare(
+          `SELECT spl.group_key, COALESCE(cm.product_code, '') AS product_code, COALESCE(cm.color_code, '') AS color_code,
+                  COALESCE(cm.custom_title, '') AS custom_title, spl.external_product_id
+           FROM storefront_product_links spl
+           LEFT JOIN catalog_models cm
+             ON cm.tenant_id = spl.tenant_id AND cm.connection_id = spl.connection_id AND cm.group_key = spl.group_key
+           WHERE spl.tenant_id = ? AND spl.connection_id = ? AND spl.storefront_id = ?
+             AND spl.external_product_id IS NOT NULL AND spl.external_product_id != ''
+           ORDER BY spl.updated_at DESC, spl.group_key ASC
+           LIMIT ? OFFSET ?`,
+        )
+          .bind(tenantId, connectionId, sfRow.id, limit, offset)
+          .all<DiscountLinkedModelRow>();
+    targetModels = rows.results;
+  }
+
+  try {
+    const token = await getValidStorefrontToken(c.env.DB, c.env.ENCRYPTION_KEY, sfRow);
+    const allChanges: PlannedInvalidVariantDiscountRepair[] = [];
+    const plannedByProduct = new Map<string, { readonly model: DiscountLinkedModelRow; readonly changes: PlannedInvalidVariantDiscountRepair[] }>();
+
+    let scannedProducts = 0;
+    let affectedProducts = 0;
+    let untouchedHealthyProducts = 0;
+    let unreadableProducts = 0;
+    let unmatchedProducts = 0;
+    let skippedConflictedVariants = 0;
+
+    for (const model of targetModels) {
+      const extId = model.external_product_id.trim();
+      if (!extId) continue;
+      scannedProducts += 1;
+
+      const erpSkus = await queryModelErpSkus(
+        c.env.DB,
+        tenantId,
+        connectionId,
+        model.group_key,
+        model.product_code,
+        model.color_code,
+      );
+      if (erpSkus.length === 0) {
+        unmatchedProducts += 1;
+        continue;
+      }
+
+      let liveVariants: Awaited<ReturnType<typeof tsoftFetchVariantsByProductId>>;
+      try {
+        liveVariants = await tsoftFetchVariantsByProductId(sfRow.store_domain, sfRow.api_version, token, extId);
+      } catch {
+        unreadableProducts += 1;
+        continue;
+      }
+      if (liveVariants.length === 0) {
+        unmatchedProducts += 1;
+        continue;
+      }
+
+      const displayProductName = model.custom_title.trim() || erpSkus[0]?.product_name?.trim() || model.product_code;
+      const plan = planInvalidVariantDiscountRepairs({
+        storefrontId: sfRow.id,
+        groupKey: model.group_key,
+        productCode: model.product_code || model.group_key.split("::")[0] || "",
+        productName: displayProductName,
+        externalProductId: extId,
+        liveVariants,
+        erpSkus,
+      });
+
+      skippedConflictedVariants += plan.skippedConflictedVariants;
+      if (plan.matchedUniqueVariants === 0) {
+        unmatchedProducts += 1;
+        continue;
+      }
+      if (plan.changes.length === 0) {
+        untouchedHealthyProducts += 1;
+        continue;
+      }
+
+      affectedProducts += 1;
+      for (const ch of plan.changes) allChanges.push(ch);
+      plannedByProduct.set(extId, { model, changes: [...plan.changes] });
+    }
+
+    const hasMore = !singleGroupKey && offset + targetModels.length < totalLinkedProducts;
+    if (mode === "preview") {
+      return c.json({
+        ok: true,
+        data: {
+          mode: "preview",
+          totalLinkedProducts,
+          offset,
+          limit,
+          hasMore,
+          scannedProducts,
+          affectedProducts,
+          untouchedHealthyProducts,
+          unreadableProducts,
+          unmatchedProducts,
+          skippedConflictedVariants,
+          changes: allChanges,
+          repairedCount: 0,
+          failedCount: 0,
+          results: [],
+          message: `${scannedProducts} ürün tarandı · ${allChanges.length > 0 ? `${affectedProducts} üründe ${allChanges.length} hatalı indirimli varyant bulundu` : "hatalı indirimli varyant bulunmadı"} · ${untouchedHealthyProducts} sağlıklı`,
+        },
+      });
+    }
+
+    // mode === "apply": enforce drift guard against preview snapshot, PATCH price-only, verify via read-back
+    let repairedCount = 0;
+    let failedCount = 0;
+    const results: Array<{
+      readonly variantId: string;
+      readonly externalProductId: string;
+      readonly barcode: string;
+      readonly productCode: string;
+      readonly verified: boolean;
+      readonly error?: string;
+    }> = [];
+    const matchedApprovedKeys = new Set<string>();
+    const appliedChanges: PlannedInvalidVariantDiscountRepair[] = [];
+
+    for (const [extId, entry] of plannedByProduct.entries()) {
+      const toPatch: PlannedInvalidVariantDiscountRepair[] = [];
+      for (const ch of entry.changes) {
+        const key = `${extId}::${ch.variantId}`;
+        const snap = approvedByKey.get(key);
+        if (!snap) continue;
+        matchedApprovedKeys.add(key);
+        const drifted =
+          snap.barcode.trim().toUpperCase() !== ch.barcode.trim().toUpperCase() ||
+          pricesDifferAt4Decimals(snap.oldSalePrice, ch.oldSalePrice) ||
+          pricesDifferAt4Decimals(snap.oldSalePriceDiscount, ch.oldSalePriceDiscount) ||
+          pricesDifferAt4Decimals(snap.newSalePrice, ch.newSalePrice) ||
+          pricesDifferAt4Decimals(snap.newSalePriceDiscount, ch.newSalePriceDiscount);
+        if (drifted) {
+          failedCount += 1;
+          results.push({
+            variantId: ch.variantId,
+            externalProductId: extId,
+            barcode: ch.barcode,
+            productCode: ch.productCode,
+            verified: false,
+            error: "Önizleme sonrası fiyat verisi değiştiği için güncelleme engellendi.",
+          });
+          continue;
+        }
+        toPatch.push(ch);
+      }
+      if (toPatch.length === 0) continue;
+
+      const patchedForProduct: PlannedInvalidVariantDiscountRepair[] = [];
+      for (const ch of toPatch) {
+        const attrs: Record<string, unknown> = {};
+        if (pricesDifferAt4Decimals(ch.oldSalePrice, ch.newSalePrice)) {
+          attrs.salePrice = ch.newSalePrice;
+        }
+        if (pricesDifferAt4Decimals(ch.oldSalePriceDiscount, ch.newSalePriceDiscount)) {
+          attrs.salePriceDiscount = ch.newSalePriceDiscount;
+        }
+        if (Object.keys(attrs).length === 0) continue;
+        try {
+          await tsoftPatchVariant(sfRow.store_domain, sfRow.api_version, token, ch.variantId, attrs);
+          patchedForProduct.push(ch);
+        } catch (patchErr) {
+          failedCount += 1;
+          results.push({
+            variantId: ch.variantId,
+            externalProductId: extId,
+            barcode: ch.barcode,
+            productCode: ch.productCode,
+            verified: false,
+            error: patchErr instanceof Error ? patchErr.message : "Varyant fiyat güncelleme hatası",
+          });
+        }
+      }
+
+      if (patchedForProduct.length > 0) {
+        let freshVariants: readonly Awaited<ReturnType<typeof tsoftFetchVariantsByProductId>>[number][] | null = null;
+        try {
+          freshVariants = await tsoftFetchVariantsByProductId(sfRow.store_domain, sfRow.api_version, token, extId);
+        } catch (readErr) {
+          for (const ch of patchedForProduct) {
+            failedCount += 1;
+            results.push({
+              variantId: ch.variantId,
+              externalProductId: extId,
+              barcode: ch.barcode,
+              productCode: ch.productCode,
+              verified: false,
+              error: `Güncelleme sonrası T-Soft doğrulama okuması başarısız: ${readErr instanceof Error ? readErr.message : "Servis hatası"}`,
+            });
+          }
+          continue;
+        }
+        const freshById = new Map(freshVariants.map((fv) => [fv.id, fv]));
+        for (const ch of patchedForProduct) {
+          const fv = freshById.get(ch.variantId);
+          const priceOk = fv !== undefined && !pricesDifferAt4Decimals(fv.salePrice, ch.newSalePrice);
+          const discOk = fv !== undefined && !pricesDifferAt4Decimals(fv.salePriceDiscount, ch.newSalePriceDiscount);
+          if (fv && priceOk && discOk) {
+            repairedCount += 1;
+            appliedChanges.push(ch);
+            await upsertPersistentSubproductAddState(c.env.DB, {
+              tenantId,
+              connectionId,
+              storefrontId: sfRow.id,
+              externalProductId: extId,
+              barcode: ch.barcode,
+              status: "confirmed",
+              confirmedStock: fv.stock,
+              confirmedListTl: ch.newSalePrice,
+              confirmedSaleTl: ch.isRealDiscount ? ch.newSalePriceDiscount : null,
+            }).catch(() => null);
+            results.push({
+              variantId: ch.variantId,
+              externalProductId: extId,
+              barcode: ch.barcode,
+              productCode: ch.productCode,
+              verified: true,
+            });
+          } else {
+            failedCount += 1;
+            results.push({
+              variantId: ch.variantId,
+              externalProductId: extId,
+              barcode: ch.barcode,
+              productCode: ch.productCode,
+              verified: false,
+              error: `Geri okuma doğrulaması başarısız (okunan ${fv?.salePrice ?? "?"}/${fv?.salePriceDiscount ?? "?"}, beklenen ${ch.newSalePrice}/${ch.newSalePriceDiscount}).`,
+            });
+          }
+        }
+      }
+    }
+
+    for (const [key, snap] of approvedByKey.entries()) {
+      if (matchedApprovedKeys.has(key)) continue;
+      failedCount += 1;
+      results.push({
+        variantId: snap.variantId,
+        externalProductId: snap.externalProductId,
+        barcode: snap.barcode,
+        productCode: "",
+        verified: false,
+        error: "Onaylanan varyant güncel taramada bulunamadı veya canlı/ERP verisi önizlemeden sonra değişmiş (güncelleme engellendi).",
+      });
+    }
+
+    return c.json({
+      ok: true,
+      data: {
+        mode: "apply",
+        totalLinkedProducts,
+        offset,
+        limit,
+        hasMore: false,
+        scannedProducts,
+        affectedProducts,
+        untouchedHealthyProducts,
+        unreadableProducts,
+        unmatchedProducts,
+        skippedConflictedVariants,
+        changes: appliedChanges,
+        repairedCount,
+        failedCount,
+        results,
+        message:
+          failedCount === 0 && repairedCount > 0
+            ? `${repairedCount} varyantın hatalı indirimli fiyatı düzeltildi ve doğrulandı.`
+            : `${repairedCount} varyant doğrulandı, ${failedCount} varyant güncellenemedi/engellendi.`,
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Hatalı indirimli fiyat onarımı başarısız.";
+    return c.json({ ok: false, error: { code: "TSOFT_DISCOUNT_REPAIR_FAILED", message: msg, retryable: true } }, 502);
+  }
 });

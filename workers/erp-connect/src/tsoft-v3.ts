@@ -7,6 +7,7 @@ import type {
   StorefrontFilterOption,
   StorefrontRelatedProduct,
 } from "@omni-commerce/shared-contracts";
+import { evaluatePricePair } from "./pricing-policy";
 
 export interface TsoftTokenResult {
   readonly accessToken: string;
@@ -35,6 +36,7 @@ export interface TsoftProductRecord {
   readonly relatedProductIds: readonly string[];
   readonly price: number;
   readonly discountPrice: number;
+  readonly showWithDiscount: boolean | null;
   readonly stock: number;
 }
 
@@ -641,6 +643,13 @@ function parseProductItem(
     relatedProductIds: rawRelated,
     price: Number(attrs.price ?? 0) || 0,
     discountPrice: Number(attrs.discountPrice ?? 0) || 0,
+    showWithDiscount:
+      attrs.showWithDiscount === undefined || attrs.showWithDiscount === null
+        ? null
+        : attrs.showWithDiscount === true ||
+          attrs.showWithDiscount === 1 ||
+          attrs.showWithDiscount === "1" ||
+          attrs.showWithDiscount === "true",
     stock: Number(attrs.stock ?? 0) || 0,
   };
 }
@@ -1912,6 +1921,180 @@ export async function tsoftPatchProduct(
   }
 }
 
+export interface TsoftPatchProductDiscountResult {
+  readonly priceSaved: boolean;
+  readonly showWithDiscountSaved: boolean;
+  readonly showWithDiscountError: string | null;
+}
+
+/**
+ * Patches parent product attributes, isolating `showWithDiscount` (which requires `write_products` scope)
+ * from `price`/`discountPrice`/`stock` if a combined PATCH fails with 403/422.
+ */
+export async function tsoftPatchProductWithDiscountFallback(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  productId: string,
+  baseAttributes: Record<string, unknown>,
+  showWithDiscount: boolean | undefined,
+): Promise<TsoftPatchProductDiscountResult> {
+  const hasBase = Object.keys(baseAttributes).length > 0;
+  if (showWithDiscount === undefined) {
+    if (hasBase) {
+      await tsoftPatchProduct(storeDomain, apiVersion, accessToken, productId, baseAttributes);
+    }
+    return { priceSaved: hasBase, showWithDiscountSaved: true, showWithDiscountError: null };
+  }
+
+  const combined = { ...baseAttributes, showWithDiscount };
+  try {
+    await tsoftPatchProduct(storeDomain, apiVersion, accessToken, productId, combined);
+    return { priceSaved: hasBase, showWithDiscountSaved: true, showWithDiscountError: null };
+  } catch (combinedErr) {
+    const msg = combinedErr instanceof Error ? combinedErr.message : String(combinedErr);
+    const isScopeOrFieldErr = /403|422|showWithDiscount|write_products|scope/i.test(msg);
+    if (!hasBase || !isScopeOrFieldErr) {
+      if (!hasBase) {
+        return { priceSaved: false, showWithDiscountSaved: false, showWithDiscountError: msg };
+      }
+      throw combinedErr;
+    }
+    // Save base price/stock fields without showWithDiscount first so pricing is never lost
+    await tsoftPatchProduct(storeDomain, apiVersion, accessToken, productId, baseAttributes);
+    // Retry showWithDiscount alone to capture exact error cleanly
+    try {
+      await tsoftPatchProduct(storeDomain, apiVersion, accessToken, productId, { showWithDiscount });
+      return { priceSaved: true, showWithDiscountSaved: true, showWithDiscountError: null };
+    } catch (flagErr) {
+      return {
+        priceSaved: true,
+        showWithDiscountSaved: false,
+        showWithDiscountError: flagErr instanceof Error ? flagErr.message : String(flagErr),
+      };
+    }
+  }
+}
+
+export interface TsoftBatchPriceRowResult {
+  readonly index: number;
+  readonly status: "updated" | "failed";
+  readonly id: string;
+  readonly errorDetail: string | null;
+}
+
+export interface TsoftBatchPriceResponse {
+  readonly updated: number;
+  readonly failed: number;
+  readonly results: readonly TsoftBatchPriceRowResult[];
+}
+
+function parseBatchPriceMeta(json: Record<string, unknown>): TsoftBatchPriceResponse {
+  const meta = (json.meta ?? {}) as {
+    updated?: number;
+    failed?: number;
+    results?: Array<{
+      index?: number;
+      status?: string;
+      id?: string | number;
+      errors?: Array<{ status?: string; detail?: string; title?: string }>;
+    }>;
+  };
+  const rawResults = Array.isArray(meta.results) ? meta.results : [];
+  const results: TsoftBatchPriceRowResult[] = rawResults.map((r, i) => {
+    const isOk = String(r.status ?? "").toLowerCase() === "updated";
+    const firstErr = Array.isArray(r.errors) && r.errors.length > 0 ? r.errors[0] : null;
+    const errorDetail = isOk
+      ? null
+      : String(firstErr?.detail ?? firstErr?.title ?? "Batch fiyat satırı başarısız").trim();
+    return {
+      index: typeof r.index === "number" ? r.index : i,
+      status: isOk ? "updated" : "failed",
+      id: r.id !== undefined && r.id !== null ? String(r.id) : "",
+      errorDetail,
+    };
+  });
+  const updated = results.length > 0
+    ? results.filter((r) => r.status === "updated").length
+    : Number(meta.updated ?? 0);
+  const failed = results.length > 0
+    ? results.filter((r) => r.status === "failed").length
+    : Number(meta.failed ?? 0);
+  return { updated, failed, results };
+}
+
+export async function tsoftBatchUpdateProductPrices(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  products: ReadonlyArray<{
+    readonly id: string | number;
+    readonly price?: number;
+    readonly discountPrice?: number;
+    readonly showWithDiscount?: boolean;
+  }>,
+): Promise<TsoftBatchPriceResponse> {
+  if (products.length === 0) return { updated: 0, failed: 0, results: [] };
+  const baseUrl = buildBaseUrl(storeDomain, apiVersion);
+  const res = await fetch(`${baseUrl}/catalog/products/-actions/batch-prices`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: "application/vnd.api+json",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      products: products.map((p) => ({
+        id: Number(p.id),
+        ...(p.price !== undefined ? { price: p.price } : {}),
+        ...(p.discountPrice !== undefined ? { discountPrice: p.discountPrice } : {}),
+        ...(p.showWithDiscount !== undefined ? { showWithDiscount: p.showWithDiscount } : {}),
+      })),
+    }),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`T-Soft toplu ürün fiyat güncelleme hatası (${extractJsonApiError(res.status, text)})`);
+  }
+  const json = (text ? JSON.parse(text) : {}) as Record<string, unknown>;
+  return parseBatchPriceMeta(json);
+}
+
+export async function tsoftBatchUpdateVariantPrices(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  variants: ReadonlyArray<{
+    readonly id: string | number;
+    readonly salePrice?: number;
+    readonly salePriceDiscount?: number;
+  }>,
+): Promise<TsoftBatchPriceResponse> {
+  if (variants.length === 0) return { updated: 0, failed: 0, results: [] };
+  const baseUrl = buildBaseUrl(storeDomain, apiVersion);
+  const res = await fetch(`${baseUrl}/catalog/variants/-actions/batch-prices`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: "application/vnd.api+json",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      variants: variants.map((v) => ({
+        id: Number(v.id),
+        ...(v.salePrice !== undefined ? { salePrice: v.salePrice } : {}),
+        ...(v.salePriceDiscount !== undefined ? { salePriceDiscount: v.salePriceDiscount } : {}),
+      })),
+    }),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`T-Soft toplu varyant fiyat güncelleme hatası (${extractJsonApiError(res.status, text)})`);
+  }
+  const json = (text ? JSON.parse(text) : {}) as Record<string, unknown>;
+  return parseBatchPriceMeta(json);
+}
+
 export async function tsoftBatchProductAction(
   storeDomain: string,
   apiVersion: string,
@@ -1946,6 +2129,10 @@ export interface TsoftVariantRecord {
   readonly sku: string;
   readonly variantCode: string;
   readonly code: string;
+  readonly typeId1?: number;
+  readonly typeId2?: number;
+  readonly typeName1?: string;
+  readonly typeName2?: string;
   readonly stock: number;
   readonly salePrice: number | null;
   readonly salePriceDiscount: number | null;
@@ -2110,6 +2297,10 @@ function parseVariantItem(item: Record<string, unknown>): TsoftVariantRecord | n
   const sku = String(attrs.sku ?? attrs.subProductCode ?? "").trim();
   const variantCode = String(attrs.variantCode ?? attrs.wsSubProductCode ?? "").trim();
   const code = String(attrs.code ?? sku ?? variantCode ?? "").trim();
+  const typeId1Raw = Number(attrs.typeId1 ?? 0);
+  const typeId2Raw = Number(attrs.typeId2 ?? 0);
+  const typeName1 = String(attrs.typeName1 ?? "").trim();
+  const typeName2 = String(attrs.typeName2 ?? "").trim();
   const stockRaw = Number(attrs.stock ?? 0);
   const salePriceRaw = attrs.salePrice !== undefined && attrs.salePrice !== null ? Number(attrs.salePrice) : NaN;
   const salePriceDiscountRaw =
@@ -2121,6 +2312,10 @@ function parseVariantItem(item: Record<string, unknown>): TsoftVariantRecord | n
     sku,
     variantCode,
     code,
+    ...(Number.isFinite(typeId1Raw) && typeId1Raw > 0 ? { typeId1: typeId1Raw } : {}),
+    ...(Number.isFinite(typeId2Raw) && typeId2Raw > 0 ? { typeId2: typeId2Raw } : {}),
+    ...(typeName1 ? { typeName1 } : {}),
+    ...(typeName2 ? { typeName2 } : {}),
     stock: Number.isFinite(stockRaw) ? stockRaw : 0,
     salePrice: Number.isFinite(salePriceRaw) ? salePriceRaw : null,
     salePriceDiscount: Number.isFinite(salePriceDiscountRaw) ? salePriceDiscountRaw : null,
@@ -2256,4 +2451,1491 @@ export async function tsoftPatchVariant(
   if (!res.ok) {
     throw new Error(`T-Soft varyant güncelleme hatası (${extractJsonApiError(res.status, text)})`);
   }
+}
+
+export interface TsoftV3VariantInput {
+  readonly barcode: string;
+  readonly sizeLabel: string;
+  readonly sizeCode?: string;
+  readonly stock: number;
+  readonly listPrice: number;
+  readonly salePrice: number;
+}
+
+export interface TsoftV3CreateVariantsResult {
+  readonly ok: boolean;
+  readonly createdCount: number;
+  readonly createdBarcodes: readonly string[];
+  readonly failedCount: number;
+  readonly postAttempted?: boolean;
+  readonly postAttemptedBarcodes?: readonly string[];
+  readonly errorMsg?: string;
+}
+
+interface TsoftV3VariantOption {
+  readonly id: number;
+  readonly groupId: number;
+  readonly name: string;
+}
+
+interface TsoftV3VariantCatalogCacheEntry {
+  readonly colorGroupId: number;
+  readonly sizeGroupId: number;
+  readonly optionsByGroup: Map<number, TsoftV3VariantOption[]>;
+  readonly expiresAtMs: number;
+}
+
+const tsoftV3VariantCatalogCache = new Map<string, TsoftV3VariantCatalogCacheEntry>();
+
+function normalizeVariantLabelExact(raw: string): string {
+  return raw.trim().replace(/\s+/g, " ");
+}
+
+function normalizeVariantLabelTrLower(raw: string): string {
+  return normalizeVariantLabelExact(raw).toLocaleLowerCase("tr");
+}
+
+function normalizeVariantLabelAsciiFold(raw: string): string {
+  return normalizeVariantLabelTrLower(raw)
+    .replace(/[ıİ]/g, "i")
+    .replace(/ğ/g, "g")
+    .replace(/ü/g, "u")
+    .replace(/ş/g, "s")
+    .replace(/ö/g, "o")
+    .replace(/ç/g, "c")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+}
+
+function normalizeSizeLabelHalf(raw: string): string {
+  return normalizeVariantLabelAsciiFold(raw)
+    .replace(/\s*1\/2\b/g, ".5")
+    .replace(/½/g, ".5")
+    .replace(/,/g, ".")
+    .replace(/\s+/g, "");
+}
+
+function buildUniqueVariantSubCode(
+  mainCode: string,
+  rawSizeSuffix: string,
+  usedSubCodes: Set<string>,
+): string {
+  const MAX_LEN = 30;
+  const cleanMain = mainCode.trim();
+  const cleanSuffix = (rawSizeSuffix.trim() || "STD").replace(/\s+/g, "");
+  const boundedSuffix = cleanSuffix.length > 10 ? cleanSuffix.slice(-10) : cleanSuffix;
+
+  // Preserve trailing -COLOR suffix inside mainCode when trimming to 30 chars
+  const lastDash = cleanMain.lastIndexOf("-");
+  const hasTrailingColor =
+    lastDash > 0 &&
+    lastDash < cleanMain.length - 1 &&
+    cleanMain.length - lastDash - 1 <= 12;
+  const basePart = hasTrailingColor ? cleanMain.slice(0, lastDash) : cleanMain;
+  const colorPart = hasTrailingColor ? cleanMain.slice(lastDash) : "";
+
+  const baseTail = `${colorPart}-${boundedSuffix}`;
+  const basePrefixMax = Math.max(1, MAX_LEN - baseTail.length);
+  let candidate = `${basePart.slice(0, basePrefixMax)}${baseTail}`.slice(0, MAX_LEN);
+  let attempt = 1;
+  while (usedSubCodes.has(candidate.toUpperCase())) {
+    attempt += 1;
+    const disambigTail = `${colorPart}-${boundedSuffix}-${attempt}`;
+    const prefixMax = Math.max(1, MAX_LEN - disambigTail.length);
+    candidate = `${basePart.slice(0, prefixMax)}${disambigTail}`.slice(0, MAX_LEN);
+  }
+  usedSubCodes.add(candidate.toUpperCase());
+  return candidate;
+}
+
+export function buildCanonicalMainProductCode(productCode: string, colorCode: string): string {
+  const pc = productCode.trim();
+  const colorPart = colorCode.trim();
+  if (!pc) return "";
+  return (
+    colorPart &&
+    colorPart.toUpperCase() !== "STD" &&
+    !pc.toUpperCase().endsWith(`-${colorPart.toUpperCase()}`)
+      ? `${pc.slice(0, Math.max(1, 30 - colorPart.length - 1))}-${colorPart}`
+      : pc
+  ).slice(0, 30);
+}
+
+export interface VariantSkuBackfillCheckResult {
+  readonly ok: boolean;
+  readonly expectedCode: string;
+  readonly reason?: string;
+}
+
+/**
+ * Validates that a live T-Soft variantCode matches the canonical ERP code-generation rule
+ * (main product + color + ERP size code/label, respecting 30-char truncation) before copying
+ * it into an empty Alt Ürün Kodu (sku) field. Never accepts wrong-size or wrong-product codes.
+ */
+export function verifyVariantCodeForSkuBackfill(params: {
+  readonly candidateVariantCode: string;
+  readonly barcode: string;
+  readonly mainProductCode?: string;
+  readonly productCode?: string;
+  readonly colorCode?: string;
+  readonly sizeCode?: string;
+  readonly sizeName?: string;
+}): VariantSkuBackfillCheckResult {
+  const candidate = params.candidateVariantCode.trim();
+  const bcUpper = params.barcode.trim().toUpperCase();
+  if (!candidate || (bcUpper && candidate.toUpperCase() === bcUpper)) {
+    return {
+      ok: false,
+      expectedCode: "",
+      reason: "Webservis Kodu boş veya barkod ile aynı olduğu için Alt Ürün Kodu (sku) doldurulmadı.",
+    };
+  }
+  const sizeSuffix = (params.sizeCode ?? "").trim() || (params.sizeName ?? "").trim();
+  if (!sizeSuffix) {
+    return {
+      ok: false,
+      expectedCode: "",
+      reason: "ERP beden kodu/adı eksik olduğu için Webservis Kodu doğrulanamadı.",
+    };
+  }
+  const erpMain = buildCanonicalMainProductCode(params.productCode ?? "", params.colorCode ?? "");
+  const liveMain = (params.mainProductCode ?? "").trim();
+  const canonicalMain = erpMain || liveMain;
+  if (!canonicalMain) {
+    return {
+      ok: false,
+      expectedCode: "",
+      reason: "Ana ürün kodu eksik olduğu için Webservis Kodu doğrulanamadı.",
+    };
+  }
+  if (erpMain && liveMain && erpMain.toUpperCase() !== liveMain.toUpperCase()) {
+    const expectedFromErp = buildUniqueVariantSubCode(erpMain, sizeSuffix, new Set());
+    return {
+      ok: false,
+      expectedCode: expectedFromErp,
+      reason: `Ana ürün kodu uyuşmazlığı: T-Soft="${liveMain}", ERP beklenen="${erpMain}".`,
+    };
+  }
+  const expectedCode = buildUniqueVariantSubCode(canonicalMain, sizeSuffix, new Set());
+  if (candidate.toUpperCase() !== expectedCode.toUpperCase()) {
+    return {
+      ok: false,
+      expectedCode,
+      reason: `Webservis Kodu beklenen ERP koduyla uyuşmuyor (mevcut="${candidate}", beklenen="${expectedCode}").`,
+    };
+  }
+  return { ok: true, expectedCode };
+}
+
+async function fetchTsoftV3VariantCatalog(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  forceRefresh = false,
+): Promise<TsoftV3VariantCatalogCacheEntry> {
+  const cacheKey = `${storeDomain.trim().toLowerCase()}::${apiVersion.trim()}`;
+  if (!forceRefresh) {
+    const cached = tsoftV3VariantCatalogCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > Date.now()) {
+      return cached;
+    }
+  }
+
+  let colorGroupId = 0;
+  let sizeGroupId = 0;
+  let grpPage = 1;
+  let grpLastPage = 1;
+  while (grpPage <= grpLastPage && grpPage <= 5) {
+    const grpJson = await tsoftGetJson(
+      storeDomain,
+      apiVersion,
+      accessToken,
+      `/catalog/variant-groups?page[size]=100&page[number]=${grpPage}`,
+    );
+    const items = Array.isArray(grpJson.data) ? (grpJson.data as Array<Record<string, unknown>>) : [];
+    const meta = (grpJson.meta ?? {}) as { page?: { lastPage?: number } };
+    grpLastPage = Math.max(1, Number(meta.page?.lastPage ?? 1));
+    for (const item of items) {
+      const gid = Number(item.id ?? 0);
+      if (!Number.isFinite(gid) || gid <= 0) continue;
+      const attrs = (item.attributes ?? {}) as Record<string, unknown>;
+      const gName = normalizeVariantLabelTrLower(String(attrs.groupName ?? attrs.name ?? attrs.title ?? ""));
+      if (colorGroupId === 0 && /(?:renk|color|colour)/.test(gName)) {
+        colorGroupId = gid;
+      } else if (sizeGroupId === 0 && /(?:beden|numara|size|ölçü|olcu)/.test(gName)) {
+        sizeGroupId = gid;
+      }
+    }
+    if (items.length === 0) break;
+    grpPage += 1;
+  }
+
+  const optionsByGroup = new Map<number, TsoftV3VariantOption[]>();
+  let optPage = 1;
+  let optLastPage = 1;
+  while (optPage <= optLastPage && optPage <= 50) {
+    const optJson = await tsoftGetJson(
+      storeDomain,
+      apiVersion,
+      accessToken,
+      `/catalog/variant-group-options?page[size]=100&page[number]=${optPage}`,
+    );
+    const items = Array.isArray(optJson.data) ? (optJson.data as Array<Record<string, unknown>>) : [];
+    const meta = (optJson.meta ?? {}) as { page?: { lastPage?: number } };
+    optLastPage = Math.max(1, Number(meta.page?.lastPage ?? 1));
+    for (const item of items) {
+      const oid = Number(item.id ?? 0);
+      if (!Number.isFinite(oid) || oid <= 0) continue;
+      const attrs = (item.attributes ?? {}) as Record<string, unknown>;
+      const rels = (item.relationships ?? {}) as Record<string, { data?: { id?: string } | null }>;
+      const gid = Number(
+        attrs.groupId ??
+          attrs.variantGroupId ??
+          attrs.typeGroupId ??
+          rels.variantGroup?.data?.id ??
+          rels.group?.data?.id ??
+          0,
+      );
+      const name = normalizeVariantLabelExact(String(attrs.name ?? attrs.value ?? attrs.title ?? ""));
+      if (!name || !Number.isFinite(gid) || gid <= 0) continue;
+      const list = optionsByGroup.get(gid) ?? [];
+      list.push({ id: oid, groupId: gid, name });
+      optionsByGroup.set(gid, list);
+    }
+    if (items.length === 0) break;
+    optPage += 1;
+  }
+
+  const entry: TsoftV3VariantCatalogCacheEntry = {
+    colorGroupId,
+    sizeGroupId,
+    optionsByGroup,
+    expiresAtMs: Date.now() + 10 * 60_000,
+  };
+  tsoftV3VariantCatalogCache.set(cacheKey, entry);
+  return entry;
+}
+
+function findMatchingVariantOptionId(
+  options: readonly TsoftV3VariantOption[],
+  rawLabel: string,
+  isSize: boolean,
+): number {
+  const exact = normalizeVariantLabelExact(rawLabel);
+  if (!exact) return 0;
+  const exactHit = options.find((o) => normalizeVariantLabelExact(o.name) === exact);
+  if (exactHit) return exactHit.id;
+
+  const trLower = normalizeVariantLabelTrLower(exact);
+  const trHit = options.find((o) => normalizeVariantLabelTrLower(o.name) === trLower);
+  if (trHit) return trHit.id;
+
+  if (isSize) {
+    const halfNorm = normalizeSizeLabelHalf(exact);
+    const halfHit = options.find((o) => normalizeSizeLabelHalf(o.name) === halfNorm);
+    if (halfHit) return halfHit.id;
+  }
+
+  const ascii = normalizeVariantLabelAsciiFold(exact);
+  const asciiHit = options.find((o) => normalizeVariantLabelAsciiFold(o.name) === ascii);
+  if (asciiHit) return asciiHit.id;
+
+  return 0;
+}
+
+async function createTsoftV3VariantOption(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  groupId: number,
+  name: string,
+): Promise<number> {
+  const baseUrl = buildBaseUrl(storeDomain, apiVersion);
+  const cleanName = normalizeVariantLabelExact(name);
+  if (!cleanName || groupId <= 0) return 0;
+
+  const attemptPayloads: Array<Record<string, unknown>> = [
+    { data: { type: "variant-group-options", attributes: { name: cleanName, groupId } } },
+    { data: { type: "variant-group-options", attributes: { name: cleanName, variantGroupId: groupId } } },
+  ];
+
+  for (const payload of attemptPayloads) {
+    const res = await fetch(`${baseUrl}/catalog/variant-group-options`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/vnd.api+json",
+        "Content-Type": "application/vnd.api+json",
+      },
+      body: JSON.stringify(payload),
+    });
+    const text = await res.text();
+    if (res.ok) {
+      try {
+        const parsed = JSON.parse(text) as { data?: { id?: string | number } };
+        const createdId = Number(parsed.data?.id ?? 0);
+        if (Number.isFinite(createdId) && createdId > 0) return createdId;
+      } catch {
+        // continue
+      }
+    }
+    if (res.status !== 422 && res.status !== 400) break;
+  }
+  return 0;
+}
+
+async function resolveOrCreateVariantOptionId(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  catalog: TsoftV3VariantCatalogCacheEntry,
+  groupId: number,
+  rawLabel: string,
+  isSize: boolean,
+): Promise<number> {
+  if (groupId <= 0) return 0;
+  const label = normalizeVariantLabelExact(rawLabel);
+  if (!label) return 0;
+  const existing = catalog.optionsByGroup.get(groupId) ?? [];
+  const hit = findMatchingVariantOptionId(existing, label, isSize);
+  if (hit > 0) return hit;
+
+  const createdName = isSize ? label : label.toLocaleUpperCase("tr");
+  const createdId = await createTsoftV3VariantOption(storeDomain, apiVersion, accessToken, groupId, createdName);
+  if (createdId > 0) {
+    existing.push({ id: createdId, groupId, name: createdName });
+    catalog.optionsByGroup.set(groupId, existing);
+    return createdId;
+  }
+  return 0;
+}
+
+/**
+ * Creates T-Soft variants via Admin API v3 `POST /catalog/variants` using explicit
+ * `typeId1` (Renk), `typeId2` (Beden), `sku` / `variantCode` (`MainProductCode-SizeCode`), and `productBarcode`.
+ * Guarantees size values never spill into Renk and Webservis Kodu never falls back to Barcode.
+ */
+export async function tsoftV3CreateVariants(params: {
+  readonly storeDomain: string;
+  readonly apiVersion: string;
+  readonly accessToken: string;
+  readonly productId: string;
+  readonly mainProductCode: string;
+  readonly colorName?: string;
+  readonly defaultListPrice?: number;
+  readonly defaultSalePrice: number;
+  readonly existingVariants?: readonly TsoftVariantRecord[];
+  readonly existingSubCodes?: ReadonlySet<string>;
+  readonly forceActive?: boolean;
+  readonly variants: readonly TsoftV3VariantInput[];
+}): Promise<TsoftV3CreateVariantsResult> {
+  const numericProductId = Number(params.productId.trim());
+  const mainCode = params.mainProductCode.trim();
+  const validVariants = params.variants.filter((v) => v.barcode.trim().length > 0);
+  if (!Number.isFinite(numericProductId) || numericProductId <= 0 || !mainCode || validVariants.length === 0) {
+    return {
+      ok: false,
+      createdCount: 0,
+      createdBarcodes: [],
+      failedCount: validVariants.length,
+      errorMsg: "Eksik v3 varyant oluşturma parametreleri.",
+    };
+  }
+
+  let catalog: Awaited<ReturnType<typeof fetchTsoftV3VariantCatalog>>;
+  try {
+    catalog = await fetchTsoftV3VariantCatalog(params.storeDomain, params.apiVersion, params.accessToken);
+  } catch (catalogErr) {
+    return {
+      ok: false,
+      createdCount: 0,
+      createdBarcodes: [],
+      failedCount: validVariants.length,
+      postAttempted: false,
+      postAttemptedBarcodes: [],
+      errorMsg: catalogErr instanceof Error ? catalogErr.message : "T-Soft varyant grupları okunamadı.",
+    };
+  }
+  if (catalog.colorGroupId <= 0 || catalog.sizeGroupId <= 0) {
+    return {
+      ok: false,
+      createdCount: 0,
+      createdBarcodes: [],
+      failedCount: validVariants.length,
+      postAttempted: false,
+      postAttemptedBarcodes: [],
+      errorMsg: `T-Soft varyant grupları (Renk/Beden) çözümlenemedi (renkGrup=${catalog.colorGroupId}, bedenGrup=${catalog.sizeGroupId}).`,
+    };
+  }
+
+  // Only reuse existing sibling variant's typeId1 if it genuinely belongs to catalog.colorGroupId AND matches ERP colorName
+  const rawColor = normalizeVariantLabelExact(params.colorName || "STANDART") || "STANDART";
+  const colorGroupOptions = catalog.optionsByGroup.get(catalog.colorGroupId) ?? [];
+  const colorOptionById = new Map<number, TsoftV3VariantOption>(colorGroupOptions.map((o) => [o.id, o]));
+  let colorTypeId = 0;
+  if (params.existingVariants) {
+    const rawColorFold = normalizeVariantLabelAsciiFold(rawColor);
+    for (const ev of params.existingVariants) {
+      if (typeof ev.typeId1 === "number" && ev.typeId1 > 0) {
+        const opt = colorOptionById.get(ev.typeId1);
+        if (!opt) continue;
+        const optFold = normalizeVariantLabelAsciiFold(opt.name);
+        if (rawColorFold === "standart" || optFold === rawColorFold) {
+          colorTypeId = ev.typeId1;
+          break;
+        }
+      }
+    }
+  }
+  if (colorTypeId <= 0) {
+    try {
+      colorTypeId = await resolveOrCreateVariantOptionId(
+        params.storeDomain,
+        params.apiVersion,
+        params.accessToken,
+        catalog,
+        catalog.colorGroupId,
+        rawColor,
+        false,
+      );
+    } catch (colorErr) {
+      return {
+        ok: false,
+        createdCount: 0,
+        createdBarcodes: [],
+        failedCount: validVariants.length,
+        postAttempted: false,
+        postAttemptedBarcodes: [],
+        errorMsg: colorErr instanceof Error ? colorErr.message : "T-Soft Renk seçeneği çözümlenemedi.",
+      };
+    }
+  }
+  if (colorTypeId <= 0) {
+    return {
+      ok: false,
+      createdCount: 0,
+      createdBarcodes: [],
+      failedCount: validVariants.length,
+      postAttempted: false,
+      postAttemptedBarcodes: [],
+      errorMsg: `T-Soft Renk seçeneği oluşturulamadı/bulunamadı: ${params.colorName || "STANDART"}`,
+    };
+  }
+
+  const usedSubCodes = new Set<string>(
+    Array.from(params.existingSubCodes ?? [], (s) => s.trim().toUpperCase()).filter(Boolean),
+  );
+  if (params.existingVariants) {
+    for (const ev of params.existingVariants) {
+      for (const codeCandidate of [ev.sku, ev.variantCode, ev.code]) {
+        const clean = codeCandidate.trim().toUpperCase();
+        if (clean) usedSubCodes.add(clean);
+      }
+    }
+  }
+
+  const baseUrl = buildBaseUrl(params.storeDomain, params.apiVersion);
+  const createdBarcodes: string[] = [];
+  const postAttemptedBarcodeSet = new Set<string>();
+  let failedCount = 0;
+  let postAttempted = false;
+  let firstError = "";
+
+  for (const v of validVariants) {
+    const trimmedBarcode = v.barcode.trim();
+    const sizeLabel = normalizeVariantLabelExact(v.sizeLabel) || "STD";
+    let sizeTypeId = 0;
+    try {
+      sizeTypeId = await resolveOrCreateVariantOptionId(
+        params.storeDomain,
+        params.apiVersion,
+        params.accessToken,
+        catalog,
+        catalog.sizeGroupId,
+        sizeLabel,
+        true,
+      );
+    } catch (sizeErr) {
+      failedCount += 1;
+      if (!firstError) {
+        firstError = `Barkod ${trimmedBarcode} (${sizeLabel}): ${sizeErr instanceof Error ? sizeErr.message : "Beden seçeneği çözümlenemedi"}`;
+      }
+      continue;
+    }
+    if (sizeTypeId <= 0) {
+      failedCount += 1;
+      if (!firstError) firstError = `Beden seçeneği bulunamadı/oluşturulamadı: ${sizeLabel}`;
+      continue;
+    }
+
+    const sizeSuffix = (v.sizeCode ?? "").trim() || sizeLabel;
+    const subCode = buildUniqueVariantSubCode(mainCode, sizeSuffix, usedSubCodes);
+    const stockInt = Math.max(0, Math.round(v.stock));
+    const fallbackList = params.defaultListPrice && params.defaultListPrice > 0 ? params.defaultListPrice : params.defaultSalePrice;
+    const rawListPrice = v.listPrice > 0 ? v.listPrice : fallbackList;
+    const rawDiscountPrice = v.salePrice > 0 ? v.salePrice : 0;
+    const priceEval = evaluatePricePair(rawListPrice, rawDiscountPrice);
+    const isActiveBool = params.forceActive ? true : stockInt > 0;
+
+    const baseAttrs: Record<string, unknown> = {
+      productId: numericProductId,
+      typeId1: colorTypeId,
+      typeId2: sizeTypeId,
+      sku: subCode,
+      variantCode: subCode,
+      productBarcode: trimmedBarcode,
+      stock: stockInt,
+      ...(priceEval.normalTl > 0 ? { salePrice: priceEval.normalTl } : {}),
+      ...(priceEval.isDiscounted && priceEval.discountTl > 0
+        ? { salePriceDiscount: priceEval.discountTl }
+        : priceEval.normalTl > 0
+          ? { salePriceDiscount: priceEval.normalTl }
+          : {}),
+      isActive: isActiveBool,
+    };
+
+    const postVariant = async (attrs: Record<string, unknown>): Promise<{ ok: boolean; status: number; text: string }> => {
+      postAttempted = true;
+      postAttemptedBarcodeSet.add(trimmedBarcode.toUpperCase());
+      try {
+        const res = await fetch(`${baseUrl}/catalog/variants`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${params.accessToken}`,
+            Accept: "application/vnd.api+json",
+            "Content-Type": "application/vnd.api+json",
+          },
+          body: JSON.stringify({ data: { type: "variants", attributes: attrs } }),
+          signal: AbortSignal.timeout(25000),
+        });
+        return { ok: res.ok, status: res.status, text: await res.text() };
+      } catch (netErr) {
+        // Network drop / timeout after POST initiated: preserve postAttempted=true so callers KEEP pending_verify!
+        const msg = netErr instanceof Error ? netErr.message : String(netErr);
+        return { ok: false, status: 0, text: `Bağlantı/zaman aşımı hatası (POST sonucu belirsiz): ${msg}` };
+      }
+    };
+
+    let droppedVariantCode = false;
+    let attempt = await postVariant(baseAttrs);
+    // If store setting disallows setting variantCode directly (422), retry cleanly with sku only
+    if (!attempt.ok && attempt.status === 422 && /variantCode|varyant kodu|wsSubProductCode/i.test(attempt.text)) {
+      droppedVariantCode = true;
+      const withoutVariantCode = { ...baseAttrs };
+      delete withoutVariantCode.variantCode;
+      attempt = await postVariant(withoutVariantCode);
+    }
+    // Fallback if API expects numeric 0/1 for isActive
+    if (!attempt.ok && attempt.status === 422 && /isActive/i.test(attempt.text)) {
+      const numericActiveAttrs: Record<string, unknown> = { ...baseAttrs, isActive: isActiveBool ? 1 : 0 };
+      attempt = await postVariant(numericActiveAttrs);
+      if (!attempt.ok && attempt.status === 422 && /variantCode|varyant kodu|wsSubProductCode/i.test(attempt.text)) {
+        droppedVariantCode = true;
+        const withoutVariantCode: Record<string, unknown> = { ...numericActiveAttrs };
+        delete withoutVariantCode.variantCode;
+        attempt = await postVariant(withoutVariantCode);
+      }
+    }
+
+    if (attempt.ok) {
+      // Verify actual stored sku/variantCode when 422 fallback dropped variantCode
+      if (droppedVariantCode) {
+        let verifiedStoredCode = false;
+        let storedWs = "";
+        let storedSku = "";
+        try {
+          const parsedJson = JSON.parse(attempt.text) as { data?: { attributes?: Record<string, unknown> } };
+          const attrs = parsedJson.data?.attributes ?? {};
+          storedSku = String(attrs.sku ?? "").trim();
+          storedWs = String(attrs.variantCode ?? "").trim();
+          const expectedUpper = subCode.toUpperCase();
+          const bcUpper = v.barcode.trim().toUpperCase();
+          if (
+            storedSku.toUpperCase() === expectedUpper &&
+            storedWs.toUpperCase() !== bcUpper
+          ) {
+            verifiedStoredCode = true;
+          }
+        } catch {
+          verifiedStoredCode = false;
+        }
+        if (!verifiedStoredCode) {
+          failedCount += 1;
+          if (!firstError) {
+            firstError = `Barkod ${v.barcode.trim()} (${sizeLabel}): 422 fallback sonrası kod doğrulanamadı (sku=${storedSku || "boş"}, variantCode=${storedWs || "boş"}, beklenen=${subCode}).`;
+          }
+          continue;
+        }
+      }
+      createdBarcodes.push(v.barcode.trim());
+    } else {
+      failedCount += 1;
+      if (!firstError) {
+        firstError = `Barkod ${v.barcode.trim()} (${sizeLabel}): ${extractJsonApiError(attempt.status, attempt.text)}`;
+      }
+    }
+  }
+
+  return {
+    ok: createdBarcodes.length > 0 && failedCount === 0,
+    createdCount: createdBarcodes.length,
+    createdBarcodes,
+    failedCount,
+    postAttempted,
+    postAttemptedBarcodes: Array.from(postAttemptedBarcodeSet),
+    ...(firstError ? { errorMsg: firstError } : {}),
+  };
+}
+
+export interface TsoftV3RepairErpSkuInput {
+  readonly barcode: string;
+  readonly colorName: string;
+  readonly colorCode: string;
+  readonly sizeName: string;
+  readonly sizeCode: string;
+}
+
+export interface TsoftV3PlannedVariantRepair {
+  readonly storefrontId: string;
+  readonly groupKey: string;
+  readonly productCode: string;
+  readonly productName: string;
+  readonly externalProductId: string;
+  readonly variantId: string;
+  readonly barcode: string;
+  readonly oldColor: string;
+  readonly newColor: string;
+  readonly oldSize: string;
+  readonly newSize: string;
+  readonly oldWsCode: string;
+  readonly newWsCode: string;
+  readonly oldTypeId1: number | null;
+  readonly oldTypeId2: number | null;
+  readonly oldSku: string;
+  readonly oldVariantCode: string;
+  readonly needsColorSizeFix: boolean;
+  readonly needsCodeFix: boolean;
+  readonly reasons: readonly string[];
+  readonly issueType?: "color_size" | "ws_code" | "missing_sku";
+  readonly issueTypes?: readonly ("color_size" | "ws_code" | "missing_sku")[];
+  readonly currentValue?: string;
+  readonly proposedValue?: string;
+}
+
+export interface TsoftV3VariantRepairPlanResult {
+  readonly changes: readonly TsoftV3PlannedVariantRepair[];
+  readonly skippedConflictedVariants: number;
+  readonly matchedUniqueVariants: number;
+  readonly codeMismatches?: readonly string[];
+}
+
+function variantLabelsMatch(a: string, b: string, isSize: boolean): boolean {
+  const cleanA = normalizeVariantLabelExact(a);
+  const cleanB = normalizeVariantLabelExact(b);
+  if (!cleanA || !cleanB) return false;
+  if (isSize) {
+    return normalizeSizeLabelHalf(cleanA) === normalizeSizeLabelHalf(cleanB);
+  }
+  return normalizeVariantLabelAsciiFold(cleanA) === normalizeVariantLabelAsciiFold(cleanB);
+}
+
+/**
+ * Pure planner that inspects live T-Soft variants against ERP SKUs and identifies ONLY broken variants:
+ * - Strict 1-to-1 exact barcode matching (duplicate live/ERP barcodes are skipped as conflicted).
+ * - Detects both shifted (size in Renk, Beden empty) AND swapped (Renk & Beden both populated but reversed).
+ * - Does NOT blindly flag a variant just because typeId2 is empty when typeName1 already matches ERP color.
+ * - Never touches healthy variants.
+ * - Guarantees unique planned Webservis Kodu values within the product and batch.
+ */
+export function planTsoftV3VariantRepairs(params: {
+  readonly storefrontId?: string;
+  readonly groupKey: string;
+  readonly productCode: string;
+  readonly productName: string;
+  readonly externalProductId: string;
+  readonly mainProductCode: string;
+  readonly liveVariants: readonly TsoftVariantRecord[];
+  readonly erpSkus: readonly TsoftV3RepairErpSkuInput[];
+  readonly batchUsedCodes?: Set<string>;
+  readonly includeColorSize?: boolean;
+  readonly includeWsCode?: boolean;
+  readonly includeMissingSku?: boolean;
+}): TsoftV3VariantRepairPlanResult {
+  const includeColorSize = params.includeColorSize !== false;
+  const includeWsCode = params.includeWsCode !== false;
+  const includeMissingSku = params.includeMissingSku !== false;
+  const mainCode = params.mainProductCode.trim();
+  const liveByBarcode = new Map<string, TsoftVariantRecord[]>();
+  for (const lv of params.liveVariants) {
+    const bc = lv.barcode.trim().toUpperCase();
+    if (!bc) continue;
+    const arr = liveByBarcode.get(bc) ?? [];
+    arr.push(lv);
+    liveByBarcode.set(bc, arr);
+  }
+
+  const erpByBarcode = new Map<string, TsoftV3RepairErpSkuInput[]>();
+  for (const sku of params.erpSkus) {
+    const bc = sku.barcode.trim().toUpperCase();
+    if (!bc) continue;
+    const arr = erpByBarcode.get(bc) ?? [];
+    arr.push(sku);
+    erpByBarcode.set(bc, arr);
+  }
+
+  // First pass: collect all healthy (non-barcode) existing codes so planned new codes never collide
+  const usedSubCodes = new Set<string>();
+  if (params.batchUsedCodes) {
+    for (const c of params.batchUsedCodes) usedSubCodes.add(c.toUpperCase());
+  }
+  for (const lv of params.liveVariants) {
+    const bcUpper = lv.barcode.trim().toUpperCase();
+    for (const candidate of [lv.variantCode, lv.sku, lv.code]) {
+      const clean = candidate.trim().toUpperCase();
+      if (clean && clean !== bcUpper) {
+        usedSubCodes.add(clean);
+      }
+    }
+  }
+
+  const changes: TsoftV3PlannedVariantRepair[] = [];
+  const codeMismatches: string[] = [];
+  let skippedConflictedVariants = 0;
+  let matchedUniqueVariants = 0;
+
+  for (const [bcUpper, liveArr] of liveByBarcode.entries()) {
+    const erpArr = erpByBarcode.get(bcUpper);
+    if (!erpArr || erpArr.length === 0) continue;
+    if (liveArr.length > 1 || erpArr.length > 1) {
+      skippedConflictedVariants += liveArr.length;
+      continue;
+    }
+    const lv = liveArr[0];
+    const sku = erpArr[0];
+    if (!lv || !sku) continue;
+    matchedUniqueVariants += 1;
+
+    const erpColorRaw = normalizeVariantLabelExact(sku.colorName || sku.colorCode);
+    const erpSizeRaw = normalizeVariantLabelExact(sku.sizeName || sku.sizeCode);
+    const hasVerifiedErpColorAndSize = erpColorRaw.length > 0 && erpSizeRaw.length > 0;
+
+    const oldColor = normalizeVariantLabelExact(lv.typeName1 ?? "");
+    const oldSize = normalizeVariantLabelExact(lv.typeName2 ?? "");
+    const hasLiveSize = (typeof lv.typeId2 === "number" && lv.typeId2 > 0) || oldSize.length > 0;
+
+    const colorMatchesErpColor = oldColor.length > 0 && variantLabelsMatch(oldColor, erpColorRaw, false);
+    const colorMatchesErpSize = oldColor.length > 0 && variantLabelsMatch(oldColor, erpSizeRaw, true);
+    const sizeMatchesErpColor = oldSize.length > 0 && variantLabelsMatch(oldSize, erpColorRaw, false);
+    const sizeMatchesErpSize = oldSize.length > 0 && variantLabelsMatch(oldSize, erpSizeRaw, true);
+
+    // Case 1: Beden empty AND Renk does NOT already match ERP color (e.g., Beden spilled into Renk or Renk is empty)
+    const isShiftedIntoColor = !hasLiveSize && !colorMatchesErpColor && (colorMatchesErpSize || oldColor.length === 0);
+    // Case 2: Both Renk & Beden populated, but swapped (Renk holds ERP size AND Beden holds ERP color)
+    const isSwappedColorSize = hasLiveSize && colorMatchesErpSize && sizeMatchesErpColor && !colorMatchesErpColor && !sizeMatchesErpSize;
+    const needsColorSizeFix = includeColorSize && hasVerifiedErpColorAndSize && (isShiftedIntoColor || isSwappedColorSize);
+
+    const liveVariantCode = lv.variantCode.trim();
+    const liveSku = lv.sku.trim();
+    const oldWsCode = (liveVariantCode || liveSku).trim();
+    const wsIsBarcode = liveVariantCode.toUpperCase() === bcUpper;
+    const skuIsBarcode = liveSku.toUpperCase() === bcUpper;
+    const wsCodeIsBarcode =
+      includeWsCode &&
+      ((oldWsCode.length > 0 && oldWsCode.toUpperCase() === bcUpper) ||
+        wsIsBarcode ||
+        (skuIsBarcode && !liveVariantCode));
+    let needsMissingSkuFromVariantCode =
+      includeMissingSku && !wsCodeIsBarcode && liveSku.length === 0 && liveVariantCode.length > 0 && liveVariantCode.toUpperCase() !== bcUpper;
+    if (needsMissingSkuFromVariantCode) {
+      const codeCheck = verifyVariantCodeForSkuBackfill({
+        candidateVariantCode: liveVariantCode,
+        barcode: lv.barcode,
+        mainProductCode: mainCode,
+        productCode: params.productCode,
+        colorCode: sku.colorCode,
+        sizeCode: sku.sizeCode,
+        sizeName: sku.sizeName,
+      });
+      if (!codeCheck.ok) {
+        needsMissingSkuFromVariantCode = false;
+        skippedConflictedVariants += 1;
+        codeMismatches.push(`Varyant (${lv.barcode.trim()}): ${codeCheck.reason ?? "Webservis Kodu beklenen ERP koduyla uyuşmuyor."}`);
+      } else {
+        const targetUpper = liveVariantCode.toUpperCase();
+        const hasSiblingCodeCollision = params.liveVariants.some(
+          (other) =>
+            other.id !== lv.id &&
+            (other.sku.trim().toUpperCase() === targetUpper || other.variantCode.trim().toUpperCase() === targetUpper),
+        );
+        if (hasSiblingCodeCollision) {
+          needsMissingSkuFromVariantCode = false;
+          skippedConflictedVariants += 1;
+          codeMismatches.push(
+            `Varyant (${lv.barcode.trim()}): Alt Ürün Kodu (sku) çakışması — "${liveVariantCode}" aynı üründe başka bir varyantta kullanılıyor.`,
+          );
+        }
+      }
+    }
+    const needsCodeFix = (wsCodeIsBarcode && mainCode.length > 0 && erpSizeRaw.length > 0) || needsMissingSkuFromVariantCode;
+
+    if (!needsColorSizeFix && !needsCodeFix) {
+      continue;
+    }
+
+    const newColor = needsColorSizeFix ? erpColorRaw.toLocaleUpperCase("tr") : oldColor;
+    const newSize = needsColorSizeFix ? erpSizeRaw : oldSize;
+    let newWsCode = oldWsCode;
+    if (wsCodeIsBarcode && mainCode.length > 0 && erpSizeRaw.length > 0) {
+      const sizeSuffix = (sku.sizeCode || "").trim() || erpSizeRaw;
+      newWsCode = buildUniqueVariantSubCode(mainCode, sizeSuffix, usedSubCodes);
+      if (params.batchUsedCodes) {
+        params.batchUsedCodes.add(newWsCode.toUpperCase());
+      }
+    } else if (needsMissingSkuFromVariantCode) {
+      newWsCode = liveVariantCode;
+      if (params.batchUsedCodes) {
+        params.batchUsedCodes.add(newWsCode.toUpperCase());
+      }
+    }
+
+    const reasons: string[] = [];
+    if (needsColorSizeFix) {
+      if (isSwappedColorSize) {
+        reasons.push(`Renk/Beden ters (${oldColor} / ${oldSize} → ${newColor} / ${newSize})`);
+      } else {
+        reasons.push(oldColor ? `Renk/Beden kayık (${oldColor} / boş → ${newColor} / ${newSize})` : `Beden boş (${newColor} / ${newSize})`);
+      }
+    }
+    const needsWsCodeFix = wsCodeIsBarcode && mainCode.length > 0 && erpSizeRaw.length > 0;
+    const issueTypes: Array<"color_size" | "ws_code" | "missing_sku"> = [];
+    const currentParts: string[] = [];
+    const proposedParts: string[] = [];
+    if (needsColorSizeFix) {
+      issueTypes.push("color_size");
+      currentParts.push(`${oldColor || "(boş)"} / ${oldSize || "(boş)"}`);
+      proposedParts.push(`${newColor || "(boş)"} / ${newSize || "(boş)"}`);
+    }
+    if (needsWsCodeFix) {
+      issueTypes.push("ws_code");
+      reasons.push(`Webservis Kodu barkodla aynı (${oldWsCode} → ${newWsCode})`);
+      currentParts.push(`WS: ${oldWsCode}`);
+      proposedParts.push(`WS: ${newWsCode}`);
+    } else if (needsMissingSkuFromVariantCode) {
+      issueTypes.push("missing_sku");
+      reasons.push(`Alt Ürün Kodu (sku) boş (boş → ${newWsCode})`);
+      currentParts.push("SKU: (boş)");
+      proposedParts.push(`SKU: ${newWsCode}`);
+    }
+    const primaryIssueType: "color_size" | "ws_code" | "missing_sku" = issueTypes[0] ?? "color_size";
+
+    changes.push({
+      storefrontId: params.storefrontId ?? "",
+      groupKey: params.groupKey,
+      productCode: params.productCode,
+      productName: params.productName,
+      externalProductId: params.externalProductId,
+      variantId: lv.id,
+      barcode: lv.barcode.trim(),
+      oldColor,
+      newColor,
+      oldSize,
+      newSize,
+      oldWsCode,
+      newWsCode,
+      oldTypeId1: typeof lv.typeId1 === "number" && lv.typeId1 > 0 ? lv.typeId1 : null,
+      oldTypeId2: typeof lv.typeId2 === "number" && lv.typeId2 > 0 ? lv.typeId2 : null,
+      oldSku: lv.sku.trim(),
+      oldVariantCode: lv.variantCode.trim(),
+      needsColorSizeFix,
+      needsCodeFix,
+      reasons,
+      issueType: primaryIssueType,
+      issueTypes,
+      currentValue: currentParts.join(" · "),
+      proposedValue: proposedParts.join(" · "),
+    });
+  }
+
+  return { changes, skippedConflictedVariants, matchedUniqueVariants, codeMismatches };
+}
+
+export interface TsoftV3RepairItemApplyResult {
+  readonly variantId: string;
+  readonly externalProductId: string;
+  readonly barcode: string;
+  readonly productCode: string;
+  readonly verified: boolean;
+  readonly oldTypeId1?: number | null;
+  readonly oldTypeId2?: number | null;
+  readonly oldSku?: string;
+  readonly oldVariantCode?: string;
+  readonly newTypeId1?: number | null;
+  readonly newTypeId2?: number | null;
+  readonly newSku?: string;
+  readonly newVariantCode?: string;
+  readonly error?: string;
+}
+
+export interface TsoftV3ApplyVariantRepairsResult {
+  readonly repairedCount: number;
+  readonly failedCount: number;
+  readonly results: readonly TsoftV3RepairItemApplyResult[];
+}
+
+export async function tsoftFindVariantByCode(
+  storeDomain: string,
+  apiVersion: string,
+  accessToken: string,
+  codeValue: string,
+  excludeVariantId?: string,
+): Promise<TsoftVariantRecord | null> {
+  const clean = codeValue.trim();
+  const needle = clean.toUpperCase();
+  const excludeId = (excludeVariantId ?? "").trim();
+  if (!clean) return null;
+  const paths = [
+    `/catalog/variants?filter[exact.variantCode]=${encodeURIComponent(clean)}&page[size]=10`,
+    `/catalog/variants?filter[exact.sku]=${encodeURIComponent(clean)}&page[size]=10`,
+  ];
+  let lastError: Error | null = null;
+  for (const path of paths) {
+    try {
+      const json = await tsoftGetJson(storeDomain, apiVersion, accessToken, path);
+      const items = Array.isArray(json.data) ? (json.data as Array<Record<string, unknown>>) : [];
+      for (const item of items) {
+        const parsed = parseVariantItem(item);
+        if (!parsed) continue;
+        if (excludeId && parsed.id === excludeId) continue;
+        if (
+          parsed.variantCode.trim().toUpperCase() === needle ||
+          parsed.sku.trim().toUpperCase() === needle ||
+          parsed.code.trim().toUpperCase() === needle
+        ) {
+          return parsed;
+        }
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error("Webservis kodu benzersizlik sorgusu başarısız");
+    }
+  }
+  // Fail-closed: if any uniqueness lookup failed and no match was confirmed, throw instead of assuming unique
+  if (lastError) {
+    throw lastError;
+  }
+  return null;
+}
+
+/**
+ * Applies planned variant repairs in-place via PATCH /catalog/variants/{id} WITHOUT deleting any product or variant,
+ * WITHOUT modifying stock/price/category/images/product fields, WITH fail-closed store-wide Webservis Kodu uniqueness checks,
+ * and WITH mandatory post-PATCH read-back verification of BOTH sku and variantCode from T-Soft.
+ */
+export async function tsoftV3ApplyVariantRepairs(params: {
+  readonly storeDomain: string;
+  readonly apiVersion: string;
+  readonly accessToken: string;
+  readonly externalProductId: string;
+  readonly plannedChanges: readonly TsoftV3PlannedVariantRepair[];
+  readonly existingVariants?: readonly TsoftVariantRecord[];
+}): Promise<TsoftV3ApplyVariantRepairsResult> {
+  if (params.plannedChanges.length === 0) {
+    return { repairedCount: 0, failedCount: 0, results: [] };
+  }
+
+  const needsAnyOptionLookup = params.plannedChanges.some((c) => c.needsColorSizeFix);
+  let catalog: TsoftV3VariantCatalogCacheEntry | null = null;
+  if (needsAnyOptionLookup) {
+    catalog = await fetchTsoftV3VariantCatalog(params.storeDomain, params.apiVersion, params.accessToken);
+    if (catalog.colorGroupId <= 0 || catalog.sizeGroupId <= 0) {
+      const errMsg = `T-Soft varyant grupları (Renk/Beden) bulunamadı (renkGrup=${catalog.colorGroupId}, bedenGrup=${catalog.sizeGroupId}).`;
+      return {
+        repairedCount: 0,
+        failedCount: params.plannedChanges.length,
+        results: params.plannedChanges.map((item) => ({
+          variantId: item.variantId,
+          externalProductId: item.externalProductId,
+          barcode: item.barcode,
+          productCode: item.productCode,
+          verified: false,
+          error: errMsg,
+        })),
+      };
+    }
+  }
+
+  interface PatchedExpectation {
+    readonly item: TsoftV3PlannedVariantRepair;
+    readonly expectedColorTypeId: number;
+    readonly expectedSizeTypeId: number;
+  }
+
+  const patchedExpectations: PatchedExpectation[] = [];
+  const immediateFailures: TsoftV3RepairItemApplyResult[] = [];
+
+  for (const item of params.plannedChanges) {
+    const patchAttrs: Record<string, unknown> = {};
+    let expectedColorTypeId = 0;
+    let expectedSizeTypeId = 0;
+
+    if (item.needsColorSizeFix && catalog) {
+      expectedColorTypeId = await resolveOrCreateVariantOptionId(
+        params.storeDomain,
+        params.apiVersion,
+        params.accessToken,
+        catalog,
+        catalog.colorGroupId,
+        item.newColor,
+        false,
+      );
+      expectedSizeTypeId = await resolveOrCreateVariantOptionId(
+        params.storeDomain,
+        params.apiVersion,
+        params.accessToken,
+        catalog,
+        catalog.sizeGroupId,
+        item.newSize,
+        true,
+      );
+      if (expectedColorTypeId <= 0 || expectedSizeTypeId <= 0) {
+        immediateFailures.push({
+          variantId: item.variantId,
+          externalProductId: item.externalProductId,
+          barcode: item.barcode,
+          productCode: item.productCode,
+          verified: false,
+          error: `T-Soft seçenek kimliği çözümlenemedi (Renk=${item.newColor}:${expectedColorTypeId}, Beden=${item.newSize}:${expectedSizeTypeId}).`,
+        });
+        continue;
+      }
+      patchAttrs.typeId1 = expectedColorTypeId;
+      patchAttrs.typeId2 = expectedSizeTypeId;
+    }
+
+    if (item.needsCodeFix) {
+      // Fail-closed store-wide uniqueness check before modifying sku/variantCode
+      let existingOwner: TsoftVariantRecord | null = null;
+      try {
+        existingOwner = await tsoftFindVariantByCode(
+          params.storeDomain,
+          params.apiVersion,
+          params.accessToken,
+          item.newWsCode,
+          item.variantId,
+        );
+      } catch (checkErr) {
+        immediateFailures.push({
+          variantId: item.variantId,
+          externalProductId: item.externalProductId,
+          barcode: item.barcode,
+          productCode: item.productCode,
+          verified: false,
+          error: `Webservis kodu benzersizlik kontrolü doğrulanamadı (yazma durduruldu): ${checkErr instanceof Error ? checkErr.message : "Servis hatası"}`,
+        });
+        continue;
+      }
+      if (existingOwner && existingOwner.id !== item.variantId) {
+        immediateFailures.push({
+          variantId: item.variantId,
+          externalProductId: item.externalProductId,
+          barcode: item.barcode,
+          productCode: item.productCode,
+          verified: false,
+          error: `Webservis kodu çakışması: "${item.newWsCode}" mağazada başka bir varyantta (#${existingOwner.id}) zaten kullanılıyor.`,
+        });
+        continue;
+      }
+      patchAttrs.sku = item.newWsCode;
+      if (item.oldVariantCode.trim().toUpperCase() !== item.newWsCode.trim().toUpperCase()) {
+        patchAttrs.variantCode = item.newWsCode;
+      }
+    }
+
+    if (Object.keys(patchAttrs).length === 0) continue;
+
+    try {
+      await tsoftPatchVariant(
+        params.storeDomain,
+        params.apiVersion,
+        params.accessToken,
+        item.variantId,
+        patchAttrs,
+      );
+      patchedExpectations.push({ item, expectedColorTypeId, expectedSizeTypeId });
+    } catch (patchErr) {
+      const rawErr = patchErr instanceof Error ? patchErr.message : "Varyant güncelleme hatası";
+      const isVariantCodeDisabled =
+        item.needsCodeFix && /422/.test(rawErr) && /variantCode|varyant kodu|wsSubProductCode/i.test(rawErr);
+      immediateFailures.push({
+        variantId: item.variantId,
+        externalProductId: item.externalProductId,
+        barcode: item.barcode,
+        productCode: item.productCode,
+        verified: false,
+        error: isVariantCodeDisabled
+          ? `Mağazada "varyant kodu değiştirilebilir" ayarı kapalı olduğu için Webservis Kodu güncellenemedi (${rawErr}).`
+          : rawErr,
+      });
+    }
+  }
+
+  // Mandatory post-PATCH read-back verification from T-Soft
+  const finalResults: TsoftV3RepairItemApplyResult[] = [...immediateFailures];
+  let repairedCount = 0;
+  let failedCount = immediateFailures.length;
+
+  if (patchedExpectations.length > 0) {
+    let freshVariants: readonly TsoftVariantRecord[] | null = null;
+    try {
+      freshVariants = await tsoftFetchVariantsByProductId(
+        params.storeDomain,
+        params.apiVersion,
+        params.accessToken,
+        params.externalProductId,
+      );
+    } catch (readErr) {
+      const readMsg = readErr instanceof Error ? readErr.message : "Doğrulama okuma hatası";
+      for (const exp of patchedExpectations) {
+        failedCount += 1;
+        finalResults.push({
+          variantId: exp.item.variantId,
+          externalProductId: exp.item.externalProductId,
+          barcode: exp.item.barcode,
+          productCode: exp.item.productCode,
+          verified: false,
+          error: `Güncelleme sonrası T-Soft doğrulama okuması başarısız: ${readMsg}`,
+        });
+      }
+      return { repairedCount, failedCount, results: finalResults };
+    }
+
+    const freshById = new Map<string, TsoftVariantRecord>();
+    for (const fv of freshVariants) {
+      freshById.set(fv.id, fv);
+    }
+
+    for (const exp of patchedExpectations) {
+      const fv = freshById.get(exp.item.variantId);
+      if (!fv) {
+        failedCount += 1;
+        finalResults.push({
+          variantId: exp.item.variantId,
+          externalProductId: exp.item.externalProductId,
+          barcode: exp.item.barcode,
+          productCode: exp.item.productCode,
+          verified: false,
+          error: "Güncelleme sonrası varyant T-Soft yanıtında bulunamadı.",
+        });
+        continue;
+      }
+
+      const mismatches: string[] = [];
+      if (exp.item.needsColorSizeFix) {
+        if (fv.typeId1 !== exp.expectedColorTypeId) {
+          mismatches.push(`Renk doğrulanamadı (beklenen #${exp.expectedColorTypeId}, okunan #${fv.typeId1 ?? 0})`);
+        }
+        if (fv.typeId2 !== exp.expectedSizeTypeId) {
+          mismatches.push(`Beden doğrulanamadı (beklenen #${exp.expectedSizeTypeId}, okunan #${fv.typeId2 ?? 0})`);
+        }
+      }
+      if (exp.item.needsCodeFix) {
+        const expectedCodeUpper = exp.item.newWsCode.toUpperCase();
+        const liveWsUpper = fv.variantCode.trim().toUpperCase();
+        const liveSkuUpper = fv.sku.trim().toUpperCase();
+        if (liveWsUpper !== expectedCodeUpper) {
+          mismatches.push(`variantCode doğrulanamadı (beklenen ${exp.item.newWsCode}, okunan ${fv.variantCode || "boş"})`);
+        }
+        if (liveSkuUpper !== expectedCodeUpper) {
+          mismatches.push(`sku doğrulanamadı (beklenen ${exp.item.newWsCode}, okunan ${fv.sku || "boş"})`);
+        }
+      }
+
+      if (mismatches.length === 0) {
+        repairedCount += 1;
+        finalResults.push({
+          variantId: exp.item.variantId,
+          externalProductId: exp.item.externalProductId,
+          barcode: exp.item.barcode,
+          productCode: exp.item.productCode,
+          verified: true,
+          oldTypeId1: exp.item.oldTypeId1,
+          oldTypeId2: exp.item.oldTypeId2,
+          oldSku: exp.item.oldSku,
+          oldVariantCode: exp.item.oldVariantCode,
+          newTypeId1: exp.item.needsColorSizeFix ? exp.expectedColorTypeId : exp.item.oldTypeId1,
+          newTypeId2: exp.item.needsColorSizeFix ? exp.expectedSizeTypeId : exp.item.oldTypeId2,
+          newSku: exp.item.needsCodeFix ? exp.item.newWsCode : exp.item.oldSku,
+          newVariantCode: exp.item.needsCodeFix ? exp.item.newWsCode : exp.item.oldVariantCode,
+        });
+      } else {
+        failedCount += 1;
+        finalResults.push({
+          variantId: exp.item.variantId,
+          externalProductId: exp.item.externalProductId,
+          barcode: exp.item.barcode,
+          productCode: exp.item.productCode,
+          verified: false,
+          error: mismatches.join(" · "),
+        });
+      }
+    }
+  }
+
+  return { repairedCount, failedCount, results: finalResults };
+}
+
+export interface TsoftV3RollbackSnapshotInput {
+  readonly snapshotId: string;
+  readonly externalProductId: string;
+  readonly variantId: string;
+  readonly barcode: string;
+  readonly productCode: string;
+  readonly oldTypeId1: number | null;
+  readonly oldTypeId2: number | null;
+  readonly oldSku: string;
+  readonly oldVariantCode: string;
+  readonly newTypeId1: number | null;
+  readonly newTypeId2: number | null;
+  readonly newSku: string;
+  readonly newVariantCode: string;
+}
+
+export interface TsoftV3RollbackItemResult {
+  readonly snapshotId: string;
+  readonly variantId: string;
+  readonly externalProductId: string;
+  readonly barcode: string;
+  readonly productCode: string;
+  readonly verified: boolean;
+  readonly error?: string;
+}
+
+/**
+ * Rolls back previously applied variant repairs via PATCH /catalog/variants/{id},
+ * checking first that the live variant has NOT drifted since the repair was applied,
+ * and verifying restoration via post-PATCH read-back from T-Soft.
+ */
+export async function tsoftV3RollbackVariantRepairs(params: {
+  readonly storeDomain: string;
+  readonly apiVersion: string;
+  readonly accessToken: string;
+  readonly externalProductId: string;
+  readonly snapshots: readonly TsoftV3RollbackSnapshotInput[];
+}): Promise<{
+  readonly rolledBackCount: number;
+  readonly failedCount: number;
+  readonly results: readonly TsoftV3RollbackItemResult[];
+}> {
+  if (params.snapshots.length === 0) {
+    return { rolledBackCount: 0, failedCount: 0, results: [] };
+  }
+
+  let liveVariants: readonly TsoftVariantRecord[];
+  try {
+    liveVariants = await tsoftFetchVariantsByProductId(
+      params.storeDomain,
+      params.apiVersion,
+      params.accessToken,
+      params.externalProductId,
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Geri alma öncesi varyant okunamadı";
+    return {
+      rolledBackCount: 0,
+      failedCount: params.snapshots.length,
+      results: params.snapshots.map((s) => ({
+        snapshotId: s.snapshotId,
+        variantId: s.variantId,
+        externalProductId: s.externalProductId,
+        barcode: s.barcode,
+        productCode: s.productCode,
+        verified: false,
+        error: `Geri alma öncesi T-Soft okuması başarısız: ${msg}`,
+      })),
+    };
+  }
+
+  const liveById = new Map<string, TsoftVariantRecord>(liveVariants.map((v) => [v.id, v]));
+  const patchedSnapshots: TsoftV3RollbackSnapshotInput[] = [];
+  const results: TsoftV3RollbackItemResult[] = [];
+  let rolledBackCount = 0;
+  let failedCount = 0;
+
+  for (const snap of params.snapshots) {
+    const lv = liveById.get(snap.variantId);
+    if (!lv) {
+      failedCount += 1;
+      results.push({
+        snapshotId: snap.snapshotId,
+        variantId: snap.variantId,
+        externalProductId: snap.externalProductId,
+        barcode: snap.barcode,
+        productCode: snap.productCode,
+        verified: false,
+        error: "Varyant T-Soft üzerinde bulunamadığı için geri alınamadı.",
+      });
+      continue;
+    }
+
+    // Drift check: ensure current live values match what our repair wrote
+    const driftedFields: string[] = [];
+    const liveT1 = typeof lv.typeId1 === "number" && lv.typeId1 > 0 ? lv.typeId1 : null;
+    const liveT2 = typeof lv.typeId2 === "number" && lv.typeId2 > 0 ? lv.typeId2 : null;
+    if (snap.oldTypeId1 !== snap.newTypeId1 && liveT1 !== snap.newTypeId1) {
+      driftedFields.push(`Renk değişmiş (beklenen #${snap.newTypeId1 ?? 0}, mevcut #${liveT1 ?? 0})`);
+    }
+    if (snap.oldTypeId2 !== snap.newTypeId2 && liveT2 !== snap.newTypeId2) {
+      driftedFields.push(`Beden değişmiş (beklenen #${snap.newTypeId2 ?? 0}, mevcut #${liveT2 ?? 0})`);
+    }
+    if (snap.oldSku.toUpperCase() !== snap.newSku.toUpperCase() && lv.sku.trim().toUpperCase() !== snap.newSku.toUpperCase()) {
+      driftedFields.push(`sku değişmiş (beklenen ${snap.newSku}, mevcut ${lv.sku || "boş"})`);
+    }
+    if (
+      snap.oldVariantCode.toUpperCase() !== snap.newVariantCode.toUpperCase() &&
+      lv.variantCode.trim().toUpperCase() !== snap.newVariantCode.toUpperCase()
+    ) {
+      driftedFields.push(`variantCode değişmiş (beklenen ${snap.newVariantCode}, mevcut ${lv.variantCode || "boş"})`);
+    }
+    if (driftedFields.length > 0) {
+      failedCount += 1;
+      results.push({
+        snapshotId: snap.snapshotId,
+        variantId: snap.variantId,
+        externalProductId: snap.externalProductId,
+        barcode: snap.barcode,
+        productCode: snap.productCode,
+        verified: false,
+        error: `Geri alma durduruldu (onarım sonrası canlı veri değişmiş): ${driftedFields.join(" · ")}`,
+      });
+      continue;
+    }
+
+    const patchAttrs: Record<string, unknown> = {};
+    if (snap.oldTypeId1 !== snap.newTypeId1) {
+      patchAttrs.typeId1 = snap.oldTypeId1 ?? 0;
+    }
+    if (snap.oldTypeId2 !== snap.newTypeId2) {
+      patchAttrs.typeId2 = snap.oldTypeId2 ?? 0;
+    }
+    if (snap.oldSku.toUpperCase() !== snap.newSku.toUpperCase()) {
+      patchAttrs.sku = snap.oldSku;
+    }
+    if (snap.oldVariantCode.toUpperCase() !== snap.newVariantCode.toUpperCase()) {
+      patchAttrs.variantCode = snap.oldVariantCode;
+    }
+    if (Object.keys(patchAttrs).length === 0) {
+      rolledBackCount += 1;
+      results.push({
+        snapshotId: snap.snapshotId,
+        variantId: snap.variantId,
+        externalProductId: snap.externalProductId,
+        barcode: snap.barcode,
+        productCode: snap.productCode,
+        verified: true,
+      });
+      continue;
+    }
+
+    try {
+      await tsoftPatchVariant(params.storeDomain, params.apiVersion, params.accessToken, snap.variantId, patchAttrs);
+      patchedSnapshots.push(snap);
+    } catch (patchErr) {
+      failedCount += 1;
+      results.push({
+        snapshotId: snap.snapshotId,
+        variantId: snap.variantId,
+        externalProductId: snap.externalProductId,
+        barcode: snap.barcode,
+        productCode: snap.productCode,
+        verified: false,
+        error: patchErr instanceof Error ? patchErr.message : "Geri alma PATCH hatası",
+      });
+    }
+  }
+
+  if (patchedSnapshots.length > 0) {
+    let freshVariants: readonly TsoftVariantRecord[];
+    try {
+      freshVariants = await tsoftFetchVariantsByProductId(
+        params.storeDomain,
+        params.apiVersion,
+        params.accessToken,
+        params.externalProductId,
+      );
+    } catch (readErr) {
+      const readMsg = readErr instanceof Error ? readErr.message : "Doğrulama okuma hatası";
+      for (const snap of patchedSnapshots) {
+        failedCount += 1;
+        results.push({
+          snapshotId: snap.snapshotId,
+          variantId: snap.variantId,
+          externalProductId: snap.externalProductId,
+          barcode: snap.barcode,
+          productCode: snap.productCode,
+          verified: false,
+          error: `Geri alma sonrası T-Soft doğrulama okuması başarısız: ${readMsg}`,
+        });
+      }
+      return { rolledBackCount, failedCount, results };
+    }
+
+    const freshById = new Map<string, TsoftVariantRecord>(freshVariants.map((v) => [v.id, v]));
+    for (const snap of patchedSnapshots) {
+      const fv = freshById.get(snap.variantId);
+      if (!fv) {
+        failedCount += 1;
+        results.push({
+          snapshotId: snap.snapshotId,
+          variantId: snap.variantId,
+          externalProductId: snap.externalProductId,
+          barcode: snap.barcode,
+          productCode: snap.productCode,
+          verified: false,
+          error: "Geri alma sonrası varyant T-Soft yanıtında bulunamadı.",
+        });
+        continue;
+      }
+      const mismatches: string[] = [];
+      const liveT1 = typeof fv.typeId1 === "number" && fv.typeId1 > 0 ? fv.typeId1 : null;
+      const liveT2 = typeof fv.typeId2 === "number" && fv.typeId2 > 0 ? fv.typeId2 : null;
+      if (snap.oldTypeId1 !== snap.newTypeId1 && liveT1 !== snap.oldTypeId1) {
+        mismatches.push(`Renk eski haline dönmedi (beklenen #${snap.oldTypeId1 ?? 0}, okunan #${liveT1 ?? 0})`);
+      }
+      if (snap.oldTypeId2 !== snap.newTypeId2 && liveT2 !== snap.oldTypeId2) {
+        mismatches.push(`Beden eski haline dönmedi (beklenen #${snap.oldTypeId2 ?? 0}, okunan #${liveT2 ?? 0})`);
+      }
+      if (snap.oldSku.toUpperCase() !== snap.newSku.toUpperCase() && fv.sku.trim().toUpperCase() !== snap.oldSku.toUpperCase()) {
+        mismatches.push(`sku eski haline dönmedi (beklenen ${snap.oldSku}, okunan ${fv.sku || "boş"})`);
+      }
+      if (
+        snap.oldVariantCode.toUpperCase() !== snap.newVariantCode.toUpperCase() &&
+        fv.variantCode.trim().toUpperCase() !== snap.oldVariantCode.toUpperCase()
+      ) {
+        mismatches.push(`variantCode eski haline dönmedi (beklenen ${snap.oldVariantCode}, okunan ${fv.variantCode || "boş"})`);
+      }
+      if (mismatches.length === 0) {
+        rolledBackCount += 1;
+        results.push({
+          snapshotId: snap.snapshotId,
+          variantId: snap.variantId,
+          externalProductId: snap.externalProductId,
+          barcode: snap.barcode,
+          productCode: snap.productCode,
+          verified: true,
+        });
+      } else {
+        failedCount += 1;
+        results.push({
+          snapshotId: snap.snapshotId,
+          variantId: snap.variantId,
+          externalProductId: snap.externalProductId,
+          barcode: snap.barcode,
+          productCode: snap.productCode,
+          verified: false,
+          error: mismatches.join(" · "),
+        });
+      }
+    }
+  }
+
+  return { rolledBackCount, failedCount, results };
 }

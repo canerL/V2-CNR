@@ -5,6 +5,7 @@ import {
   CreatePlatformTenantInputSchema,
   CreateUserInputSchema,
   DepartmentCodeSchema,
+  parseOrderPackageKey,
   QueueEventSchema,
   RequestOtpInputSchema,
   ResetUserPasswordInputSchema,
@@ -1629,6 +1630,24 @@ app.all(
       },
       403,
     );
+  }
+
+  const queryPackageKey = incomingUrl.searchParams.get("packageKey");
+  if (queryPackageKey) {
+    const parsed = parseOrderPackageKey(queryPackageKey);
+    if (parsed && parsed.tenantId && parsed.tenantId !== session.tenantId) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: "FORBIDDEN",
+            message: "Yetkisiz firma verisine erişim engellendi.",
+            retryable: false,
+          },
+        },
+        403,
+      );
+    }
   }
 
   const targetUrl = `https://orders-hub.internal/internal${subPath}${incomingUrl.search}`;

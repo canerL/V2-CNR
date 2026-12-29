@@ -10,6 +10,15 @@
     "dev:desktop": "npm --prefix apps/desktop run dev",
     "start:desktop": "npm --prefix apps/desktop run start",
     "build:desktop": "npm --prefix apps/desktop run build",
-    "test:labels": "node scripts/test-cargo-labels.mjs"
+    "test:unit": "node scripts/tests/unit.test.mjs",
+    "test:database": "node scripts/tests/database.test.mjs",
+    "test:integration": "node scripts/tests/integration.test.mjs",
+    "test:tsoft": "node scripts/test-variant-repair-integration.mjs && node scripts/tests/tsoft-pricing-discount.test.mjs",
+    "test:orders": "node scripts/tests/orders.test.mjs && node scripts/tests/order-package-identity.test.mjs",
+    "test:security": "node scripts/tests/security.test.mjs",
+    "test:labels": "node scripts/test-cargo-labels.mjs && node scripts/tests/zpl-2d-barcodes.test.mjs",
+    "test:regression": "node scripts/tests/regression.test.mjs",
+    "test:all": "npm run test:unit && npm run test:database && npm run test:integration && npm run test:orders && npm run test:security && npm run test:labels && npm run test:tsoft",
+    "verify": "npm run test:all && npm run typecheck && npm run build:desktop"
   }
 }

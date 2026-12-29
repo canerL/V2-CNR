@@ -1,5 +1,7 @@
 import { Hono, type Context, type Next } from "hono";
 import {
+  buildOrderPackageKey,
+  parseOrderPackageKey,
   SaveOrderChannelConnectionInputSchema,
   type AllOrdersResponse,
   type CargoLabelMargin,
@@ -106,6 +108,284 @@ function requireEnv(c: Context<{ Bindings: OrdersHubBindings; Variables: OrdersH
     throw new Error("Orders Hub veritabanı veya şifreleme anahtarı (ENCRYPTION_KEY) yapılandırılmamış.");
   }
   return { db: c.env.DB, encryptionKey: c.env.ENCRYPTION_KEY };
+}
+
+function orderKeyFor(
+  tenantId: string,
+  o: Pick<AdapterOrderRecord, "channelId" | "rawOrderCode" | "orderCode" | "shipmentPackageId" | "trackingNumber">,
+): string {
+  return buildOrderPackageKey({
+    tenantId,
+    channelId: o.channelId,
+    rawOrderCode: o.rawOrderCode || o.orderCode,
+    orderCode: o.orderCode,
+    shipmentPackageId: o.shipmentPackageId,
+    trackingNumber: o.trackingNumber,
+  });
+}
+
+interface OrderLookupRow {
+  readonly order_code: string;
+  readonly package_key?: string | null;
+  readonly channel_id?: string | null;
+  readonly shipment_package_id?: string | null;
+}
+
+interface OrderLookupIndex<T extends OrderLookupRow> {
+  readonly byPackageKey: Map<string, T>;
+  readonly byLegacyOrderCode: Map<string, T>;
+}
+
+interface OrderLookupContext {
+  readonly orderCodeFreq: Map<string, number>;
+  readonly rawOrderCodeFreq: Map<string, number>;
+  readonly enabledOrderChannelCount: number;
+  readonly channelPrefixById: Map<string, string>;
+  readonly prefixFreq: Map<string, number>;
+}
+
+function getEffectiveChannelPrefix(ch: ResolvedChannelConfig): string {
+  const defaultPrefix =
+    ch.provider === "trendyol"
+      ? "TY-"
+      : ch.provider === "hepsiburada"
+        ? "HB-"
+        : ch.provider === "n11"
+          ? "N11-"
+          : ch.provider === "amazon"
+            ? "AMZ-"
+            : "";
+  return (ch.codePrefix || defaultPrefix).trim().toUpperCase();
+}
+
+function buildOrderLookupIndex<T extends OrderLookupRow>(rows: readonly T[]): OrderLookupIndex<T> {
+  const byPackageKey = new Map<string, T>();
+  const byLegacyOrderCode = new Map<string, T>();
+  for (const row of rows) {
+    const pk = (row.package_key ?? "").trim();
+    if (pk) {
+      byPackageKey.set(pk, row);
+    } else if (row.order_code.startsWith("v2|")) {
+      byPackageKey.set(row.order_code, row);
+    } else {
+      byLegacyOrderCode.set(row.order_code, row);
+    }
+  }
+  return { byPackageKey, byLegacyOrderCode };
+}
+
+function buildOrderCodeFrequencyMaps(
+  orders: readonly AdapterOrderRecord[],
+  channels: readonly ResolvedChannelConfig[] = [],
+  extraDisplayCodes: readonly string[] = [],
+): OrderLookupContext {
+  const orderCodeFreq = new Map<string, number>();
+  const rawOrderCodeFreq = new Map<string, number>();
+  for (const o of orders) {
+    orderCodeFreq.set(o.orderCode, (orderCodeFreq.get(o.orderCode) ?? 0) + 1);
+    const rawKey = (o.rawOrderCode || o.orderCode).trim();
+    rawOrderCodeFreq.set(rawKey, (rawOrderCodeFreq.get(rawKey) ?? 0) + 1);
+  }
+  for (const code of extraDisplayCodes) {
+    const clean = code.trim();
+    if (!clean || clean.startsWith("v2|")) continue;
+    orderCodeFreq.set(clean, (orderCodeFreq.get(clean) ?? 0) + 1);
+  }
+  const enabledOrderChannels = channels.filter(
+    (ch) => ch.isEnabled && ch.provider !== "dhl_mng" && ch.provider !== "hepsijet",
+  );
+  const channelPrefixById = new Map<string, string>();
+  const prefixFreq = new Map<string, number>();
+  for (const ch of enabledOrderChannels) {
+    const effPrefix = getEffectiveChannelPrefix(ch);
+    channelPrefixById.set(ch.id, effPrefix);
+    prefixFreq.set(effPrefix, (prefixFreq.get(effPrefix) ?? 0) + 1);
+  }
+  return {
+    orderCodeFreq,
+    rawOrderCodeFreq,
+    enabledOrderChannelCount: enabledOrderChannels.length,
+    channelPrefixById,
+    prefixFreq,
+  };
+}
+
+function isUnambiguousLegacyMatch(
+  ctx: OrderLookupContext,
+  channelId: string,
+  shipmentPackageId: string,
+  candidate: OrderLookupRow,
+  matchedViaPrefixedOrderCode: boolean,
+): boolean {
+  const rowChannelId = (candidate.channel_id ?? "").trim();
+  if (rowChannelId) {
+    if (rowChannelId !== channelId) return false;
+  }
+  const rowPkgId = (candidate.shipment_package_id ?? "").trim();
+  if (rowPkgId && shipmentPackageId && rowPkgId !== shipmentPackageId) {
+    return false;
+  }
+  // Explicit channel_id on the legacy row unambiguously ties it to that store
+  if (rowChannelId && rowChannelId === channelId) {
+    return true;
+  }
+  // Legacy row with no channel_id: only unambiguous if no other enabled store can produce the same code
+  if (matchedViaPrefixedOrderCode) {
+    const effPrefix = ctx.channelPrefixById.get(channelId) ?? "";
+    return effPrefix.length > 0 && (ctx.prefixFreq.get(effPrefix) ?? 0) === 1;
+  }
+  return ctx.enabledOrderChannelCount <= 1;
+}
+
+/**
+ * Looks up a DB record (print/cache/picklist/packing) by exact packageKey first.
+ * Falls back to a legacy order_code-only record ONLY when that orderCode and rawOrderCode
+ * are strictly unique across orders AND unambiguously attributable to a single store.
+ */
+function lookupOrderRecord<T extends OrderLookupRow>(
+  index: OrderLookupIndex<T>,
+  tenantId: string,
+  order: AdapterOrderRecord,
+  ctx: OrderLookupContext,
+): T | undefined {
+  const pkgKey = orderKeyFor(tenantId, order);
+  const exact = index.byPackageKey.get(pkgKey);
+  if (exact) return exact;
+
+  const rawKey = (order.rawOrderCode || order.orderCode).trim();
+  const isUnambiguousSingleOrder =
+    (ctx.orderCodeFreq.get(order.orderCode) ?? 0) === 1 &&
+    (ctx.rawOrderCodeFreq.get(rawKey) ?? 0) === 1;
+  if (!isUnambiguousSingleOrder) return undefined;
+
+  const byDisplay = index.byLegacyOrderCode.get(order.orderCode);
+  if (byDisplay && isUnambiguousLegacyMatch(ctx, order.channelId, order.shipmentPackageId, byDisplay, order.orderCode !== rawKey)) {
+    return byDisplay;
+  }
+  if (rawKey !== order.orderCode) {
+    const byRaw = index.byLegacyOrderCode.get(rawKey);
+    if (byRaw && isUnambiguousLegacyMatch(ctx, order.channelId, order.shipmentPackageId, byRaw, false)) {
+      return byRaw;
+    }
+  }
+  return undefined;
+}
+
+interface OrderPackageSelector {
+  readonly packageKey?: string | undefined;
+  readonly orderCode?: string | undefined;
+  readonly channelId?: string | undefined;
+  readonly shipmentPackageId?: string | undefined;
+  readonly trackingNumber?: string | undefined;
+}
+
+type ResolveUniqueOrderResult =
+  | { readonly ok: true; readonly order: AdapterOrderRecord; readonly packageKey: string }
+  | { readonly ok: false; readonly status: 400 | 403 | 404 | 409; readonly code: string; readonly message: string };
+
+function validateTenantPackageKey(
+  packageKey: string | undefined,
+  authenticatedTenantId: string,
+  allowedChannelIds?: ReadonlySet<string>,
+): { readonly ok: true; readonly parsed: ReturnType<typeof parseOrderPackageKey> } | { readonly ok: false; readonly message: string } {
+  const trimmed = (packageKey ?? "").trim();
+  if (!trimmed) return { ok: true, parsed: null };
+  const parsed = parseOrderPackageKey(trimmed);
+  if (!parsed) return { ok: true, parsed: null };
+  if (parsed.tenantId && parsed.tenantId !== authenticatedTenantId) {
+    return { ok: false, message: "Yetkisiz firma verisine erişim engellendi." };
+  }
+  if (parsed.channelId && allowedChannelIds && !allowedChannelIds.has(parsed.channelId)) {
+    return { ok: false, message: "İstenen mağaza veya satış kanalı bu firmaya ait değil." };
+  }
+  return { ok: true, parsed };
+}
+
+function resolveUniqueOrder(
+  orders: readonly AdapterOrderRecord[],
+  channels: readonly ResolvedChannelConfig[],
+  authenticatedTenantId: string,
+  selector: OrderPackageSelector,
+): ResolveUniqueOrderResult {
+  const allowedChannelIds = new Set(channels.map((ch) => ch.id));
+  const pkgKey = (selector.packageKey ?? "").trim();
+  const orderCode = (selector.orderCode ?? "").trim();
+  const explicitChannelId = (selector.channelId ?? "").trim();
+  const explicitPkgId = (selector.shipmentPackageId ?? "").trim();
+  const explicitTracking = (selector.trackingNumber ?? "").trim();
+
+  if (!pkgKey && !orderCode) {
+    return { ok: false, status: 400, code: "BAD_REQUEST", message: "Sipariş veya paket kimliği gerekli." };
+  }
+
+  const keyCheck = validateTenantPackageKey(pkgKey, authenticatedTenantId, allowedChannelIds);
+  if (!keyCheck.ok) {
+    return { ok: false, status: 403, code: "FORBIDDEN", message: keyCheck.message };
+  }
+  if (explicitChannelId && !allowedChannelIds.has(explicitChannelId)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN",
+      message: "İstenen mağaza veya satış kanalı bu firmaya ait değil.",
+    };
+  }
+
+  if (pkgKey) {
+    const exactMatches = orders.filter((o) => orderKeyFor(authenticatedTenantId, o) === pkgKey);
+    if (exactMatches.length === 1) {
+      return { ok: true, order: exactMatches[0]!, packageKey: pkgKey };
+    }
+    if (exactMatches.length > 1) {
+      return {
+        ok: false,
+        status: 409,
+        code: "AMBIGUOUS_ORDER_PACKAGE",
+        message:
+          "Bu sipariş için paket ve takip numarası olmadan birden fazla kayıt eşleşti. Yanlış barkod seçilmesini önlemek için işlem durduruldu.",
+      };
+    }
+    return {
+      ok: false,
+      status: 404,
+      code: "NOT_FOUND",
+      message: "Seçilen sipariş paketi aktif listede bulunamadı.",
+    };
+  }
+
+  const targetLower = orderCode.toLowerCase();
+  let matches = orders.filter(
+    (o) => o.orderCode.toLowerCase() === targetLower || o.rawOrderCode.toLowerCase() === targetLower,
+  );
+  if (explicitChannelId) {
+    matches = matches.filter((o) => o.channelId === explicitChannelId);
+  }
+  if (explicitPkgId) {
+    matches = matches.filter((o) => o.shipmentPackageId === explicitPkgId);
+  }
+  if (explicitTracking) {
+    const trkLower = explicitTracking.toLowerCase();
+    matches = matches.filter((o) => o.trackingNumber.toLowerCase() === trkLower);
+  }
+
+  if (matches.length === 1) {
+    const chosen = matches[0]!;
+    return { ok: true, order: chosen, packageKey: orderKeyFor(authenticatedTenantId, chosen) };
+  }
+  if (matches.length > 1) {
+    return {
+      ok: false,
+      status: 409,
+      code: "AMBIGUOUS_ORDER_PACKAGE",
+      message: `"${orderCode}" için ${matches.length} farklı paket veya kanal kaydı bulundu. Yanlış kargo barkodu seçilmesini önlemek için işlem durduruldu; lütfen kanal, paket numarası veya takip numarası belirterek tekrar deneyin.`,
+    };
+  }
+  return {
+    ok: false,
+    status: 404,
+    code: "NOT_FOUND",
+    message: `"${orderCode}" aktif listede bulunamadı.`,
+  };
 }
 
 app.get("/internal/health", (c) => {
@@ -290,40 +570,54 @@ app.put("/internal/settings/n11-auto-approve", async (c) => {
   });
 });
 
-async function loadUnpackedRecentLabeledCodes(db: D1Database, tenantId: string): Promise<ReadonlySet<string>> {
+async function loadUnpackedRecentLabeledCodes(
+  db: D1Database,
+  tenantId: string,
+): Promise<{ readonly packageKeys: ReadonlySet<string>; readonly legacyOrderCodes: ReadonlySet<string> }> {
   const cutoffIso = new Date(Date.now() - 3 * DAY_MS).toISOString();
   try {
     const [printsRes, cacheRes, packedRes] = await Promise.all([
       db
         .prepare(
-          `SELECT order_code FROM orders_label_prints
+          `SELECT order_code, package_key FROM orders_label_prints
            WHERE tenant_id = ? AND printed_at >= ?`,
         )
         .bind(tenantId, cutoffIso)
-        .all<{ order_code: string }>(),
+        .all<{ order_code: string; package_key: string | null }>(),
       db
         .prepare(
-          `SELECT order_code FROM orders_label_cache
+          `SELECT order_code, package_key FROM orders_label_cache
            WHERE tenant_id = ? AND created_at >= ?`,
         )
         .bind(tenantId, cutoffIso)
-        .all<{ order_code: string }>(),
+        .all<{ order_code: string; package_key: string | null }>(),
       db
-        .prepare(`SELECT order_code FROM orders_packing WHERE tenant_id = ?`)
+        .prepare(`SELECT order_code, package_key, display_order_code FROM orders_packing WHERE tenant_id = ?`)
         .bind(tenantId)
-        .all<{ order_code: string }>(),
+        .all<{ order_code: string; package_key: string | null; display_order_code: string | null }>(),
     ]);
-    const packedSet = new Set(packedRes.results.map((r) => r.order_code));
-    const result = new Set<string>();
-    for (const r of printsRes.results) {
-      if (!packedSet.has(r.order_code)) result.add(r.order_code);
+    const packedPackageKeys = new Set<string>();
+    const packedLegacyCodes = new Set<string>();
+    for (const r of packedRes.results) {
+      const pk = (r.package_key ?? "").trim() || (r.order_code.startsWith("v2|") ? r.order_code : "");
+      if (pk) packedPackageKeys.add(pk);
+      if (!r.order_code.startsWith("v2|")) packedLegacyCodes.add(r.order_code);
+      const display = (r.display_order_code ?? "").trim();
+      if (display) packedLegacyCodes.add(display);
     }
-    for (const r of cacheRes.results) {
-      if (!packedSet.has(r.order_code)) result.add(r.order_code);
+    const packageKeys = new Set<string>();
+    const legacyOrderCodes = new Set<string>();
+    for (const r of [...printsRes.results, ...cacheRes.results]) {
+      const pk = (r.package_key ?? "").trim() || (r.order_code.startsWith("v2|") ? r.order_code : "");
+      if (pk) {
+        if (!packedPackageKeys.has(pk)) packageKeys.add(pk);
+      } else if (!packedLegacyCodes.has(r.order_code)) {
+        legacyOrderCodes.add(r.order_code);
+      }
     }
-    return result;
+    return { packageKeys, legacyOrderCodes };
   } catch {
-    return new Set<string>();
+    return { packageKeys: new Set<string>(), legacyOrderCodes: new Set<string>() };
   }
 }
 
@@ -344,14 +638,20 @@ async function aggregateLiveOrders(
   ]);
   const activeChannels = channels.filter((c) => c.isEnabled);
   const hasEnabledN11 = activeChannels.some((c) => c.provider === "n11");
-  const includeShippedOrderCodes =
+  const unpackedRefs =
     !opts?.includeAllStatuses && hasEnabledN11
       ? await loadUnpackedRecentLabeledCodes(db, tenantId)
       : undefined;
   const effectiveOpts: FetchChannelOrdersOptions = {
     ...opts,
+    tenantId,
     autoApproveN11Weekdays,
-    ...(includeShippedOrderCodes && includeShippedOrderCodes.size > 0 ? { includeShippedOrderCodes } : {}),
+    ...(unpackedRefs && unpackedRefs.legacyOrderCodes.size > 0
+      ? { includeShippedOrderCodes: unpackedRefs.legacyOrderCodes }
+      : {}),
+    ...(unpackedRefs && unpackedRefs.packageKeys.size > 0
+      ? { includeShippedPackageKeys: unpackedRefs.packageKeys }
+      : {}),
   };
   const results = await Promise.all(activeChannels.map((ch) => fetchOrdersForChannel(ch, effectiveOpts)));
 
@@ -422,14 +722,15 @@ async function scheduleDhlPreRegister(
   const nowMs = Date.now();
   const candidates = pendingOrders.filter((o) => {
     if (!isEligibleForDhlPreReg(o)) return false;
-    const exp = dhlPreRegCooldown.get(`${tenantId}:${o.orderCode}`) ?? 0;
+    const pkgKey = orderKeyFor(tenantId, o);
+    const exp = dhlPreRegCooldown.get(pkgKey) ?? 0;
     return exp <= nowMs;
   });
   if (candidates.length === 0) return;
 
   const limitedCandidates = candidates.slice(0, 30);
   const placeholders = limitedCandidates.map(() => "?").join(",");
-  const codes = limitedCandidates.map((o) => o.orderCode);
+  const keys = limitedCandidates.map((o) => orderKeyFor(tenantId, o));
   const alreadyKnown = new Set<string>();
 
   try {
@@ -439,33 +740,33 @@ async function scheduleDhlPreRegister(
           `SELECT order_code FROM orders_dhl_prereg
            WHERE tenant_id = ? AND order_code IN (${placeholders})`,
         )
-        .bind(tenantId, ...codes)
+        .bind(tenantId, ...keys)
         .all<{ order_code: string }>(),
       db
         .prepare(
-          `SELECT order_code FROM orders_label_cache
-           WHERE tenant_id = ? AND order_code IN (${placeholders})`,
+          `SELECT order_code, package_key FROM orders_label_cache
+           WHERE tenant_id = ? AND (package_key IN (${placeholders}) OR order_code IN (${placeholders}))`,
         )
-        .bind(tenantId, ...codes)
-        .all<{ order_code: string }>(),
+        .bind(tenantId, ...keys, ...keys)
+        .all<{ order_code: string; package_key?: string | null }>(),
     ]);
     for (const r of preregRes.results) alreadyKnown.add(r.order_code);
-    for (const r of cacheRes.results) alreadyKnown.add(r.order_code);
-    for (const code of alreadyKnown) {
-      dhlPreRegCooldown.set(`${tenantId}:${code}`, nowMs + 6 * 60 * 60 * 1000);
+    for (const r of cacheRes.results) alreadyKnown.add((r.package_key || "").trim() || r.order_code);
+    for (const key of alreadyKnown) {
+      dhlPreRegCooldown.set(key, nowMs + 6 * 60 * 60 * 1000);
     }
   } catch {
     return;
   }
 
-  const todo = limitedCandidates.filter((o) => !alreadyKnown.has(o.orderCode)).slice(0, 6);
+  const todo = limitedCandidates.filter((o) => !alreadyKnown.has(orderKeyFor(tenantId, o))).slice(0, 6);
   if (todo.length === 0) return;
 
   for (const o of todo) {
-    dhlPreRegCooldown.set(`${tenantId}:${o.orderCode}`, nowMs + 120 * 1000);
+    dhlPreRegCooldown.set(orderKeyFor(tenantId, o), nowMs + 120 * 1000);
   }
 
-  const okCodes: string[] = [];
+  const okKeys: string[] = [];
   for (let i = 0; i < todo.length; i += 2) {
     const batch = todo.slice(i, i + 2);
     await Promise.all(
@@ -473,8 +774,9 @@ async function scheduleDhlPreRegister(
         try {
           const res = await fetchDhlMngOfficialLabel(dhlChannel, order, undefined, { preRegisterOnly: true });
           if (res.ok) {
-            okCodes.push(order.orderCode);
-            dhlPreRegCooldown.set(`${tenantId}:${order.orderCode}`, Date.now() + 6 * 60 * 60 * 1000);
+            const pkgKey = orderKeyFor(tenantId, order);
+            okKeys.push(pkgKey);
+            dhlPreRegCooldown.set(pkgKey, Date.now() + 6 * 60 * 60 * 1000);
           }
         } catch {
           // Best-effort background pre-registration
@@ -483,7 +785,7 @@ async function scheduleDhlPreRegister(
     );
   }
 
-  if (okCodes.length > 0) {
+  if (okKeys.length > 0) {
     const nowIso = new Date().toISOString();
     const cutoffIso = new Date(Date.now() - 14 * DAY_MS).toISOString();
     try {
@@ -491,13 +793,13 @@ async function scheduleDhlPreRegister(
         db
           .prepare(`DELETE FROM orders_dhl_prereg WHERE tenant_id = ? AND registered_at < ?`)
           .bind(tenantId, cutoffIso),
-        ...okCodes.map((code) =>
+        ...okKeys.map((key) =>
           db
             .prepare(
               `INSERT OR REPLACE INTO orders_dhl_prereg (tenant_id, order_code, registered_at)
                VALUES (?, ?, ?)`,
             )
-            .bind(tenantId, code, nowIso),
+            .bind(tenantId, key, nowIso),
         ),
       ]);
     } catch {
@@ -523,12 +825,17 @@ app.get("/internal/report", async (c) => {
     aggregateLiveOrders(db, tenantId, encryptionKey, { forceRefresh }),
     db
       .prepare(
-        `SELECT order_code, channel_label, customer_name, customer_sub, cargo, tracking_number, desi, actor, item_count, packed_at
+        `SELECT order_code, package_key, channel_id, shipment_package_id, display_order_code,
+                channel_label, customer_name, customer_sub, cargo, tracking_number, desi, actor, item_count, packed_at
          FROM orders_packing WHERE tenant_id = ? ORDER BY packed_at DESC LIMIT 300`,
       )
       .bind(tenantId)
       .all<{
         order_code: string;
+        package_key: string | null;
+        channel_id: string | null;
+        shipment_package_id: string | null;
+        display_order_code: string | null;
         channel_label: string;
         customer_name: string;
         customer_sub: string;
@@ -555,21 +862,49 @@ app.get("/internal/report", async (c) => {
         created_at: string;
       }>(),
     db
-      .prepare(`SELECT order_code, printed_by, printed_at FROM orders_label_prints WHERE tenant_id = ?`)
+      .prepare(
+        `SELECT order_code, package_key, channel_id, shipment_package_id, printed_by, printed_at, print_count
+         FROM orders_label_prints WHERE tenant_id = ?`,
+      )
       .bind(tenantId)
-      .all<{ order_code: string; printed_by: string; printed_at: string }>(),
-    db
-      .prepare(`SELECT order_code, scope, printed_by, printed_at FROM orders_picklist_prints WHERE tenant_id = ?`)
-      .bind(tenantId)
-      .all<{ order_code: string; scope: string; printed_by: string; printed_at: string }>(),
+      .all<{
+        order_code: string;
+        package_key: string | null;
+        channel_id: string | null;
+        shipment_package_id: string | null;
+        printed_by: string;
+        printed_at: string;
+        print_count: number | null;
+      }>(),
     db
       .prepare(
-        `SELECT order_code, channel_label, customer_name, cancel_stage, cancel_reason, cargo, detected_at, acknowledged_at, acknowledged_by, deleted_at
+        `SELECT order_code, package_key, channel_id, shipment_package_id, scope, printed_by, printed_at
+         FROM orders_picklist_prints WHERE tenant_id = ?`,
+      )
+      .bind(tenantId)
+      .all<{
+        order_code: string;
+        package_key: string | null;
+        channel_id: string | null;
+        shipment_package_id: string | null;
+        scope: string;
+        printed_by: string;
+        printed_at: string;
+      }>(),
+    db
+      .prepare(
+        `SELECT order_code, package_key, channel_id, raw_order_code, shipment_package_id, display_order_code,
+                channel_label, customer_name, cancel_stage, cancel_reason, cargo, detected_at, acknowledged_at, acknowledged_by, deleted_at
          FROM orders_cancellations WHERE tenant_id = ? ORDER BY detected_at DESC LIMIT 400`,
       )
       .bind(tenantId)
       .all<{
         order_code: string;
+        package_key: string | null;
+        channel_id: string | null;
+        raw_order_code: string | null;
+        shipment_package_id: string | null;
+        display_order_code: string | null;
         channel_label: string;
         customer_name: string;
         cancel_stage: string;
@@ -582,10 +917,11 @@ app.get("/internal/report", async (c) => {
       }>(),
   ]);
 
-  const packedSet = new Set(packedRows.results.map((r) => r.order_code));
-  const labelMap = new Map(labelPrintRows.results.map((r) => [r.order_code, r]));
-  const picklistMap = new Map(picklistRows.results.map((r) => [r.order_code, r]));
-  const allCancelMap = new Map(cancelRows.results.map((r) => [r.order_code, r]));
+  const packedIndex = buildOrderLookupIndex(packedRows.results);
+  const labelIndex = buildOrderLookupIndex(labelPrintRows.results);
+  const picklistIndex = buildOrderLookupIndex(picklistRows.results);
+  const cancelIndex = buildOrderLookupIndex(cancelRows.results);
+  const allLiveFreq = buildOrderCodeFrequencyMaps([...agg.liveOrders, ...agg.liveCancelled], agg.channels);
 
   // Auto-delete acknowledged cancellations after 2 business days (excluding Saturday & Sunday, Europe/Istanbul)
   const expiredAckCodes: string[] = [];
@@ -613,9 +949,10 @@ app.get("/internal/report", async (c) => {
       .catch(() => null);
   }
 
-  // Persist newly detected cancellations with stage, reason & cargo (and backfill on existing active rows)
+  // Persist newly detected cancellations with stage, reason & cargo (keyed by unique packageKey)
   for (const co of agg.liveCancelled) {
-    const existing = allCancelMap.get(co.orderCode);
+    const pkgKey = orderKeyFor(tenantId, co);
+    const existing = lookupOrderRecord(cancelIndex, tenantId, co, allLiveFreq);
     const liveReason = (co.cancelReason || "").trim() || null;
     const rawCargo = (co.cargo || "").trim();
     const liveCargo = rawCargo && rawCargo !== "-" ? rawCargo : null;
@@ -630,30 +967,50 @@ app.get("/internal/report", async (c) => {
             .prepare(
               `UPDATE orders_cancellations SET cancel_reason = ?, cargo = ? WHERE tenant_id = ? AND order_code = ?`,
             )
-            .bind(nextReason, nextCargo, tenantId, co.orderCode)
+            .bind(nextReason, nextCargo, tenantId, existing.order_code)
             .run()
             .catch(() => null);
         }
       }
       continue;
     }
-    const stage = packedSet.has(co.orderCode)
+    const stage = lookupOrderRecord(packedIndex, tenantId, co, allLiveFreq)
       ? "Paketlendi"
-      : labelMap.has(co.orderCode)
+      : lookupOrderRecord(labelIndex, tenantId, co, allLiveFreq)
         ? "Kargo barkodu basıldı"
-        : picklistMap.has(co.orderCode)
+        : lookupOrderRecord(picklistIndex, tenantId, co, allLiveFreq)
           ? "Liste yazdırıldı"
           : "İşlem yapılmadı";
     const insertRes = await db
       .prepare(
-        `INSERT OR IGNORE INTO orders_cancellations (tenant_id, order_code, channel_label, customer_name, cancel_stage, cancel_reason, cargo)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO orders_cancellations
+           (tenant_id, order_code, package_key, channel_id, raw_order_code, shipment_package_id, display_order_code,
+            channel_label, customer_name, cancel_stage, cancel_reason, cargo)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .bind(tenantId, co.orderCode, co.channelLabel, co.customerName, stage, liveReason, liveCargo)
+      .bind(
+        tenantId,
+        pkgKey,
+        pkgKey,
+        co.channelId,
+        co.rawOrderCode,
+        co.shipmentPackageId,
+        co.orderCode,
+        co.channelLabel,
+        co.customerName,
+        stage,
+        liveReason,
+        liveCargo,
+      )
       .run()
       .catch(() => null);
     const rowObj = {
-      order_code: co.orderCode,
+      order_code: pkgKey,
+      package_key: pkgKey,
+      channel_id: co.channelId,
+      raw_order_code: co.rawOrderCode,
+      shipment_package_id: co.shipmentPackageId,
+      display_order_code: co.orderCode,
       channel_label: co.channelLabel,
       customer_name: co.customerName,
       cancel_stage: stage,
@@ -664,7 +1021,7 @@ app.get("/internal/report", async (c) => {
       acknowledged_by: null,
       deleted_at: null,
     };
-    allCancelMap.set(co.orderCode, rowObj);
+    cancelIndex.byPackageKey.set(pkgKey, rowObj);
     if (!insertRes || (insertRes.meta?.changes ?? 0) > 0) {
       activeCancelRows.unshift(rowObj);
     }
@@ -672,13 +1029,15 @@ app.get("/internal/report", async (c) => {
 
   const dhlMarketplaceDesi = resolveDhlMarketplaceDesi(agg.channels);
 
-  // Build pending rows (exclude packed orders)
+  // Build pending rows (exclude packed packages using exact packageKey / safe legacy fallback)
   const pendingRows: UnifiedOrderRow[] = agg.liveOrders
-    .filter((o) => !packedSet.has(o.orderCode))
+    .filter((o) => !lookupOrderRecord(packedIndex, tenantId, o, allLiveFreq))
     .map((o) => {
-      const lp = labelMap.get(o.orderCode);
-      const pl = picklistMap.get(o.orderCode);
+      const pkgKey = orderKeyFor(tenantId, o);
+      const lp = lookupOrderRecord(labelIndex, tenantId, o, allLiveFreq);
+      const pl = lookupOrderRecord(picklistIndex, tenantId, o, allLiveFreq);
       return {
+        packageKey: pkgKey,
         orderCode: o.orderCode,
         rawOrderCode: o.rawOrderCode,
         channelId: o.channelId,
@@ -699,8 +1058,10 @@ app.get("/internal/report", async (c) => {
         canPrintLabel: o.canPrintLabel,
         labelBlockedReason: o.labelBlockedReason,
         labelPrinted: Boolean(lp),
+        labelPrintLegacy: Boolean(lp && !lp.package_key && !lp.order_code.startsWith("v2|")),
         labelPrintedAt: lp?.printed_at ?? null,
         labelPrintedBy: lp?.printed_by ?? null,
+        labelPrintCount: lp ? Math.max(1, Number(lp.print_count ?? 1)) : 0,
         picklistPrinted: Boolean(pl),
         picklistPrintedAt: pl?.printed_at ?? null,
         picklistPrintedBy: pl?.printed_by ?? null,
@@ -718,13 +1079,33 @@ app.get("/internal/report", async (c) => {
   const unprintedBayi = pendingRows.filter((r) => r.isBayi && !r.picklistPrinted).length;
   const unackedCancels = activeCancelRows.filter((r) => !r.acknowledged_at).length;
 
+  const packedDisplayFreq = new Map<string, number>();
+  for (const r of packedRows.results) {
+    const dc = (r.display_order_code || "").trim() || r.order_code;
+    packedDisplayFreq.set(dc, (packedDisplayFreq.get(dc) ?? 0) + 1);
+  }
   const doneRows: UnifiedOrderRow[] = packedRows.results.map((r) => {
-    const lp = labelMap.get(r.order_code);
+    const pkgKey = (r.package_key || "").trim() || r.order_code;
+    const displayCode = (r.display_order_code || "").trim() || r.order_code;
+    let lp = labelIndex.byPackageKey.get(pkgKey);
+    if (!lp && (packedDisplayFreq.get(displayCode) ?? 0) === 1 && (allLiveFreq.orderCodeFreq.get(displayCode) ?? 0) <= 1) {
+      const legacyCandidate = labelIndex.byLegacyOrderCode.get(displayCode);
+      const rowCh = (r.channel_id || "").trim();
+      const effPrefix = rowCh ? (allLiveFreq.channelPrefixById.get(rowCh) ?? "") : "";
+      const hasUniquePrefix = effPrefix.length > 0 && displayCode.toUpperCase().startsWith(effPrefix);
+      if (
+        legacyCandidate &&
+        isUnambiguousLegacyMatch(allLiveFreq, rowCh, (r.shipment_package_id || "").trim(), legacyCandidate, hasUniquePrefix)
+      ) {
+        lp = legacyCandidate;
+      }
+    }
     const ms = Date.parse(r.packed_at) || 0;
     return {
-      orderCode: r.order_code,
-      rawOrderCode: r.order_code,
-      channelId: "",
+      packageKey: pkgKey,
+      orderCode: displayCode,
+      rawOrderCode: displayCode,
+      channelId: r.channel_id || "",
       channelLabel: r.channel_label || "Kanal",
       channelProvider: "tsoft_rest",
       channelColor: "#10b981",
@@ -735,8 +1116,8 @@ app.get("/internal/report", async (c) => {
       customerSub: r.customer_sub || "",
       desi: r.desi || 1,
       cargo: r.cargo || "-",
-      trackingNumber: r.tracking_number || r.order_code,
-      shipmentPackageId: "",
+      trackingNumber: r.tracking_number || displayCode,
+      shipmentPackageId: r.shipment_package_id || "",
       isBayi: false,
       isCancelled: false,
       canPrintLabel: true,
@@ -744,6 +1125,7 @@ app.get("/internal/report", async (c) => {
       labelPrinted: Boolean(lp),
       labelPrintedAt: lp?.printed_at ?? null,
       labelPrintedBy: lp?.printed_by ?? null,
+      labelPrintCount: lp ? Math.max(1, Number(lp.print_count ?? 1)) : 0,
       picklistPrinted: true,
       picklistPrintedAt: null,
       actor: r.actor,
@@ -759,6 +1141,7 @@ app.get("/internal/report", async (c) => {
   const scanErrorRows: UnifiedOrderRow[] = errorRows.results.map((r) => {
     const ms = Date.parse(r.created_at) || 0;
     return {
+      packageKey: r.id,
       orderCode: r.order_code,
       rawOrderCode: r.order_code,
       channelId: "",
@@ -781,6 +1164,7 @@ app.get("/internal/report", async (c) => {
       labelPrinted: false,
       labelPrintedAt: null,
       labelPrintedBy: null,
+      labelPrintCount: 0,
       picklistPrinted: false,
       picklistPrintedAt: null,
       actor: r.actor,
@@ -795,10 +1179,13 @@ app.get("/internal/report", async (c) => {
 
   const cancelledListRows: UnifiedOrderRow[] = activeCancelRows.slice(0, 200).map((r) => {
     const ms = Date.parse(r.detected_at) || 0;
+    const pkgKey = (r.package_key || "").trim() || r.order_code;
+    const displayCode = (r.display_order_code || "").trim() || r.order_code;
     return {
-      orderCode: r.order_code,
-      rawOrderCode: r.order_code,
-      channelId: "",
+      packageKey: pkgKey,
+      orderCode: displayCode,
+      rawOrderCode: (r.raw_order_code || "").trim() || displayCode,
+      channelId: r.channel_id || "",
       channelLabel: r.channel_label || "Kanal",
       channelProvider: "tsoft_rest",
       channelColor: "#ef4444",
@@ -810,7 +1197,7 @@ app.get("/internal/report", async (c) => {
       desi: 0,
       cargo: r.cargo || "-",
       trackingNumber: "",
-      shipmentPackageId: "",
+      shipmentPackageId: r.shipment_package_id || "",
       isBayi: false,
       isCancelled: true,
       canPrintLabel: false,
@@ -818,6 +1205,7 @@ app.get("/internal/report", async (c) => {
       labelPrinted: false,
       labelPrintedAt: null,
       labelPrintedBy: null,
+      labelPrintCount: 0,
       picklistPrinted: false,
       picklistPrintedAt: null,
       actor: null,
@@ -844,6 +1232,9 @@ app.get("/internal/report", async (c) => {
     selectedRows = selectedRows.filter(
       (r) =>
         r.orderCode.toLocaleLowerCase("tr-TR").includes(q) ||
+        r.rawOrderCode.toLocaleLowerCase("tr-TR").includes(q) ||
+        r.shipmentPackageId.toLocaleLowerCase("tr-TR").includes(q) ||
+        r.trackingNumber.toLocaleLowerCase("tr-TR").includes(q) ||
         r.customerName.toLocaleLowerCase("tr-TR").includes(q) ||
         r.customerSub.toLocaleLowerCase("tr-TR").includes(q) ||
         r.channelLabel.toLocaleLowerCase("tr-TR").includes(q),
@@ -883,8 +1274,8 @@ app.get("/internal/report", async (c) => {
   }
 
   if (tab === "pending" && !q) {
-    const pendingOrderCodeSet = new Set(pendingRows.map((r) => r.orderCode));
-    const pendingAdapterOrders = agg.liveOrders.filter((o) => pendingOrderCodeSet.has(o.orderCode));
+    const pendingKeySet = new Set(pendingRows.map((r) => r.packageKey || r.orderCode));
+    const pendingAdapterOrders = agg.liveOrders.filter((o) => pendingKeySet.has(orderKeyFor(tenantId, o)));
     if (pendingAdapterOrders.length > 0) {
       try {
         c.executionCtx.waitUntil(scheduleDhlPreRegister(db, tenantId, agg.channels, pendingAdapterOrders));
@@ -976,7 +1367,7 @@ app.get("/internal/all-orders", async (c) => {
   let cancelledCount = 0;
 
   for (const o of agg.liveOrders) {
-    const key = `${o.channelId}:${o.orderCode}`;
+    const key = orderKeyFor(tenantId, o);
     if (seen.has(key)) continue;
     seen.add(key);
 
@@ -986,6 +1377,7 @@ app.get("/internal/all-orders", async (c) => {
     else activeCount += 1;
 
     allRows.push({
+      packageKey: key,
       orderCode: o.orderCode,
       rawOrderCode: o.rawOrderCode,
       channelId: o.channelId,
@@ -1008,6 +1400,7 @@ app.get("/internal/all-orders", async (c) => {
       labelPrinted: false,
       labelPrintedAt: null,
       labelPrintedBy: null,
+      labelPrintCount: 0,
       picklistPrinted: false,
       picklistPrintedAt: null,
       actor: null,
@@ -1030,6 +1423,7 @@ app.get("/internal/all-orders", async (c) => {
       (r) =>
         r.orderCode.toLocaleLowerCase("tr-TR").includes(q) ||
         r.rawOrderCode.toLocaleLowerCase("tr-TR").includes(q) ||
+        r.shipmentPackageId.toLocaleLowerCase("tr-TR").includes(q) ||
         r.customerName.toLocaleLowerCase("tr-TR").includes(q) ||
         r.customerSub.toLocaleLowerCase("tr-TR").includes(q) ||
         r.channelLabel.toLocaleLowerCase("tr-TR").includes(q) ||
@@ -1073,18 +1467,27 @@ app.get("/internal/detail", async (c) => {
   const { db, encryptionKey } = requireEnv(c);
   await ensureOrdersHubSchema(db);
   const tenantId = c.get("tenantId");
+  const packageKey = (c.req.query("packageKey") || "").trim();
   const orderCode = (c.req.query("order") || "").trim();
-  if (!orderCode) {
-    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu gerekli." } }, 400);
+  const channelId = (c.req.query("channelId") || "").trim();
+  const shipmentPackageId = (c.req.query("shipmentPackageId") || "").trim();
+  const trackingNumber = (c.req.query("trackingNumber") || "").trim();
+
+  if (!packageKey && !orderCode) {
+    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu veya paket kimliği gerekli." } }, 400);
   }
 
   const agg = await aggregateLiveOrders(db, tenantId, encryptionKey);
-  const order =
-    agg.liveOrders.find((o) => o.orderCode === orderCode || o.rawOrderCode === orderCode) ||
-    agg.liveCancelled.find((o) => o.orderCode === orderCode || o.rawOrderCode === orderCode);
-  if (!order) {
-    return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Sipariş detayı canlı listede bulunamadı." } }, 404);
+  const resolved = resolveUniqueOrder(
+    [...agg.liveOrders, ...agg.liveCancelled],
+    agg.channels,
+    tenantId,
+    { packageKey, orderCode, channelId, shipmentPackageId, trackingNumber },
+  );
+  if (!resolved.ok) {
+    return c.json({ ok: false, error: { code: resolved.code, message: resolved.message } }, resolved.status);
   }
+  const order = resolved.order;
 
   let items = order.items;
   if (items.length === 0 && order.channelProvider === "tsoft_rest") {
@@ -1095,12 +1498,16 @@ app.get("/internal/detail", async (c) => {
   }
 
   const detail: OrderDetailResponse = {
+    packageKey: resolved.packageKey,
     orderCode: order.orderCode,
+    rawOrderCode: order.rawOrderCode,
+    channelId: order.channelId,
     channelLabel: order.channelLabel,
     customerName: order.customerName,
     customerSub: order.customerSub,
     cargo: order.cargo,
     trackingNumber: order.trackingNumber,
+    shipmentPackageId: order.shipmentPackageId,
     addressSummary: "",
     items: toOrderLineDetails(items),
   };
@@ -1157,33 +1564,76 @@ app.get("/internal/cargo-label", async (c) => {
   const { db, encryptionKey } = requireEnv(c);
   await ensureOrdersHubSchema(db);
   const tenantId = c.get("tenantId");
+  const packageKey = (c.req.query("packageKey") || "").trim();
   const orderCode = (c.req.query("order") || "").trim();
+  const channelId = (c.req.query("channelId") || "").trim();
+  const shipmentPackageId = (c.req.query("shipmentPackageId") || "").trim();
+  const trackingNumber = (c.req.query("trackingNumber") || "").trim();
   const refresh = c.req.query("refresh") === "1";
 
-  if (!orderCode) {
-    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu gerekli." } }, 400);
+  if (!packageKey && !orderCode) {
+    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu veya paket kimliği gerekli." } }, 400);
   }
 
   const agg = await aggregateLiveOrders(db, tenantId, encryptionKey);
-  const order = agg.liveOrders.find((o) => o.orderCode === orderCode || o.rawOrderCode === orderCode);
-  if (!order) {
-    return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Sipariş bulunamadı." } }, 404);
+  const resolved = resolveUniqueOrder(agg.liveOrders, agg.channels, tenantId, {
+    packageKey,
+    orderCode,
+    channelId,
+    shipmentPackageId,
+    trackingNumber,
+  });
+  if (!resolved.ok) {
+    return c.json({ ok: false, error: { code: resolved.code, message: resolved.message } }, resolved.status);
+  }
+  const order = resolved.order;
+  const resolvedPkgKey = resolved.packageKey;
+  const freq = buildOrderCodeFrequencyMaps(agg.liveOrders, agg.channels);
+  const rawOrderKey = (order.rawOrderCode || order.orderCode).trim();
+  const isUnambiguousSingleOrder =
+    (freq.orderCodeFreq.get(order.orderCode) ?? 0) === 1 &&
+    (freq.rawOrderCodeFreq.get(rawOrderKey) ?? 0) === 1;
+
+  let printRow = await db
+    .prepare(
+      `SELECT printed_by, printed_at, print_count FROM orders_label_prints
+       WHERE tenant_id = ? AND (package_key = ? OR order_code = ?) LIMIT 1`,
+    )
+    .bind(tenantId, resolvedPkgKey, resolvedPkgKey)
+    .first<{ printed_by: string; printed_at: string; print_count: number | null }>();
+  if (!printRow && isUnambiguousSingleOrder) {
+    const legacyPrint = await db
+      .prepare(
+        `SELECT order_code, package_key, channel_id, shipment_package_id, printed_by, printed_at, print_count FROM orders_label_prints
+         WHERE tenant_id = ? AND order_code = ? AND package_key = '' LIMIT 1`,
+      )
+      .bind(tenantId, order.orderCode)
+      .first<{
+        order_code: string;
+        package_key: string | null;
+        channel_id: string | null;
+        shipment_package_id: string | null;
+        printed_by: string;
+        printed_at: string;
+        print_count: number | null;
+      }>();
+    if (
+      legacyPrint &&
+      isUnambiguousLegacyMatch(freq, order.channelId, order.shipmentPackageId, legacyPrint, order.orderCode !== rawOrderKey)
+    ) {
+      printRow = legacyPrint;
+    }
   }
 
-  const printRow = await db
-    .prepare(`SELECT printed_by, printed_at FROM orders_label_prints WHERE tenant_id = ? AND order_code = ? LIMIT 1`)
-    .bind(tenantId, order.orderCode)
-    .first<{ printed_by: string; printed_at: string }>();
-
-  // Check 3-day cache first — only serve official ZPL/PNG labels whose carrier & tracking still match the live order
+  // Check 3-day cache first — keyed strictly by unique packageKey (never colliding across packages/channels)
   if (!refresh) {
-    const cached = await db
+    let cached = await db
       .prepare(
         `SELECT source, format, payload, cargo, tracking_number, created_at
          FROM orders_label_cache
-         WHERE tenant_id = ? AND order_code = ? LIMIT 1`,
+         WHERE tenant_id = ? AND (package_key = ? OR order_code = ?) LIMIT 1`,
       )
-      .bind(tenantId, order.orderCode)
+      .bind(tenantId, resolvedPkgKey, resolvedPkgKey)
       .first<{
         source: string;
         format: "zpl" | "png" | "fallback";
@@ -1192,6 +1642,33 @@ app.get("/internal/cargo-label", async (c) => {
         tracking_number: string;
         created_at: string;
       }>();
+    if (!cached && isUnambiguousSingleOrder) {
+      const legacyCached = await db
+        .prepare(
+          `SELECT order_code, package_key, channel_id, shipment_package_id, source, format, payload, cargo, tracking_number, created_at
+           FROM orders_label_cache
+           WHERE tenant_id = ? AND order_code = ? AND package_key = '' LIMIT 1`,
+        )
+        .bind(tenantId, order.orderCode)
+        .first<{
+          order_code: string;
+          package_key: string | null;
+          channel_id: string | null;
+          shipment_package_id: string | null;
+          source: string;
+          format: "zpl" | "png" | "fallback";
+          payload: string;
+          cargo: string;
+          tracking_number: string;
+          created_at: string;
+        }>();
+      if (
+        legacyCached &&
+        isUnambiguousLegacyMatch(freq, order.channelId, order.shipmentPackageId, legacyCached, order.orderCode !== rawOrderKey)
+      ) {
+        cached = legacyCached;
+      }
+    }
 
     const carrierMatches = !cached?.cargo || !order.cargo || cached.cargo === order.cargo;
     const hasDistinctLiveTracking =
@@ -1214,7 +1691,11 @@ app.get("/internal/cargo-label", async (c) => {
       const margin = await getCarrierMargin(db, tenantId, order.cargo || cached.cargo || "default");
       const layout = getCarrierZplLayout(order.cargo || cached.cargo || "", cached.source || "");
       const base: CargoLabelResponse = {
+        packageKey: resolvedPkgKey,
         orderCode: order.orderCode,
+        rawOrderCode: order.rawOrderCode,
+        channelId: order.channelId,
+        shipmentPackageId: order.shipmentPackageId,
         source: `${cached.source} (Önbellek)`,
         format: cached.format,
         ...(cached.format === "zpl" ? { zpl: cached.payload, zplSize: layout.zplSize, zplRotation: layout.zplRotation } : {}),
@@ -1227,6 +1708,7 @@ app.get("/internal/cargo-label", async (c) => {
         margin,
         printedAt: printRow?.printed_at ?? null,
         printedBy: printRow?.printed_by ?? null,
+        printCount: printRow ? Math.max(1, Number(printRow.print_count ?? 1)) : 0,
       };
       return c.json({ ok: true, data: base });
     }
@@ -1356,14 +1838,20 @@ app.get("/internal/cargo-label", async (c) => {
 
   const fallbackData = format === "fallback" ? buildFallbackLabelData(orderWithItems) : undefined;
 
-  // Only cache official ZPL / PNG labels (avoid caching transient fallbacks or pending-branch errors)
+  // Only cache official ZPL / PNG labels, keyed strictly by unique packageKey
   if (official && (zpl || imageDataUrl)) {
     const cachePayload = format === "zpl" ? zpl || "" : imageDataUrl || "";
     await db
       .prepare(
-        `INSERT INTO orders_label_cache (tenant_id, order_code, source, format, payload, cargo, tracking_number, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        `INSERT INTO orders_label_cache
+           (tenant_id, order_code, package_key, channel_id, raw_order_code, shipment_package_id,
+            source, format, payload, cargo, tracking_number, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
          ON CONFLICT(tenant_id, order_code) DO UPDATE SET
+           package_key = excluded.package_key,
+           channel_id = excluded.channel_id,
+           raw_order_code = excluded.raw_order_code,
+           shipment_package_id = excluded.shipment_package_id,
            source = excluded.source,
            format = excluded.format,
            payload = excluded.payload,
@@ -1371,13 +1859,29 @@ app.get("/internal/cargo-label", async (c) => {
            tracking_number = excluded.tracking_number,
            created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`,
       )
-      .bind(tenantId, order.orderCode, source, format, cachePayload, order.cargo, resolvedTracking)
+      .bind(
+        tenantId,
+        resolvedPkgKey,
+        resolvedPkgKey,
+        order.channelId,
+        order.rawOrderCode,
+        order.shipmentPackageId,
+        source,
+        format,
+        cachePayload,
+        order.cargo,
+        resolvedTracking,
+      )
       .run()
       .catch(() => null);
   }
 
   const response: CargoLabelResponse = {
+    packageKey: resolvedPkgKey,
     orderCode: order.orderCode,
+    rawOrderCode: order.rawOrderCode,
+    channelId: order.channelId,
+    shipmentPackageId: order.shipmentPackageId,
     source,
     format,
     ...(zpl ? { zpl, zplSize, zplRotation } : {}),
@@ -1393,47 +1897,161 @@ app.get("/internal/cargo-label", async (c) => {
     margin,
     printedAt: printRow?.printed_at ?? null,
     printedBy: printRow?.printed_by ?? null,
+    printCount: printRow ? Math.max(1, Number(printRow.print_count ?? 1)) : 0,
   };
 
   return c.json({ ok: true, data: response });
 });
 
-app.post("/internal/cargo-label/mark-printed", async (c) => {
+// Read only the requested packages. Never fetch carrier data for tick updates.
+app.post("/internal/cargo-label/print-status", async (c) => {
   const { db } = requireEnv(c);
+  const tenantId = c.get("tenantId");
+  const body = await c.req.json<{ packageKeys?: unknown }>().catch(() => null);
+  const keys = body?.packageKeys;
+  if (!Array.isArray(keys) || !keys.length || keys.length > 500 ||
+      keys.some((key: unknown) => typeof key !== "string" || key.length > 1024)) {
+    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Paket listesi geçersiz." } }, 400);
+  }
+  const unique = [...new Set<string>(keys)];
+  if (unique.some(key => parseOrderPackageKey(key)?.tenantId !== tenantId)) {
+    return c.json({ ok: false, error: { code: "FORBIDDEN", message: "Paket kimliği doğrulanamadı." } }, 403);
+  }
+  await ensureOrdersHubSchema(db);
+  const rows = await db.prepare(
+    `SELECT COALESCE(NULLIF(package_key,''),order_code) AS packageKey,
+            printed_by AS printedBy, printed_at AS printedAt, print_count AS printCount
+       FROM orders_label_prints WHERE tenant_id = ? AND
+       (package_key IN (SELECT value FROM json_each(?))
+        OR (COALESCE(package_key,'') = '' AND order_code IN (SELECT value FROM json_each(?))))`,
+  ).bind(tenantId, JSON.stringify(unique), JSON.stringify(unique)).all();
+  c.header("Cache-Control", "no-store");
+  return c.json({ ok: true, data: rows.results });
+});
+
+app.post("/internal/cargo-label/mark-printed", async (c) => {
+  const { db, encryptionKey } = requireEnv(c);
   await ensureOrdersHubSchema(db);
   const tenantId = c.get("tenantId");
   const actor = c.get("actor");
-  const body = (await c.req.json().catch(() => ({}))) as { orderCode?: string };
+  const body = (await c.req.json().catch(() => ({}))) as {
+    orderCode?: string;
+    packageKey?: string;
+    channelId?: string;
+    rawOrderCode?: string;
+    shipmentPackageId?: string;
+    trackingNumber?: string;
+  };
   const orderCode = (body.orderCode || "").trim();
-  if (!orderCode) {
-    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu gerekli." } }, 400);
+  const explicitPkgKey = (body.packageKey || "").trim();
+  const channelId = (body.channelId || "").trim();
+  const rawOrderCode = (body.rawOrderCode || "").trim();
+  const shipmentPackageId = (body.shipmentPackageId || "").trim();
+  const trackingNumber = (body.trackingNumber || "").trim();
+
+  if (!explicitPkgKey && !orderCode) {
+    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu veya paket kimliği gerekli." } }, 400);
   }
+
+  // Server-side tenant & channel isolation verification
+  if (explicitPkgKey || channelId) {
+    const channels = await loadTenantOrderChannels(db, tenantId, encryptionKey);
+    const allowedChannelIds = new Set(channels.map((ch) => ch.id));
+    const check = validateTenantPackageKey(explicitPkgKey, tenantId, allowedChannelIds);
+    if (!check.ok) {
+      return c.json({ ok: false, error: { code: "FORBIDDEN", message: check.message } }, 403);
+    }
+    if (channelId && !allowedChannelIds.has(channelId)) {
+      return c.json(
+        { ok: false, error: { code: "FORBIDDEN", message: "İstenen mağaza veya satış kanalı bu firmaya ait değil." } },
+        403,
+      );
+    }
+  }
+
+  const storageKey =
+    explicitPkgKey ||
+    (channelId
+      ? buildOrderPackageKey({
+          tenantId,
+          channelId,
+          rawOrderCode: rawOrderCode || orderCode,
+          orderCode,
+          shipmentPackageId,
+          trackingNumber,
+        })
+      : orderCode);
+
+  const packageKeyCol = storageKey.startsWith("v2|") ? storageKey : "";
+
   await db
     .prepare(
-      `INSERT INTO orders_label_prints (tenant_id, order_code, printed_by, printed_at)
-       VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      `INSERT INTO orders_label_prints
+         (tenant_id, order_code, package_key, channel_id, raw_order_code, shipment_package_id, tracking_number, printed_by, printed_at, print_count)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 1)
        ON CONFLICT(tenant_id, order_code) DO UPDATE SET
+         package_key = CASE WHEN excluded.package_key != '' THEN excluded.package_key ELSE orders_label_prints.package_key END,
+         channel_id = CASE WHEN excluded.channel_id != '' THEN excluded.channel_id ELSE orders_label_prints.channel_id END,
+         raw_order_code = CASE WHEN excluded.raw_order_code != '' THEN excluded.raw_order_code ELSE orders_label_prints.raw_order_code END,
+         shipment_package_id = CASE WHEN excluded.shipment_package_id != '' THEN excluded.shipment_package_id ELSE orders_label_prints.shipment_package_id END,
+         tracking_number = CASE WHEN excluded.tracking_number != '' THEN excluded.tracking_number ELSE orders_label_prints.tracking_number END,
          printed_by = excluded.printed_by,
-         printed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`,
+         printed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+         print_count = COALESCE(orders_label_prints.print_count, 1) + 1`,
     )
-    .bind(tenantId, orderCode, actor)
+    .bind(
+      tenantId,
+      storageKey,
+      packageKeyCol,
+      channelId,
+      rawOrderCode || orderCode,
+      shipmentPackageId,
+      trackingNumber,
+      actor,
+    )
     .run();
-  return c.json({ ok: true, data: { orderCode, printed: true } });
+
+  const updated = await db
+    .prepare(`SELECT print_count FROM orders_label_prints WHERE tenant_id = ? AND order_code = ? LIMIT 1`)
+    .bind(tenantId, storageKey)
+    .first<{ print_count: number | null }>();
+
+  return c.json({
+    ok: true,
+    data: {
+      orderCode: orderCode || storageKey,
+      packageKey: packageKeyCol || storageKey,
+      printed: true,
+      printCount: Math.max(1, Number(updated?.print_count ?? 1)),
+    },
+  });
 });
 
 app.delete("/internal/cargo-label/mark-printed", async (c) => {
   const { db } = requireEnv(c);
   await ensureOrdersHubSchema(db);
   const tenantId = c.get("tenantId");
+  const packageKey = (c.req.query("packageKey") || "").trim();
   const orderCode = (c.req.query("order") || "").trim();
-  if (!orderCode) {
-    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu gerekli." } }, 400);
+  if (!packageKey && !orderCode) {
+    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu veya paket kimliği gerekli." } }, 400);
   }
-  await db
-    .prepare(`DELETE FROM orders_label_prints WHERE tenant_id = ? AND order_code = ?`)
-    .bind(tenantId, orderCode)
-    .run();
-  return c.json({ ok: true, data: { orderCode, printed: false } });
+  const keyCheck = validateTenantPackageKey(packageKey, tenantId);
+  if (!keyCheck.ok) {
+    return c.json({ ok: false, error: { code: "FORBIDDEN", message: keyCheck.message } }, 403);
+  }
+  if (packageKey) {
+    await db
+      .prepare(`DELETE FROM orders_label_prints WHERE tenant_id = ? AND (package_key = ? OR order_code = ?)`)
+      .bind(tenantId, packageKey, packageKey)
+      .run();
+  } else {
+    await db
+      .prepare(`DELETE FROM orders_label_prints WHERE tenant_id = ? AND order_code = ?`)
+      .bind(tenantId, orderCode)
+      .run();
+  }
+  return c.json({ ok: true, data: { orderCode: orderCode || packageKey, packageKey: packageKey || orderCode, printed: false } });
 });
 
 app.put("/internal/cargo-label/margin", async (c) => {
@@ -1473,24 +2091,29 @@ app.get("/internal/cargo-query", async (c) => {
   const { db, encryptionKey } = requireEnv(c);
   await ensureOrdersHubSchema(db);
   const tenantId = c.get("tenantId");
+  const packageKey = (c.req.query("packageKey") || "").trim();
   const orderCode = (c.req.query("order") || "").trim();
-  if (!orderCode) {
+  const channelId = (c.req.query("channelId") || "").trim();
+  const shipmentPackageId = (c.req.query("shipmentPackageId") || "").trim();
+  const trackingNumber = (c.req.query("trackingNumber") || "").trim();
+
+  if (!packageKey && !orderCode) {
     return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sorgulanacak sipariş kodu gerekli." } }, 400);
   }
 
   const agg = await aggregateLiveOrders(db, tenantId, encryptionKey);
-  const order = agg.liveOrders.find(
-    (o) =>
-      o.orderCode.toLowerCase() === orderCode.toLowerCase() ||
-      o.rawOrderCode.toLowerCase() === orderCode.toLowerCase(),
-  );
+  const resolved = resolveUniqueOrder(agg.liveOrders, agg.channels, tenantId, {
+    packageKey,
+    orderCode,
+    channelId,
+    shipmentPackageId,
+    trackingNumber,
+  });
 
-  if (!order) {
-    return c.json(
-      { ok: false, error: { code: "NOT_FOUND", message: `"${orderCode}" aktif bekleyen siparişlerde bulunamadı.` } },
-      404,
-    );
+  if (!resolved.ok) {
+    return c.json({ ok: false, error: { code: resolved.code, message: resolved.message } }, resolved.status);
   }
+  const order = resolved.order;
 
   const channel = agg.channels.find((ch) => ch.id === order.channelId);
   const steps: CargoQueryStep[] = [
@@ -1501,10 +2124,13 @@ app.get("/internal/cargo-query", async (c) => {
       status: 200,
       ok: true,
       durationMs: 1,
-      requestPreview: `orderCode=${order.orderCode}`,
+      requestPreview: `orderCode=${order.orderCode} | packageKey=${resolved.packageKey}`,
       responsePreview: JSON.stringify(
         {
+          packageKey: resolved.packageKey,
+          channelId: order.channelId,
           channelLabel: order.channelLabel,
+          rawOrderCode: order.rawOrderCode,
           processStatus: order.processStatus,
           cargo: order.cargo,
           trackingNumber: order.trackingNumber,
@@ -1572,9 +2198,13 @@ app.get("/internal/cargo-query", async (c) => {
   }
 
   const trace: CargoQueryTraceResponse = {
+    packageKey: resolved.packageKey,
     orderCode: order.orderCode,
+    rawOrderCode: order.rawOrderCode,
+    channelId: order.channelId,
     channelLabel: order.channelLabel,
     trackingNumber: order.trackingNumber,
+    shipmentPackageId: order.shipmentPackageId,
     cargo: order.cargo,
     steps,
   };
@@ -1593,21 +2223,33 @@ app.get("/internal/picklist", async (c) => {
 
   const [agg, packedRows, labelRows, pickRows] = await Promise.all([
     aggregateLiveOrders(db, tenantId, encryptionKey),
-    db.prepare(`SELECT order_code FROM orders_packing WHERE tenant_id = ?`).bind(tenantId).all<{ order_code: string }>(),
-    db.prepare(`SELECT order_code FROM orders_label_prints WHERE tenant_id = ?`).bind(tenantId).all<{ order_code: string }>(),
-    db.prepare(`SELECT order_code FROM orders_picklist_prints WHERE tenant_id = ?`).bind(tenantId).all<{ order_code: string }>(),
+    db
+      .prepare(`SELECT order_code, package_key, channel_id, shipment_package_id FROM orders_packing WHERE tenant_id = ?`)
+      .bind(tenantId)
+      .all<{ order_code: string; package_key: string | null; channel_id: string | null; shipment_package_id: string | null }>(),
+    db
+      .prepare(`SELECT order_code, package_key, channel_id, shipment_package_id FROM orders_label_prints WHERE tenant_id = ?`)
+      .bind(tenantId)
+      .all<{ order_code: string; package_key: string | null; channel_id: string | null; shipment_package_id: string | null }>(),
+    db
+      .prepare(`SELECT order_code, package_key, channel_id, shipment_package_id FROM orders_picklist_prints WHERE tenant_id = ?`)
+      .bind(tenantId)
+      .all<{ order_code: string; package_key: string | null; channel_id: string | null; shipment_package_id: string | null }>(),
   ]);
 
-  const packedSet = new Set(packedRows.results.map((r) => r.order_code));
-  const labelSet = new Set(labelRows.results.map((r) => r.order_code));
-  const pickSet = new Set(pickRows.results.map((r) => r.order_code));
+  const packedIndex = buildOrderLookupIndex(packedRows.results);
+  const labelIndex = buildOrderLookupIndex(labelRows.results);
+  const pickIndex = buildOrderLookupIndex(pickRows.results);
+  const freq = buildOrderCodeFrequencyMaps(agg.liveOrders, agg.channels);
 
   const targetOrders = agg.liveOrders.filter((o) => {
-    if (packedSet.has(o.orderCode)) return false;
+    if (lookupOrderRecord(packedIndex, tenantId, o, freq)) return false;
+    const isPickPrinted = Boolean(lookupOrderRecord(pickIndex, tenantId, o, freq));
+    const isLabelPrinted = Boolean(lookupOrderRecord(labelIndex, tenantId, o, freq));
     if (scope === "bayi") {
-      return o.isBayi && (includeAll || !pickSet.has(o.orderCode));
+      return o.isBayi && (includeAll || !isPickPrinted);
     }
-    return !o.isBayi && (includeAll || (!pickSet.has(o.orderCode) && !labelSet.has(o.orderCode)));
+    return !o.isBayi && (includeAll || (!isPickPrinted && !isLabelPrinted));
   });
 
   // Hydrate T-Soft line items for orders that don't have lines yet in controlled batches (up to 250 orders)
@@ -1629,66 +2271,126 @@ app.get("/internal/picklist", async (c) => {
   }
 
   const enriched = await enrichPicklistOrders(db, tenantId, encryptionKey, agg.channels, hydrated);
-  const data = scope === "bayi" ? buildBayiPicklist(enriched) : buildNormalPicklist(enriched);
+  const data = scope === "bayi" ? buildBayiPicklist(enriched, tenantId) : buildNormalPicklist(enriched, tenantId);
   return c.json({ ok: true, data });
 });
 
 app.post("/internal/picklist/mark-printed", async (c) => {
-  const { db } = requireEnv(c);
+  const { db, encryptionKey } = requireEnv(c);
   await ensureOrdersHubSchema(db);
   const tenantId = c.get("tenantId");
   const actor = c.get("actor");
-  const body = (await c.req.json().catch(() => ({}))) as { orderCodes?: string[]; scope?: "normal" | "bayi" };
-  const codes = Array.isArray(body.orderCodes) ? body.orderCodes.filter((x) => typeof x === "string" && x.trim()) : [];
+  const body = (await c.req.json().catch(() => ({}))) as {
+    orderCodes?: string[];
+    packageKeys?: string[];
+    scope?: "normal" | "bayi";
+  };
+
+  const rawPackageKeys = Array.from(
+    new Set(
+      Array.isArray(body.packageKeys)
+        ? body.packageKeys.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+        : [],
+    ),
+  );
+  const rawOrderCodes = Array.from(
+    new Set(
+      Array.isArray(body.orderCodes)
+        ? body.orderCodes.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+        : [],
+    ),
+  );
+
+  // Server-side tenant & channel isolation verification for packageKeys
+  if (rawPackageKeys.length > 0) {
+    const channels = await loadTenantOrderChannels(db, tenantId, encryptionKey);
+    const allowedChannelIds = new Set(channels.map((ch) => ch.id));
+    for (const pk of rawPackageKeys) {
+      const check = validateTenantPackageKey(pk, tenantId, allowedChannelIds);
+      if (!check.ok) {
+        return c.json({ ok: false, error: { code: "FORBIDDEN", message: check.message } }, 403);
+      }
+    }
+  }
+
+  const keysToMark = rawPackageKeys.length > 0 ? rawPackageKeys : rawOrderCodes;
   const scope = body.scope === "bayi" ? "bayi" : "normal";
 
-  if (codes.length > 0) {
+  const BATCH_SIZE = 50;
+  for (let i = 0; i < keysToMark.length; i += BATCH_SIZE) {
+    const chunk = keysToMark.slice(i, i + BATCH_SIZE);
     await db.batch(
-      codes.map((code) =>
-        db
+      chunk.map((code) => {
+        const parsed = parseOrderPackageKey(code);
+        const pkgCol = code.startsWith("v2|") ? code : "";
+        return db
           .prepare(
-            `INSERT INTO orders_picklist_prints (tenant_id, order_code, scope, printed_by, printed_at)
-             VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            `INSERT INTO orders_picklist_prints
+               (tenant_id, order_code, package_key, channel_id, raw_order_code, shipment_package_id, scope, printed_by, printed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
              ON CONFLICT(tenant_id, order_code) DO UPDATE SET
+               package_key = CASE WHEN excluded.package_key != '' THEN excluded.package_key ELSE orders_picklist_prints.package_key END,
                scope = excluded.scope,
                printed_by = excluded.printed_by,
                printed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`,
           )
-          .bind(tenantId, code.trim(), scope, actor),
-      ),
+          .bind(
+            tenantId,
+            code,
+            pkgCol,
+            parsed?.channelId ?? "",
+            parsed?.rawOrderCode ?? code,
+            parsed?.discriminatorType === "pkg" ? parsed.discriminatorValue : "",
+            scope,
+            actor,
+          );
+      }),
     );
   }
-  return c.json({ ok: true, data: { markedCount: codes.length } });
+  return c.json({ ok: true, data: { markedCount: keysToMark.length } });
 });
 
 app.delete("/internal/picklist/mark-printed", async (c) => {
   const { db } = requireEnv(c);
   await ensureOrdersHubSchema(db);
   const tenantId = c.get("tenantId");
+  const packageKey = (c.req.query("packageKey") || "").trim();
   const orderCode = (c.req.query("order") || "").trim();
-  if (!orderCode) {
-    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu gerekli." } }, 400);
+  if (!packageKey && !orderCode) {
+    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu veya paket kimliği gerekli." } }, 400);
   }
-  await db
-    .prepare(`DELETE FROM orders_picklist_prints WHERE tenant_id = ? AND order_code = ?`)
-    .bind(tenantId, orderCode)
-    .run();
-  return c.json({ ok: true, data: { orderCode, printed: false } });
+  const check = validateTenantPackageKey(packageKey, tenantId);
+  if (!check.ok) {
+    return c.json({ ok: false, error: { code: "FORBIDDEN", message: check.message } }, 403);
+  }
+  if (packageKey) {
+    await db
+      .prepare(`DELETE FROM orders_picklist_prints WHERE tenant_id = ? AND (package_key = ? OR order_code = ?)`)
+      .bind(tenantId, packageKey, packageKey)
+      .run();
+  } else {
+    await db
+      .prepare(`DELETE FROM orders_picklist_prints WHERE tenant_id = ? AND order_code = ?`)
+      .bind(tenantId, orderCode)
+      .run();
+  }
+  return c.json({ ok: true, data: { orderCode: orderCode || packageKey, packageKey: packageKey || orderCode, printed: false } });
 });
 
 app.post("/internal/picklist/recalc", async (c) => {
   const { db } = requireEnv(c);
   await ensureOrdersHubSchema(db);
   const tenantId = c.get("tenantId");
-  // Reset picklist print flags for non-bayi orders that have NOT had their cargo label printed yet
+  // Reset picklist print flags for non-bayi orders/packages that have NOT had their cargo label printed yet
   const res = await db
     .prepare(
       `DELETE FROM orders_picklist_prints
        WHERE tenant_id = ?
          AND scope = 'normal'
-         AND order_code NOT IN (SELECT order_code FROM orders_label_prints WHERE tenant_id = ?)`,
+         AND order_code NOT IN (SELECT order_code FROM orders_label_prints WHERE tenant_id = ?)
+         AND (package_key = '' OR package_key NOT IN (SELECT package_key FROM orders_label_prints WHERE tenant_id = ? AND package_key != ''))`,
     )
-    .bind(tenantId, tenantId)
+    .bind(tenantId, tenantId, tenantId)
     .run();
   return c.json({ ok: true, data: { resetCount: res.meta.changes ?? 0 } });
 });
@@ -1700,27 +2402,43 @@ app.post("/internal/cancellations/ack", async (c) => {
   await ensureOrdersHubSchema(db);
   const tenantId = c.get("tenantId");
   const actor = c.get("actor");
-  const body = (await c.req.json().catch(() => ({}))) as { orderCode?: string };
+  const body = (await c.req.json().catch(() => ({}))) as { orderCode?: string; packageKey?: string };
+  const packageKey = (body.packageKey || "").trim();
   const orderCode = (body.orderCode || "").trim();
-  if (!orderCode) {
-    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu gerekli." } }, 400);
+  if (!packageKey && !orderCode) {
+    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu veya paket kimliği gerekli." } }, 400);
   }
-  await db
-    .prepare(
-      `UPDATE orders_cancellations
-       SET acknowledged_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), acknowledged_by = ?
-       WHERE tenant_id = ? AND order_code = ?`,
-    )
-    .bind(actor, tenantId, orderCode)
-    .run();
-  return c.json({ ok: true, data: { orderCode, acknowledged: true, acknowledgedBy: actor } });
+  const check = validateTenantPackageKey(packageKey, tenantId);
+  if (!check.ok) {
+    return c.json({ ok: false, error: { code: "FORBIDDEN", message: check.message } }, 403);
+  }
+  if (packageKey) {
+    await db
+      .prepare(
+        `UPDATE orders_cancellations
+         SET acknowledged_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), acknowledged_by = ?
+         WHERE tenant_id = ? AND (package_key = ? OR order_code = ?)`,
+      )
+      .bind(actor, tenantId, packageKey, packageKey)
+      .run();
+  } else {
+    await db
+      .prepare(
+        `UPDATE orders_cancellations
+         SET acknowledged_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), acknowledged_by = ?
+         WHERE tenant_id = ? AND order_code = ?`,
+      )
+      .bind(actor, tenantId, orderCode)
+      .run();
+  }
+  return c.json({ ok: true, data: { orderCode: orderCode || packageKey, packageKey: packageKey || orderCode, acknowledged: true, acknowledgedBy: actor } });
 });
 
 app.post("/internal/cancellations/delete", async (c) => {
   const { db } = requireEnv(c);
   await ensureOrdersHubSchema(db);
   const tenantId = c.get("tenantId");
-  const body = (await c.req.json().catch(() => ({}))) as { orderCode?: string; all?: boolean };
+  const body = (await c.req.json().catch(() => ({}))) as { orderCode?: string; packageKey?: string; all?: boolean };
   if (body.all) {
     await db
       .prepare(
@@ -1732,19 +2450,35 @@ app.post("/internal/cancellations/delete", async (c) => {
       .run();
     return c.json({ ok: true, data: { deletedAll: true } });
   }
+  const packageKey = (body.packageKey || "").trim();
   const orderCode = (body.orderCode || "").trim();
-  if (!orderCode) {
-    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu gerekli." } }, 400);
+  if (!packageKey && !orderCode) {
+    return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu veya paket kimliği gerekli." } }, 400);
   }
-  await db
-    .prepare(
-      `UPDATE orders_cancellations
-       SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-       WHERE tenant_id = ? AND order_code = ?`,
-    )
-    .bind(tenantId, orderCode)
-    .run();
-  return c.json({ ok: true, data: { orderCode, deleted: true } });
+  const check = validateTenantPackageKey(packageKey, tenantId);
+  if (!check.ok) {
+    return c.json({ ok: false, error: { code: "FORBIDDEN", message: check.message } }, 403);
+  }
+  if (packageKey) {
+    await db
+      .prepare(
+        `UPDATE orders_cancellations
+         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE tenant_id = ? AND (package_key = ? OR order_code = ?)`,
+      )
+      .bind(tenantId, packageKey, packageKey)
+      .run();
+  } else {
+    await db
+      .prepare(
+        `UPDATE orders_cancellations
+         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE tenant_id = ? AND order_code = ?`,
+      )
+      .bind(tenantId, orderCode)
+      .run();
+  }
+  return c.json({ ok: true, data: { orderCode: orderCode || packageKey, packageKey: packageKey || orderCode, deleted: true } });
 });
 
 export default app;

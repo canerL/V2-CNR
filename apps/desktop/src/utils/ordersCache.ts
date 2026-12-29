@@ -2,6 +2,7 @@ import type {
   AllOrdersResponse,
   OrderChannelConnectionSummary,
   OrdersReportResponse,
+  UnifiedOrderRow,
 } from "@omni-commerce/shared-contracts";
 
 interface CacheEntry<T> {
@@ -43,4 +44,22 @@ export function invalidateOrdersCaches(): void {
   allOrdersCache.clear();
   reportCache.clear();
   channelsCache = null;
+}
+
+// Store labels are editable and may be identical across marketplace accounts.
+export function getOrderChannelOptions(rows: readonly UnifiedOrderRow[]) {
+  const labels = new Map<string, string>();
+  for (const row of rows) {
+    if (row.channelId) labels.set(row.channelId, row.channelLabel || row.channelId);
+  }
+  const counts = new Map<string, number>();
+  for (const label of labels.values()) counts.set(label, (counts.get(label) ?? 0) + 1);
+  return Array.from(labels, ([id, label]) => ({
+    id,
+    label: counts.get(label) === 1 ? label : `${label} (${id})`,
+  })).sort((a, b) => a.label.localeCompare(b.label, "tr"));
+}
+
+export function filterOrderChannel(rows: readonly UnifiedOrderRow[], channelId: string): readonly UnifiedOrderRow[] {
+  return channelId === "all" ? rows : rows.filter(row => row.channelId === channelId);
 }

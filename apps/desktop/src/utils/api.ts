@@ -32,7 +32,10 @@ import type {
   StorefrontPullProductsResult,
   StorefrontPushModelResult,
   StorefrontRelatedProduct,
+  StorefrontRepairVariantsResult,
   VariantLastMovementInfo,
+  VariantRepairApprovalSnapshot,
+  VariantRepairCheckType,
   AllOrdersResponse,
   CargoLabelResponse,
   CargoQueryTraceResponse,
@@ -885,6 +888,34 @@ export async function apiConnectPushStorefrontModel(
   );
 }
 
+export async function apiConnectRepairStorefrontVariants(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+  payload: {
+    readonly connectionId: string;
+    readonly groupKey?: string;
+    readonly mode: "preview" | "apply" | "rollback";
+    readonly checkTypes?: readonly VariantRepairCheckType[];
+    readonly approvedChanges?: readonly VariantRepairApprovalSnapshot[];
+    readonly batchId?: string;
+    readonly snapshotIds?: readonly string[];
+    readonly offset?: number;
+    readonly limit?: number;
+  },
+): Promise<ApiCallResult<StorefrontRepairVariantsResult>> {
+  return requestGateway(
+    gatewayUrl,
+    token,
+    `/api/v1/connect/storefronts/${encodeURIComponent(id)}/repair-variants`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    120000,
+  );
+}
+
 export async function apiConnectToggleStorefrontDealer(
   gatewayUrl: string,
   token: string,
@@ -1147,15 +1178,39 @@ export async function apiOrdersFetchAll(
   );
 }
 
+export interface OrderPackageRequestTarget {
+  readonly orderCode: string;
+  readonly packageKey?: string | undefined;
+  readonly rawOrderCode?: string | undefined;
+  readonly channelId?: string | undefined;
+  readonly shipmentPackageId?: string | undefined;
+  readonly trackingNumber?: string | undefined;
+}
+
+function buildOrderTargetParams(target: string | OrderPackageRequestTarget): URLSearchParams {
+  const params = new URLSearchParams();
+  if (typeof target === "string") {
+    params.set("order", target);
+    return params;
+  }
+  if (target.orderCode) params.set("order", target.orderCode);
+  if (target.packageKey) params.set("packageKey", target.packageKey);
+  if (target.channelId) params.set("channelId", target.channelId);
+  if (target.shipmentPackageId) params.set("shipmentPackageId", target.shipmentPackageId);
+  if (target.trackingNumber) params.set("trackingNumber", target.trackingNumber);
+  return params;
+}
+
 export async function apiOrdersFetchDetail(
   gatewayUrl: string,
   token: string,
-  orderCode: string,
+  target: string | OrderPackageRequestTarget,
 ): Promise<ApiCallResult<OrderDetailResponse>> {
+  const params = buildOrderTargetParams(target);
   return requestGateway<OrderDetailResponse>(
     gatewayUrl,
     token,
-    `/api/v1/orders/detail?order=${encodeURIComponent(orderCode)}`,
+    `/api/v1/orders/detail?${params.toString()}`,
     { method: "GET" },
     20000,
   );
@@ -1164,28 +1219,55 @@ export async function apiOrdersFetchDetail(
 export async function apiOrdersFetchCargoLabel(
   gatewayUrl: string,
   token: string,
-  orderCode: string,
+  target: string | OrderPackageRequestTarget,
   refresh = false,
 ): Promise<ApiCallResult<CargoLabelResponse>> {
+  const params = buildOrderTargetParams(target);
+  if (refresh) params.set("refresh", "1");
   return requestGateway<CargoLabelResponse>(
     gatewayUrl,
     token,
-    `/api/v1/orders/cargo-label?order=${encodeURIComponent(orderCode)}${refresh ? "&refresh=1" : ""}`,
+    `/api/v1/orders/cargo-label?${params.toString()}`,
     { method: "GET" },
     25000,
   );
 }
 
+export interface LabelPrintStatus {
+  readonly packageKey: string;
+  readonly printedBy: string;
+  readonly printedAt: string;
+  readonly printCount: number;
+}
+
+export async function apiOrdersLabelPrintStatus(
+  gatewayUrl: string, token: string, packageKeys: readonly string[],
+): Promise<ApiCallResult<LabelPrintStatus[]>> {
+  return requestGateway(gatewayUrl, token, "/api/v1/orders/cargo-label/print-status",
+    { method: "POST", body: JSON.stringify({ packageKeys }) }, 10000);
+}
+
 export async function apiOrdersMarkLabelPrinted(
   gatewayUrl: string,
   token: string,
-  orderCode: string,
-): Promise<ApiCallResult<{ readonly orderCode: string; readonly printed: boolean }>> {
+  target: string | OrderPackageRequestTarget,
+): Promise<ApiCallResult<{ readonly orderCode: string; readonly packageKey?: string; readonly printed: boolean; readonly printCount?: number }>> {
+  const payload =
+    typeof target === "string"
+      ? { orderCode: target }
+      : {
+          orderCode: target.orderCode,
+          ...(target.packageKey ? { packageKey: target.packageKey } : {}),
+          ...(target.rawOrderCode ? { rawOrderCode: target.rawOrderCode } : {}),
+          ...(target.channelId ? { channelId: target.channelId } : {}),
+          ...(target.shipmentPackageId ? { shipmentPackageId: target.shipmentPackageId } : {}),
+          ...(target.trackingNumber ? { trackingNumber: target.trackingNumber } : {}),
+        };
   return requestGateway(
     gatewayUrl,
     token,
     "/api/v1/orders/cargo-label/mark-printed",
-    { method: "POST", body: JSON.stringify({ orderCode }) },
+    { method: "POST", body: JSON.stringify(payload) },
     15000,
   );
 }
@@ -1193,12 +1275,13 @@ export async function apiOrdersMarkLabelPrinted(
 export async function apiOrdersUnmarkLabelPrinted(
   gatewayUrl: string,
   token: string,
-  orderCode: string,
-): Promise<ApiCallResult<{ readonly orderCode: string; readonly printed: boolean }>> {
+  target: string | OrderPackageRequestTarget,
+): Promise<ApiCallResult<{ readonly orderCode: string; readonly packageKey?: string; readonly printed: boolean }>> {
+  const params = buildOrderTargetParams(target);
   return requestGateway(
     gatewayUrl,
     token,
-    `/api/v1/orders/cargo-label/mark-printed?order=${encodeURIComponent(orderCode)}`,
+    `/api/v1/orders/cargo-label/mark-printed?${params.toString()}`,
     { method: "DELETE" },
     15000,
   );
@@ -1221,12 +1304,13 @@ export async function apiOrdersSaveLabelMargin(
 export async function apiOrdersCargoQuery(
   gatewayUrl: string,
   token: string,
-  orderCode: string,
+  target: string | OrderPackageRequestTarget,
 ): Promise<ApiCallResult<CargoQueryTraceResponse>> {
+  const params = buildOrderTargetParams(target);
   return requestGateway<CargoQueryTraceResponse>(
     gatewayUrl,
     token,
-    `/api/v1/orders/cargo-query?order=${encodeURIComponent(orderCode)}`,
+    `/api/v1/orders/cargo-query?${params.toString()}`,
     { method: "GET" },
     25000,
   );
@@ -1252,12 +1336,20 @@ export async function apiOrdersMarkPicklistPrinted(
   token: string,
   orderCodes: readonly string[],
   scope: "normal" | "bayi",
+  packageKeys?: readonly string[],
 ): Promise<ApiCallResult<{ readonly markedCount: number }>> {
   return requestGateway(
     gatewayUrl,
     token,
     "/api/v1/orders/picklist/mark-printed",
-    { method: "POST", body: JSON.stringify({ orderCodes, scope }) },
+    {
+      method: "POST",
+      body: JSON.stringify({
+        orderCodes,
+        ...(packageKeys && packageKeys.length > 0 ? { packageKeys } : {}),
+        scope,
+      }),
+    },
     15000,
   );
 }
@@ -1265,12 +1357,13 @@ export async function apiOrdersMarkPicklistPrinted(
 export async function apiOrdersUnmarkPicklistPrinted(
   gatewayUrl: string,
   token: string,
-  orderCode: string,
-): Promise<ApiCallResult<{ readonly orderCode: string; readonly printed: boolean }>> {
+  target: string | OrderPackageRequestTarget,
+): Promise<ApiCallResult<{ readonly orderCode: string; readonly packageKey?: string; readonly printed: boolean }>> {
+  const params = buildOrderTargetParams(target);
   return requestGateway(
     gatewayUrl,
     token,
-    `/api/v1/orders/picklist/mark-printed?order=${encodeURIComponent(orderCode)}`,
+    `/api/v1/orders/picklist/mark-printed?${params.toString()}`,
     { method: "DELETE" },
     15000,
   );
@@ -1286,13 +1379,17 @@ export async function apiOrdersRecalcPicklist(
 export async function apiOrdersAckCancellation(
   gatewayUrl: string,
   token: string,
-  orderCode: string,
-): Promise<ApiCallResult<{ readonly orderCode: string; readonly acknowledged: boolean; readonly acknowledgedBy?: string }>> {
+  target: string | OrderPackageRequestTarget,
+): Promise<ApiCallResult<{ readonly orderCode: string; readonly packageKey?: string; readonly acknowledged: boolean; readonly acknowledgedBy?: string }>> {
+  const payload =
+    typeof target === "string"
+      ? { orderCode: target }
+      : { orderCode: target.orderCode, ...(target.packageKey ? { packageKey: target.packageKey } : {}) };
   return requestGateway(
     gatewayUrl,
     token,
     "/api/v1/orders/cancellations/ack",
-    { method: "POST", body: JSON.stringify({ orderCode }) },
+    { method: "POST", body: JSON.stringify(payload) },
     15000,
   );
 }
@@ -1300,7 +1397,7 @@ export async function apiOrdersAckCancellation(
 export async function apiOrdersDeleteCancellation(
   gatewayUrl: string,
   token: string,
-  payload: { readonly orderCode?: string; readonly all?: boolean },
+  payload: { readonly orderCode?: string; readonly packageKey?: string; readonly all?: boolean },
 ): Promise<ApiCallResult<{ readonly deleted?: boolean; readonly deletedAll?: boolean }>> {
   return requestGateway(
     gatewayUrl,

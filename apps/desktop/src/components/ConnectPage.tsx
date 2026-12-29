@@ -8,7 +8,12 @@ import type {
   ErpSyncErrorRow,
   ErpSyncLogRow,
   StorefrontConnectionSummary,
+  StorefrontRepairVariantsResult,
   VariantLastMovementInfo,
+  VariantRepairApplyItemResult,
+  VariantRepairApprovalSnapshot,
+  VariantRepairChangeItem,
+  VariantRepairCheckType,
 } from "@omni-commerce/shared-contracts";
 import {
   apiConnectClearOutbox,
@@ -26,6 +31,7 @@ import {
   apiConnectListStorefronts,
   apiConnectLookupBarcode,
   apiConnectOverview,
+  apiConnectRepairStorefrontVariants,
   apiConnectRunAutoDrafts,
   apiConnectRunSync,
   apiConnectSaveConnection,
@@ -235,6 +241,28 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
   const [openingSiteKey, setOpeningSiteKey] = useState<string | null>(null);
   const [deletingModelKey, setDeletingModelKey] = useState<string | null>(null);
   const [runningAutoDrafts, setRunningAutoDrafts] = useState(false);
+  const [repairModalOpen, setRepairModalOpen] = useState(false);
+  const [repairScopeLabel, setRepairScopeLabel] = useState("Toplu Tarama");
+  const [repairGroupKey, setRepairGroupKey] = useState<string | undefined>(undefined);
+  const [repairOffset, setRepairOffset] = useState(0);
+  const [repairCheckTypes, setRepairCheckTypes] = useState<VariantRepairCheckType[]>([
+    "color_size",
+    "ws_code",
+    "missing_sku",
+    "invalid_discount",
+    "show_with_discount",
+  ]);
+  const [repairLoading, setRepairLoading] = useState(false);
+  const [repairApplying, setRepairApplying] = useState(false);
+  const [repairRollingBack, setRepairRollingBack] = useState(false);
+  const [repairConfirmOpen, setRepairConfirmOpen] = useState(false);
+  const [repairProgress, setRepairProgress] = useState<{ processed: number; total: number } | null>(null);
+  const [repairPendingSnapshots, setRepairPendingSnapshots] = useState<VariantRepairApprovalSnapshot[]>([]);
+  const [repairActiveBatchId, setRepairActiveBatchId] = useState<string | null>(null);
+  const [repairPreview, setRepairPreview] = useState<StorefrontRepairVariantsResult | null>(null);
+  const [repairResult, setRepairResult] = useState<StorefrontRepairVariantsResult | null>(null);
+  const [repairSelectedKeys, setRepairSelectedKeys] = useState<Set<string>>(() => new Set());
+  const [repairError, setRepairError] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -968,6 +996,226 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
     }
   }
 
+  const REPAIR_CHECK_OPTIONS: ReadonlyArray<{ readonly key: VariantRepairCheckType; readonly label: string }> = [
+    { key: "color_size", label: "Renk ve beden hataları" },
+    { key: "ws_code", label: "Webservis kodu hataları" },
+    { key: "missing_sku", label: "Eksik Alt Ürün Kodları (SKU)" },
+    { key: "invalid_discount", label: "Hatalı indirimli satış fiyatları" },
+    { key: "show_with_discount", label: "İndirimli Göster uyumsuzlukları" },
+  ];
+
+  const REPAIR_ISSUE_LABELS: Record<VariantRepairCheckType, string> = {
+    color_size: "Renk / Beden",
+    ws_code: "Webservis Kodu",
+    missing_sku: "Eksik SKU",
+    invalid_discount: "Hatalı İndirim",
+    show_with_discount: "İndirimli Göster",
+  };
+
+  function getRepairRowKey(ch: { readonly externalProductId: string; readonly variantId: string; readonly issueType?: VariantRepairCheckType }): string {
+    return `${ch.externalProductId}::${ch.variantId}::${ch.issueType ?? "struct"}`;
+  }
+
+  function handleOpenVariantRepairPreview(groupKey?: string, scopeLabel?: string, offset = 0): void {
+    if (!sessionToken || !selectedConnId || !activeStorefront) return;
+    setRepairModalOpen(true);
+    setRepairGroupKey(groupKey);
+    setRepairOffset(offset);
+    setRepairScopeLabel(scopeLabel || "Seçili Mağaza — Tüm Bağlı Ürünler");
+    setRepairLoading(false);
+    setRepairApplying(false);
+    setRepairRollingBack(false);
+    setRepairConfirmOpen(false);
+    setRepairProgress(null);
+    setRepairPendingSnapshots([]);
+    setRepairActiveBatchId(null);
+    setRepairPreview(null);
+    setRepairResult(null);
+    setRepairSelectedKeys(new Set());
+    setRepairError(null);
+  }
+
+  async function handleRunVariantRepairScan(offsetOverride?: number): Promise<void> {
+    if (!sessionToken || !selectedConnId || !activeStorefront || repairLoading || repairApplying) return;
+    if (repairCheckTypes.length === 0) {
+      setRepairError("Tarama için en az bir kontrol türü seçmelisiniz.");
+      return;
+    }
+    const targetOffset = offsetOverride ?? repairOffset;
+    setRepairOffset(targetOffset);
+    setRepairLoading(true);
+    setRepairConfirmOpen(false);
+    setRepairProgress(null);
+    setRepairPendingSnapshots([]);
+    setRepairActiveBatchId(null);
+    setRepairResult(null);
+    setRepairError(null);
+    try {
+      const res = await apiConnectRepairStorefrontVariants(gatewayUrl, sessionToken, activeStorefront.id, {
+        connectionId: selectedConnId,
+        mode: "preview",
+        checkTypes: repairCheckTypes,
+        ...(repairGroupKey ? { groupKey: repairGroupKey } : { offset: targetOffset, limit: 60 }),
+      });
+      if (!res.ok || !res.data) {
+        setRepairError(res.errorMessage ?? "Salt-okunur tarama önizlemesi alınamadı.");
+        return;
+      }
+      setRepairPreview(res.data);
+      setRepairSelectedKeys(new Set(res.data.changes.map((c) => getRepairRowKey(c))));
+    } finally {
+      setRepairLoading(false);
+    }
+  }
+
+  async function handleConfirmApplyVariantRepairs(resumeSnapshots?: VariantRepairApprovalSnapshot[]): Promise<void> {
+    if (!sessionToken || !selectedConnId || !activeStorefront || !repairPreview || repairApplying) return;
+    const isResume = Array.isArray(resumeSnapshots) && resumeSnapshots.length > 0;
+    const approvedChanges: VariantRepairApprovalSnapshot[] = isResume
+      ? resumeSnapshots
+      : repairPreview.changes
+          .filter((c) => repairSelectedKeys.has(getRepairRowKey(c)))
+          .map((c) => ({
+            storefrontId: c.storefrontId || activeStorefront.id,
+            externalProductId: c.externalProductId,
+            variantId: c.variantId,
+            barcode: c.barcode,
+            oldColor: c.oldColor,
+            newColor: c.newColor,
+            oldSize: c.oldSize,
+            newSize: c.newSize,
+            oldWsCode: c.oldWsCode,
+            newWsCode: c.newWsCode,
+            needsColorSizeFix: c.needsColorSizeFix,
+            needsCodeFix: c.needsCodeFix,
+            ...(c.issueType ? { issueType: c.issueType } : {}),
+            ...(c.needsDiscountFix ? { needsDiscountFix: true } : {}),
+            ...(c.oldSalePrice !== undefined ? { oldSalePrice: c.oldSalePrice } : {}),
+            ...(c.oldSalePriceDiscount !== undefined ? { oldSalePriceDiscount: c.oldSalePriceDiscount } : {}),
+            ...(c.newSalePrice !== undefined ? { newSalePrice: c.newSalePrice } : {}),
+            ...(c.newSalePriceDiscount !== undefined ? { newSalePriceDiscount: c.newSalePriceDiscount } : {}),
+            ...(c.needsShowWithDiscountFix ? { needsShowWithDiscountFix: true } : {}),
+            ...(c.oldShowWithDiscount !== undefined ? { oldShowWithDiscount: c.oldShowWithDiscount } : {}),
+            ...(c.newShowWithDiscount !== undefined ? { newShowWithDiscount: c.newShowWithDiscount } : {}),
+          }));
+    if (approvedChanges.length === 0) return;
+
+    const batchId = isResume && repairActiveBatchId ? repairActiveBatchId : crypto.randomUUID();
+    setRepairActiveBatchId(batchId);
+    setRepairConfirmOpen(false);
+    setRepairApplying(true);
+    setRepairError(null);
+
+    const CHUNK_SIZE = 10;
+    let accRepaired = isResume ? (repairResult?.repairedCount ?? 0) : 0;
+    let accFailed = isResume ? (repairResult?.failedCount ?? 0) : 0;
+    let accSkipped = isResume ? (repairResult?.skippedCount ?? 0) : 0;
+    let accResults: VariantRepairApplyItemResult[] = isResume ? [...(repairResult?.results ?? [])] : [];
+    let accChanges: VariantRepairChangeItem[] = isResume ? [...(repairResult?.changes ?? [])] : [];
+    const totalToProcess = approvedChanges.length;
+    let processed = 0;
+    setRepairProgress({ processed: 0, total: totalToProcess });
+
+    try {
+      for (let i = 0; i < approvedChanges.length; i += CHUNK_SIZE) {
+        const chunk = approvedChanges.slice(i, i + CHUNK_SIZE);
+        const res = await apiConnectRepairStorefrontVariants(gatewayUrl, sessionToken, activeStorefront.id, {
+          connectionId: selectedConnId,
+          mode: "apply",
+          batchId,
+          checkTypes: repairCheckTypes,
+          approvedChanges: chunk,
+          ...(repairGroupKey ? { groupKey: repairGroupKey } : { offset: repairOffset, limit: 60 }),
+        });
+        if (!res.ok || !res.data) {
+          const remaining = approvedChanges.slice(i);
+          setRepairPendingSnapshots(remaining);
+          setRepairError(
+            `${res.errorMessage ?? "Bağlantı kesildi veya sunucu hatası oluştu."} Tamamlanan kayıtlar korundu; kalan ${remaining.length} kayıtla güvenle devam edebilirsiniz.`,
+          );
+          if (accResults.length > 0) {
+            setRepairResult({
+              ...repairPreview,
+              mode: "apply",
+              ...(accRepaired > 0 ? { batchId } : {}),
+              changes: accChanges,
+              repairedCount: accRepaired,
+              failedCount: accFailed,
+              skippedCount: accSkipped,
+              results: accResults,
+              message: `${accRepaired} doğrulandı, ${accFailed} başarısız, ${accSkipped} atlandı (kalan: ${remaining.length}).`,
+            });
+          }
+          return;
+        }
+        accRepaired += res.data.repairedCount;
+        accFailed += res.data.failedCount;
+        accSkipped += res.data.skippedCount ?? 0;
+        accResults = [...accResults, ...res.data.results];
+        accChanges = [...accChanges, ...res.data.changes];
+        processed = Math.min(totalToProcess, i + chunk.length);
+        setRepairProgress({ processed, total: totalToProcess });
+      }
+
+      setRepairPendingSnapshots([]);
+      const finalMsg =
+        accFailed === 0 && accRepaired > 0
+          ? `${accRepaired} kayıt yerinde güncellendi ve T-Soft'tan geri okuma ile doğrulandı.`
+          : `${accRepaired} kayıt doğrulandı, ${Math.max(0, accFailed - accSkipped)} başarısız, ${accSkipped} atlandı.`;
+      const mergedResult: StorefrontRepairVariantsResult = {
+        ...repairPreview,
+        mode: "apply",
+        ...(accRepaired > 0 ? { batchId } : {}),
+        changes: accChanges,
+        repairedCount: accRepaired,
+        failedCount: accFailed,
+        skippedCount: accSkipped,
+        results: accResults,
+        message: finalMsg,
+      };
+      setRepairResult(mergedResult);
+      if (accRepaired > 0 && accFailed === 0) {
+        setNotice(finalMsg);
+      } else if (accFailed > 0) {
+        setErrorMsg(finalMsg);
+      }
+    } catch (err) {
+      const remaining = approvedChanges.slice(processed);
+      setRepairPendingSnapshots(remaining);
+      setRepairError(
+        `${err instanceof Error ? err.message : "Bağlantı kesildi."} Kalan ${remaining.length} kayıtla güvenle devam edebilirsiniz.`,
+      );
+    } finally {
+      setRepairApplying(false);
+    }
+  }
+
+  async function handleRollbackVariantRepairs(batchId: string): Promise<void> {
+    if (!sessionToken || !selectedConnId || !activeStorefront || !batchId || repairRollingBack) return;
+    setRepairRollingBack(true);
+    setRepairError(null);
+    try {
+      const res = await apiConnectRepairStorefrontVariants(gatewayUrl, sessionToken, activeStorefront.id, {
+        connectionId: selectedConnId,
+        mode: "rollback",
+        batchId,
+      });
+      if (!res.ok || !res.data) {
+        setRepairError(res.errorMessage ?? "Geri alma işlemi başarısız oldu.");
+        return;
+      }
+      setRepairResult(res.data);
+      setRepairPendingSnapshots([]);
+      if (res.data.failedCount === 0 && res.data.repairedCount > 0) {
+        setNotice(res.data.message);
+      } else if (res.data.failedCount > 0) {
+        setErrorMsg(res.data.message);
+      }
+    } finally {
+      setRepairRollingBack(false);
+    }
+  }
+
   function resetForm(): void {
     setEditingId(undefined);
     setLabel("");
@@ -1261,15 +1509,26 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                   Stoklu & Görselsiz
                 </button>
                 {activeStorefront && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    disabled={runningAutoDrafts || syncing}
-                    title="Cron'u beklemeden T-Soft'ta eksik stoklu yeni ERP ürünlerini hemen Pasif taslak olarak açar"
-                    onClick={() => void handleRunAutoDrafts()}
-                  >
-                    {runningAutoDrafts ? "T-Soft'a Açılıyor..." : "Eksikleri T-Soft'a Aç (Pasif)"}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={runningAutoDrafts || syncing}
+                      title="Cron'u beklemeden T-Soft'ta eksik stoklu yeni ERP ürünlerini hemen Pasif taslak olarak açar"
+                      onClick={() => void handleRunAutoDrafts()}
+                    >
+                      {runningAutoDrafts ? "T-Soft'a Açılıyor..." : "Eksikleri T-Soft'a Aç (Pasif)"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={repairLoading || repairApplying || syncing}
+                      title="T-Soft'ta Renk/Beden veya Webservis Kodu hatalı varyantları silmeden önizler ve onayınızla yerinde düzeltir"
+                      onClick={() => void handleOpenVariantRepairPreview()}
+                    >
+                      Hatalı Varyantları Düzelt
+                    </button>
+                  </>
                 )}
               </>
             )}
@@ -2274,6 +2533,24 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
                                 >
                                   Düzenle
                                 </button>
+                                {activeStorefront && model.externalProductId && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    style={{ padding: "5px 10px", fontSize: "12px", whiteSpace: "nowrap" }}
+                                    disabled={repairLoading || repairApplying}
+                                    title="Bu ürünün hatalı varyantlarını (Renk/Beden/Webservis Kodu) silmeden önizle ve yerinde düzelt"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleOpenVariantRepairPreview(
+                                        model.groupKey,
+                                        `Tekil Ürün: ${model.productCode} — ${model.customTitle || model.productName}`,
+                                      );
+                                    }}
+                                  >
+                                    Varyant Onar
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   className="btn btn-secondary"
@@ -2663,6 +2940,501 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
             void refreshActiveTabData();
           }}
         />
+      )}
+
+      {repairModalOpen && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 90,
+            background: "rgba(15, 23, 42, 0.65)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "16px",
+          }}
+          onClick={() => {
+            if (!repairApplying && !repairRollingBack && !repairLoading) setRepairModalOpen(false);
+          }}
+        >
+          <div
+            className="card"
+            style={{
+              width: "min(1220px, 100%)",
+              maxHeight: "90vh",
+              display: "flex",
+              flexDirection: "column",
+              gap: "12px",
+              overflow: "hidden",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="section-header" style={{ marginBottom: 0, flexWrap: "wrap", gap: "8px" }}>
+              <div style={{ minWidth: 0 }}>
+                <h3 className="section-title">
+                  {repairGroupKey ? "Tekil Ürün Varyant Onarımı" : "Toplu Varyant Onarımı"} (Silmeden Güncelleme)
+                </h3>
+                <p className="section-subtitle" style={{ margin: "4px 0 0" }}>
+                  {repairScopeLabel} · Yalnızca seçilen kayıtların seçilen alanları güncellenir; ürün/varyant silinmez, geçerli manuel kampanyalar korunur.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={repairApplying || repairRollingBack || repairLoading}
+                onClick={() => setRepairModalOpen(false)}
+              >
+                Kapat
+              </button>
+            </div>
+
+            {/* Kontrol Türleri (Checkbox) + Salt-Okunur Tarama */}
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "10px",
+                padding: "10px 12px",
+                borderRadius: "8px",
+                border: "1px solid var(--border-subtle, rgba(148, 163, 184, 0.25))",
+                background: "var(--surface-muted, rgba(15, 23, 42, 0.03))",
+              }}
+            >
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "10px 16px", alignItems: "center" }}>
+                {REPAIR_CHECK_OPTIONS.map((opt) => {
+                  const checked = repairCheckTypes.includes(opt.key);
+                  return (
+                    <label
+                      key={opt.key}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "6px",
+                        fontSize: "12.5px",
+                        cursor: repairLoading || repairApplying || repairRollingBack ? "not-allowed" : "pointer",
+                        userSelect: "none",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={repairLoading || repairApplying || repairRollingBack}
+                        checked={checked}
+                        onChange={(e) => {
+                          setRepairCheckTypes((prev) =>
+                            e.target.checked
+                              ? Array.from(new Set([...prev, opt.key]))
+                              : prev.filter((k) => k !== opt.key),
+                          );
+                        }}
+                      />
+                      <span>{opt.label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={repairLoading || repairApplying || repairRollingBack || repairCheckTypes.length === 0}
+                onClick={() => void handleRunVariantRepairScan(0)}
+              >
+                {repairLoading ? "Taranıyor..." : "Ürünleri Tara"}
+              </button>
+            </div>
+
+            {(repairLoading || repairProgress) && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                <div style={{ fontSize: "12.5px", color: "var(--text-muted)", display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "6px" }}>
+                  <span>
+                    {repairLoading
+                      ? "T-Soft kayıtları ve ERP verileri salt-okunur olarak karşılaştırılıyor..."
+                      : `Küçük gruplar halinde güncelleniyor ve T-Soft'tan doğrulanıyor (${repairProgress?.processed ?? 0} / ${repairProgress?.total ?? 0})...`}
+                  </span>
+                  {repairProgress && repairProgress.total > 0 && (
+                    <strong>{Math.round((repairProgress.processed / repairProgress.total) * 100)}%</strong>
+                  )}
+                </div>
+                <div style={{ height: "6px", borderRadius: "999px", background: "rgba(148, 163, 184, 0.25)", overflow: "hidden" }}>
+                  <div
+                    style={{
+                      height: "100%",
+                      width: repairLoading
+                        ? "45%"
+                        : repairProgress && repairProgress.total > 0
+                          ? `${Math.min(100, Math.round((repairProgress.processed / repairProgress.total) * 100))}%`
+                          : "0%",
+                      background: "var(--accent, #2563eb)",
+                      transition: "width 0.2s ease",
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {repairError && (
+              <div
+                style={{
+                  padding: "10px 14px",
+                  borderRadius: "8px",
+                  border: "1px solid rgba(239, 68, 68, 0.45)",
+                  color: "#ef4444",
+                  fontSize: "13px",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: "8px",
+                }}
+              >
+                <span>{repairError}</span>
+                {repairPendingSnapshots.length > 0 && !repairApplying && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleConfirmApplyVariantRepairs(repairPendingSnapshots)}
+                  >
+                    Kalanlarla Devam Et ({repairPendingSnapshots.length})
+                  </button>
+                )}
+              </div>
+            )}
+
+            {!repairLoading && !repairPreview && !repairError && (
+              <div style={{ padding: "28px 16px", textAlign: "center", color: "var(--text-muted)", fontSize: "13px" }}>
+                Kontrol türlerini seçin ve salt-okunur önizleme için <strong>“Ürünleri Tara”</strong> butonuna tıklayın.
+              </div>
+            )}
+
+            {!repairLoading && repairPreview && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "10px", overflow: "hidden", flex: 1 }}>
+                {/* Genel Özet + Hata Türü Adetleri */}
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", fontSize: "12px", alignItems: "center" }}>
+                  <span className="badge badge-neutral">
+                    Taranan: {repairPreview.scannedProducts} / {repairPreview.totalLinkedProducts}
+                  </span>
+                  <span className="badge badge-warning">Etkilenen Ürün: {repairPreview.affectedProducts}</span>
+                  <span className="badge badge-success">Sağlıklı: {repairPreview.untouchedHealthyProducts}</span>
+                  {repairPreview.issueCounts &&
+                    REPAIR_CHECK_OPTIONS.filter((opt) => (repairPreview.issueCounts?.[opt.key] ?? 0) > 0).map((opt) => (
+                      <span key={opt.key} className="badge badge-info">
+                        {REPAIR_ISSUE_LABELS[opt.key]}: {repairPreview.issueCounts?.[opt.key] ?? 0}
+                      </span>
+                    ))}
+                  {repairPreview.unreadableProducts > 0 && (
+                    <span className="badge badge-danger">Okunamadı: {repairPreview.unreadableProducts}</span>
+                  )}
+                  {repairPreview.unmatchedProducts > 0 && (
+                    <span className="badge badge-warning">Eşleşmedi: {repairPreview.unmatchedProducts}</span>
+                  )}
+                  {repairPreview.skippedConflictedVariants > 0 && (
+                    <span className="badge badge-danger">Çakışma/Uyuşmazlık: {repairPreview.skippedConflictedVariants}</span>
+                  )}
+                </div>
+
+                {repairResult && (
+                  <div
+                    style={{
+                      padding: "10px 14px",
+                      borderRadius: "8px",
+                      border:
+                        repairResult.failedCount === 0
+                          ? "1px solid rgba(16, 185, 129, 0.45)"
+                          : "1px solid rgba(239, 68, 68, 0.45)",
+                      color: repairResult.failedCount === 0 ? "#10b981" : "#ef4444",
+                      fontSize: "13px",
+                    }}
+                  >
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
+                      <strong>{repairResult.message}</strong>
+                      <span className="badge badge-success">Başarılı: {repairResult.repairedCount}</span>
+                      <span className="badge badge-danger">
+                        Başarısız: {Math.max(0, repairResult.failedCount - (repairResult.skippedCount ?? 0))}
+                      </span>
+                      <span className="badge badge-warning">Atlanan: {repairResult.skippedCount ?? 0}</span>
+                    </div>
+                    {repairResult.results.some((r) => !r.verified) && (
+                      <ul style={{ margin: "8px 0 0 18px", padding: 0, fontSize: "12px" }}>
+                        {repairResult.results
+                          .filter((r) => !r.verified)
+                          .slice(0, 15)
+                          .map((r, idx) => (
+                            <li key={`${r.externalProductId}-${r.variantId}-${r.issueType ?? idx}`}>
+                              <code>{r.barcode}</code> (#{r.variantId}): {r.error ?? "Doğrulanamadı"}
+                            </li>
+                          ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                {repairConfirmOpen && !repairResult && (
+                  <div
+                    style={{
+                      padding: "12px 14px",
+                      borderRadius: "8px",
+                      border: "1px solid rgba(245, 158, 11, 0.55)",
+                      background: "rgba(245, 158, 11, 0.08)",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: "10px",
+                      fontSize: "13px",
+                    }}
+                  >
+                    <div>
+                      <strong>Açık Kullanıcı Onayı:</strong> Seçili <strong>{repairSelectedKeys.size}</strong> kaydın yalnızca seçilen alanları T-Soft üzerinde yerinde güncellenecek, eski değerler geri alma için kaydedilecektir.
+                    </div>
+                    <div style={{ display: "flex", gap: "8px" }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={repairApplying}
+                        onClick={() => setRepairConfirmOpen(false)}
+                      >
+                        Vazgeç
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={repairApplying}
+                        onClick={() => void handleConfirmApplyVariantRepairs()}
+                      >
+                        Onayla ve Uygula ({repairSelectedKeys.size})
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {repairPreview.changes.length === 0 ? (
+                  <div style={{ padding: "22px 12px", textAlign: "center", color: "var(--text-muted)" }}>
+                    {repairPreview.message}
+                  </div>
+                ) : (
+                  <>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px", fontSize: "12.5px" }}>
+                      <span className="badge badge-info">
+                        Seçili: {repairSelectedKeys.size} / {repairPreview.changes.length}
+                      </span>
+                      <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={repairApplying || repairRollingBack || Boolean(repairResult)}
+                          onClick={() => setRepairSelectedKeys(new Set(repairPreview.changes.map((c) => getRepairRowKey(c))))}
+                        >
+                          Tümünü Seç
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={repairApplying || repairRollingBack || Boolean(repairResult) || repairSelectedKeys.size === 0}
+                          onClick={() => setRepairSelectedKeys(new Set())}
+                        >
+                          Seçimi Kaldır
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="table-wrap" style={{ overflowY: "auto", overflowX: "auto", flex: 1 }}>
+                      <table className="table" style={{ minWidth: "820px" }}>
+                        <thead>
+                          <tr>
+                            <th style={{ width: "36px" }}>
+                              <input
+                                type="checkbox"
+                                aria-label="Tümünü seç"
+                                disabled={repairApplying || repairRollingBack || Boolean(repairResult)}
+                                checked={
+                                  repairPreview.changes.length > 0 &&
+                                  repairSelectedKeys.size === repairPreview.changes.length
+                                }
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setRepairSelectedKeys(new Set(repairPreview.changes.map((c) => getRepairRowKey(c))));
+                                  } else {
+                                    setRepairSelectedKeys(new Set());
+                                  }
+                                }}
+                              />
+                            </th>
+                            <th>Ürün Adı / Kodu</th>
+                            <th>Renk / Beden</th>
+                            <th>Barkod</th>
+                            <th>Hata Türü</th>
+                            <th>Mevcut Değer</th>
+                            <th>Önerilen Yeni Değer</th>
+                            <th>Durum</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {repairPreview.changes.map((ch) => {
+                            const rowKey = getRepairRowKey(ch);
+                            const isChecked = repairSelectedKeys.has(rowKey);
+                            const applyStatus = repairResult?.results.find(
+                              (r) =>
+                                r.variantId === ch.variantId &&
+                                r.externalProductId === ch.externalProductId &&
+                                (!ch.issueType || !r.issueType || r.issueType === ch.issueType),
+                            );
+                            const issueTags = ch.issueTypes && ch.issueTypes.length > 0
+                              ? ch.issueTypes
+                              : ch.issueType
+                                ? [ch.issueType]
+                                : [];
+                            const fallbackCurrent = ch.needsCodeFix && !ch.needsColorSizeFix
+                              ? (ch.oldWsCode || "(boş)")
+                              : `${ch.oldColor || "(boş)"} / ${ch.oldSize || "(boş)"}`;
+                            const fallbackProposed = ch.needsCodeFix && !ch.needsColorSizeFix
+                              ? ch.newWsCode
+                              : `${ch.newColor || "(boş)"} / ${ch.newSize || "(boş)"}`;
+                            return (
+                              <tr key={rowKey} style={{ opacity: !isChecked && !repairResult ? 0.55 : 1 }}>
+                                <td>
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`${ch.barcode} seç`}
+                                    disabled={repairApplying || repairRollingBack || Boolean(repairResult)}
+                                    checked={isChecked}
+                                    onChange={(e) => {
+                                      setRepairSelectedKeys((prev) => {
+                                        const next = new Set(prev);
+                                        if (e.target.checked) next.add(rowKey);
+                                        else next.delete(rowKey);
+                                        return next;
+                                      });
+                                    }}
+                                  />
+                                </td>
+                                <td>
+                                  <div style={{ fontWeight: 600, fontSize: "12.5px" }}>{ch.productName || ch.productCode}</div>
+                                  <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>{ch.productCode}</div>
+                                </td>
+                                <td style={{ fontSize: "12px" }}>
+                                  <div>{ch.oldColor || ch.newColor || "-"}</div>
+                                  <div style={{ color: "var(--text-muted)" }}>{ch.oldSize || ch.newSize || "-"}</div>
+                                </td>
+                                <td>
+                                  <code style={{ fontSize: "11.5px" }}>{ch.barcode}</code>
+                                </td>
+                                <td>
+                                  <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
+                                    {issueTags.length > 0 ? (
+                                      issueTags.map((t) => (
+                                        <span key={t} className="badge badge-info" style={{ fontSize: "11px" }}>
+                                          {REPAIR_ISSUE_LABELS[t]}
+                                        </span>
+                                      ))
+                                    ) : (
+                                      <span className="badge badge-neutral" style={{ fontSize: "11px" }}>Varyant</span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td style={{ fontSize: "12px", color: "#ef4444" }}>
+                                  {ch.currentValue || fallbackCurrent}
+                                </td>
+                                <td style={{ fontSize: "12px", fontWeight: 600, color: "#10b981" }}>
+                                  {ch.proposedValue || fallbackProposed}
+                                </td>
+                                <td>
+                                  {applyStatus ? (
+                                    applyStatus.verified ? (
+                                      <span className="badge badge-success">
+                                        {repairResult?.mode === "rollback" ? "Geri Alındı" : "Doğrulandı"}
+                                      </span>
+                                    ) : applyStatus.status === "skipped" ? (
+                                      <span className="badge badge-warning" title={applyStatus.error}>
+                                        Atlandı
+                                      </span>
+                                    ) : (
+                                      <span className="badge badge-danger" title={applyStatus.error}>
+                                        Başarısız
+                                      </span>
+                                    )
+                                  ) : isChecked ? (
+                                    <span className="badge badge-neutral">Onay Bekliyor</span>
+                                  ) : (
+                                    <span className="badge badge-neutral">Seçilmedi</span>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                )}
+
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", paddingTop: "6px", flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+                    {!repairGroupKey && repairPreview.totalLinkedProducts > repairPreview.limit && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={repairLoading || repairApplying || repairRollingBack || repairOffset <= 0}
+                          onClick={() => void handleRunVariantRepairScan(Math.max(0, repairOffset - repairPreview.limit))}
+                        >
+                          ← Önceki Sayfa
+                        </button>
+                        <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                          {repairPreview.offset + 1}–{Math.min(repairPreview.offset + repairPreview.scannedProducts, repairPreview.totalLinkedProducts)} / {repairPreview.totalLinkedProducts}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={repairLoading || repairApplying || repairRollingBack || !repairPreview.hasMore}
+                          onClick={() => void handleRunVariantRepairScan(repairOffset + repairPreview.limit)}
+                        >
+                          Sonraki Sayfa →
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={repairApplying || repairRollingBack}
+                      onClick={() => setRepairModalOpen(false)}
+                    >
+                      {repairResult ? "Kapat" : "Vazgeç"}
+                    </button>
+                    {repairResult?.mode === "apply" && repairResult.batchId && repairResult.repairedCount > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={repairRollingBack || repairApplying}
+                        onClick={() => void handleRollbackVariantRepairs(repairResult.batchId ?? "")}
+                      >
+                        {repairRollingBack
+                          ? "Geri Alınıyor..."
+                          : `Geri Al (${repairResult.repairedCount} Kayıt)`}
+                      </button>
+                    )}
+                    {!repairResult && repairPreview.changes.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={repairApplying || repairSelectedKeys.size === 0 || repairConfirmOpen}
+                        onClick={() => setRepairConfirmOpen(true)}
+                      >
+                        {repairApplying
+                          ? "Güncelleniyor..."
+                          : `Seçilenleri Düzelt (${repairSelectedKeys.size})`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );

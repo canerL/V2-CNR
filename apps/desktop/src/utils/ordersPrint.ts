@@ -1,6 +1,6 @@
 import type { CargoLabelResponse, PicklistResponse } from "@omni-commerce/shared-contracts";
 import { loadPrinterPreferences, type PicklistPaperMode } from "./printerPrefs";
-import { buildCode128Svg, renderZplToDataUrlAsync } from "./zplRenderer";
+import { buildCode128Svg, renderZplToResultAsync, resolveZplPrintMargin } from "./zplRenderer";
 
 function esc(value: string): string {
   return value
@@ -84,14 +84,28 @@ function openPrintWindow(html: string, title: string): void {
 export async function printCargoLabel100x150(
   label: CargoLabelResponse,
 ): Promise<{ readonly ok: boolean; readonly silent?: boolean; readonly printer?: string; readonly error?: string }> {
-  const { offsetXMm, offsetYMm, scalePct } = label.margin;
+  let { offsetXMm, offsetYMm, scalePct } = label.margin;
   let bodyMarkup = "";
 
   if (label.format === "png" && label.imageDataUrl) {
     bodyMarkup = `<img src="${label.imageDataUrl}" class="label-img" alt="Kargo Barkodu" />`;
   } else if (label.format === "zpl" && label.zpl) {
-    const pngUrl = await renderZplToDataUrlAsync(label.zpl, label.zplSize, label.zplRotation);
-    bodyMarkup = `<img src="${pngUrl}" class="label-img" alt="Kargo Barkodu" />`;
+    const rendered = await renderZplToResultAsync(label.zpl, label.zplSize, label.zplRotation);
+    if (!rendered.ok || !rendered.dataUrl) {
+      return {
+        ok: false,
+        error: rendered.error || "ZPL kargo etiketindeki barkod çizilemediği için yazdırma iptal edildi.",
+      };
+    }
+    const boundsCheck = resolveZplPrintMargin(rendered, label.margin);
+    ({ offsetXMm, offsetYMm, scalePct } = boundsCheck.margin);
+    if (!boundsCheck.ok) {
+      return {
+        ok: false,
+        error: boundsCheck.error || "Kare barkod etiket sınırlarının dışında kaldığı için yazdırma durduruldu.",
+      };
+    }
+    bodyMarkup = `<img src="${rendered.dataUrl}" class="label-img" alt="Kargo Barkodu" />`;
   } else if (label.fallbackData) {
     const fb = label.fallbackData;
     const svg = buildCode128Svg(fb.trackingNumber || fb.orderCode, 76, 2);

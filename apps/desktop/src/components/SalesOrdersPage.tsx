@@ -1,12 +1,15 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
-import type {
-  AllOrdersCounts,
-  OrderDetailResponse,
-  UnifiedOrderRow,
+import {
+  getUnifiedOrderKey,
+  type AllOrdersCounts,
+  type OrderDetailResponse,
+  type UnifiedOrderRow,
 } from "@omni-commerce/shared-contracts";
 import { apiOrdersFetchAll, apiOrdersFetchDetail } from "../utils/api";
 import {
   getCachedAllOrders,
+  filterOrderChannel,
+  getOrderChannelOptions,
   ORDERS_CACHE_FRESH_MS,
   setCachedAllOrders,
 } from "../utils/ordersCache";
@@ -97,7 +100,6 @@ export function SalesOrdersPage({
   const [rows, setRows] = useState<readonly UnifiedOrderRow[]>(initialCache?.data.rows ?? []);
   const [counts, setCounts] = useState<AllOrdersCounts>(initialCache?.data.counts ?? EMPTY_COUNTS);
   const [statuses, setStatuses] = useState<readonly string[]>(initialCache?.data.statuses ?? []);
-  const [channels, setChannels] = useState<readonly string[]>(initialCache?.data.channels ?? []);
   const [carriers, setCarriers] = useState<readonly string[]>(initialCache?.data.carriers ?? []);
   const [warnings, setWarnings] = useState<readonly string[]>(initialCache?.data.warnings ?? []);
   const [fetchedAt, setFetchedAt] = useState<string | null>(initialCache?.data.fetchedAt ?? null);
@@ -117,7 +119,6 @@ export function SalesOrdersPage({
         setRows(cached.data.rows);
         setCounts(cached.data.counts);
         setStatuses(cached.data.statuses);
-        setChannels(cached.data.channels);
         setCarriers(cached.data.carriers);
         setWarnings(cached.data.warnings);
         setFetchedAt(cached.data.fetchedAt);
@@ -139,7 +140,6 @@ export function SalesOrdersPage({
         setRows(res.data.rows);
         setCounts(res.data.counts);
         setStatuses(res.data.statuses);
-        setChannels(res.data.channels);
         setCarriers(res.data.carriers);
         setWarnings(res.data.warnings);
         setFetchedAt(res.data.fetchedAt);
@@ -157,44 +157,58 @@ export function SalesOrdersPage({
   }, [isLiveMode, sessionToken, days, appliedSearch, loadOrders]);
 
   async function toggleOrderDetail(row: UnifiedOrderRow): Promise<void> {
-    const orderCode = row.orderCode;
-    if (expandedCode === orderCode) {
+    const rowIdentity = getUnifiedOrderKey(row);
+    if (expandedCode === rowIdentity) {
       setExpandedCode(null);
       return;
     }
-    setExpandedCode(orderCode);
+    setExpandedCode(rowIdentity);
     if (row.items && row.items.length > 0) {
       setDetailCache((prev) => ({
         ...prev,
-        [orderCode]: {
+        [rowIdentity]: {
+          packageKey: rowIdentity,
           orderCode: row.orderCode,
+          rawOrderCode: row.rawOrderCode,
+          channelId: row.channelId,
           channelLabel: row.channelLabel,
           customerName: row.customerName,
           customerSub: row.customerSub,
           cargo: row.cargo,
           trackingNumber: row.trackingNumber,
+          shipmentPackageId: row.shipmentPackageId,
           addressSummary: row.addressSummary || "",
           items: row.items || [],
         },
       }));
       return;
     }
-    if (detailCache[orderCode] || !isLiveMode || !sessionToken) return;
-    setDetailLoading(orderCode);
+    if (detailCache[rowIdentity] || !isLiveMode || !sessionToken) return;
+    setDetailLoading(rowIdentity);
     try {
-      const res = await apiOrdersFetchDetail(gatewayUrl, sessionToken, orderCode);
+      const res = await apiOrdersFetchDetail(gatewayUrl, sessionToken, {
+        orderCode: row.orderCode,
+        packageKey: row.packageKey,
+        channelId: row.channelId,
+        shipmentPackageId: row.shipmentPackageId,
+        trackingNumber: row.trackingNumber,
+      });
       if (res.ok && res.data) {
-        setDetailCache((prev) => ({ ...prev, [orderCode]: res.data! }));
+        setDetailCache((prev) => ({ ...prev, [rowIdentity]: res.data! }));
       } else {
         setDetailCache((prev) => ({
           ...prev,
-          [orderCode]: {
+          [rowIdentity]: {
+            packageKey: rowIdentity,
             orderCode: row.orderCode,
+            rawOrderCode: row.rawOrderCode,
+            channelId: row.channelId,
             channelLabel: row.channelLabel,
             customerName: row.customerName,
             customerSub: row.customerSub,
             cargo: row.cargo,
             trackingNumber: row.trackingNumber,
+            shipmentPackageId: row.shipmentPackageId,
             addressSummary: row.addressSummary || "",
             items: row.items || [],
           },
@@ -205,14 +219,20 @@ export function SalesOrdersPage({
     }
   }
 
+  const channels = useMemo(() => getOrderChannelOptions(rows), [rows]);
+  useEffect(() => {
+    if (channelFilter !== "all" && !channels.some(ch => ch.id === channelFilter)) {
+      setChannelFilter("all");
+    }
+  }, [channels, channelFilter]);
+
   const filteredRows = useMemo(() => {
-    return rows.filter((row) => {
+    return filterOrderChannel(rows, channelFilter).filter((row) => {
       if (tab !== "all") {
         const bucket = classifyRowBucket(row.processStatus || "", row.isCancelled);
         if (bucket !== tab) return false;
       }
       if (statusFilter !== "all" && row.processStatus !== statusFilter) return false;
-      if (channelFilter !== "all" && row.channelLabel !== channelFilter) return false;
       if (carrierFilter !== "all" && row.cargo !== carrierFilter) return false;
       return true;
     });
@@ -450,8 +470,8 @@ export function SalesOrdersPage({
               >
                 <option value="all">Tüm kanallar</option>
                 {channels.map((ch) => (
-                  <option key={ch} value={ch}>
-                    {ch}
+                  <option key={ch.id} value={ch.id}>
+                    {ch.label}
                   </option>
                 ))}
               </select>
@@ -519,14 +539,20 @@ export function SalesOrdersPage({
                   </tr>
                 </thead>
                 <tbody>
-                  {pagedRows.map((row) => {
-                    const isExpanded = expandedCode === row.orderCode;
-                    const detail = detailCache[row.orderCode];
-                    const isLoadingDetail = detailLoading === row.orderCode;
-                    const statusTone = getStatusTone(row.processStatus || "", row.isCancelled);
+                  {(() => {
+                    const seen = new Map<string, number>();
+                    return pagedRows.map((row) => {
+                      const baseKey = getUnifiedOrderKey(row);
+                      const occ = seen.get(baseKey) ?? 0;
+                      seen.set(baseKey, occ + 1);
+                      const rowKey = occ === 0 ? baseKey : `${baseKey}#${occ}`;
+                      const isExpanded = expandedCode === baseKey;
+                      const detail = detailCache[baseKey];
+                      const isLoadingDetail = detailLoading === baseKey;
+                      const statusTone = getStatusTone(row.processStatus || "", row.isCancelled);
 
-                    return (
-                      <Fragment key={`${row.channelId}-${row.orderCode}`}>
+                      return (
+                        <Fragment key={rowKey}>
                         <tr
                           className={`sales-order-row${isExpanded ? " expanded" : ""}`}
                           onClick={() => void toggleOrderDetail(row)}
@@ -641,7 +667,8 @@ export function SalesOrdersPage({
                         )}
                       </Fragment>
                     );
-                  })}
+                    });
+                  })()}
                 </tbody>
               </table>
             </div>
