@@ -1460,6 +1460,736 @@ await test("36. ^A0 yazi boyutu kucultulmez ve genislik belirtilmediginde oranti
   assert.ok(Math.abs(entry.scaleX - 1.28) < 0.02, `Orantili yatay olcek bekleniyordu (~1.28), gelen: ${entry.scaleX}`);
 });
 
+// 37. HepsiJet 4x3.1 official label: requires 2 readable 2D + 1 readable linear in FINAL image (blocks missing or obscured)
+await test("37. HepsiJet 4x3.1 resmi etikette son goruntude 2 kare + 1 cizgili barkod dogrulanir, eksik veya kapanmis barkod engellenir", async () => {
+  setPrefs({ autoCrop: false, renderScale: 2 });
+  const baseHeader = "^XA^PW812^LL630^LH0,0";
+  const dm1 = "^FO30,40^BXN,5,200^FDSYN-HJ-DM1-1001^FS";
+  const dm2 = "^FO620,420^BXN,5,200^FDSYN-HJ-DM2-1002^FS";
+  const lin = "^FO140,480^BY2,3,80^BCN,80,N,N,N^FDSYNHJLIN1003^FS";
+  const completeZpl = `${baseHeader}${dm1}${dm2}${lin}^XZ`;
+
+  // 37a: Complete 2 square + 1 linear -> succeeds and ZXing decodes all 3
+  lastPrintedHtml = "";
+  const okPrint = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HJ-100",
+    trackingNumber: "SYNHJLIN1003",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: completeZpl,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(okPrint.ok, true, `Tam HepsiJet etiketi yazdirilamadi: ${okPrint.error}`);
+  assert.ok(lastPrintedHtml.includes("data:image/png;base64,"), "Tam HepsiJet etiketi yaziciya gonderilmedi");
+  const mDataUrl = lastPrintedHtml.match(/src="(data:image\/png;base64,[^"]+)"/);
+  assert.ok(mDataUrl?.[1], "Yazdirilan HTML icinde PNG dataUrl bulunamadi");
+  const decodedOk = await decodeDataUrl(mDataUrl[1]);
+  assert.ok(decodedOk.some((r) => r.format === "DataMatrix" && r.text === "SYN-HJ-DM1-1001"), `1. kare barkod okunamadi: ${JSON.stringify(decodedOk)}`);
+  assert.ok(decodedOk.some((r) => r.format === "DataMatrix" && r.text === "SYN-HJ-DM2-1002"), `2. kare barkod okunamadi: ${JSON.stringify(decodedOk)}`);
+  assert.ok(decodedOk.some((r) => r.format === "Code128" && r.text === "SYNHJLIN1003"), `Cizgili barkod okunamadi: ${JSON.stringify(decodedOk)}`);
+
+  // 37b: Missing 2nd square barcode (only 1 square + 1 linear) -> blocked
+  lastPrintedHtml = "";
+  const missing2d = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HJ-101",
+    trackingNumber: "SYNHJLIN1003",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: `${baseHeader}${dm1}${lin}^XZ`,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(missing2d.ok, false, "Ikinci kare barkodu eksik HepsiJet etiketi engellenmeli");
+  assert.equal(lastPrintedHtml, "", "Eksik kare barkodlu etiket yaziciya gitmemeli");
+
+  // 37c: Missing linear barcode (2 squares + 0 linear) -> blocked
+  lastPrintedHtml = "";
+  const missingLin = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HJ-102",
+    trackingNumber: "SYN-HJ-DM1-1001",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL) (Önbellek)",
+    format: "zpl",
+    zpl: `${baseHeader}${dm1}${dm2}^XZ`,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(missingLin.ok, false, "Cizgili barkodu eksik HepsiJet etiketi engellenmeli");
+  assert.equal(lastPrintedHtml, "", "Eksik cizgili barkodlu etiket yaziciya gitmemeli");
+
+  // 37d: 2D barcode covered/obscured by a later solid black ^GB box -> blocked
+  lastPrintedHtml = "";
+  const obscured2d = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HJ-103",
+    trackingNumber: "SYNHJLIN1003",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: `${baseHeader}${dm1}${dm2}${lin}^FO25,35^GB120,120,120,B,0^FS^XZ`,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(obscured2d.ok, false, "Uzeri kapanmis kare barkodlu etiket engellenmeli");
+  assert.equal(lastPrintedHtml, "", "Uzeri kapanmis kare barkod yaziciya gitmemeli");
+
+  // 37e: Linear barcode covered/obscured by a later solid black ^GB box -> blocked
+  lastPrintedHtml = "";
+  const obscuredLin = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HJ-104",
+    trackingNumber: "SYNHJLIN1003",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: `${baseHeader}${dm1}${dm2}${lin}^FO135,475^GB360,90,90,B,0^FS^XZ`,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(obscuredLin.ok, false, "Uzeri kapanmis cizgili barkodlu etiket engellenmeli");
+  assert.equal(lastPrintedHtml, "", "Uzeri kapanmis cizgili barkod yaziciya gitmemeli");
+});
+
+// 38. Other carriers (DHL, MNG, Trendyol, Hepsiburada Ortak Barkod) are NOT subject to HepsiJet's 2-square+1-linear rule
+await test("38. Diger kargolara (DHL, MNG, Trendyol, Hepsiburada) HepsiJet barkod sayisi sarti uygulanmaz", async () => {
+  setPrefs({ autoCrop: false, renderScale: 2 });
+  const cases = [
+    {
+      cargo: "DHL",
+      source: "DHL Resmi Barkod (ZPL)",
+      trackingNumber: "DHLSYN202601",
+      zplSize: "4x6",
+      zplRotation: 0,
+      zpl: "^XA^PW812^LL1218^FO60,60^BY2,3,90^BCN,90,Y,N,N^FDDHLSYN202601^FS^XZ",
+    },
+    {
+      cargo: "MNG",
+      source: "MNG Resmi Barkod (ZPL)",
+      trackingNumber: "MNGSYN202602",
+      zplSize: "4x4",
+      zplRotation: 0,
+      zpl: "^XA^PW812^LL812^FO60,60^BY2,3,90^BCN,90,Y,N,N^FDMNGSYN202602^FS^XZ",
+    },
+    {
+      cargo: "Trendyol",
+      source: "Trendyol Ortak Barkod (ZPL)",
+      trackingNumber: "TYSYN202603",
+      zplSize: "4x6",
+      zplRotation: 0,
+      zpl: "^XA^PW812^LL1218^FO60,60^BY2,3,90^BCN,90,Y,N,N^FDTYSYN202603^FS^XZ",
+    },
+    {
+      cargo: "HepsiJet",
+      source: "Hepsiburada Ortak Barkod (ZPL)",
+      shipmentPackageId: "HBSYN202604",
+      zplSize: "4x6",
+      zplRotation: 0,
+      zpl: "^XA^PW812^LL1218^FO60,60^BY2,3,90^BCN,90,Y,N,N^FDHBSYN202604^FS^FO60,220^BQN,2,4^FDQA,HBSYN202604^FS^XZ",
+    },
+  ];
+  for (const c of cases) {
+    lastPrintedHtml = "";
+    const res = await printMod.printCargoLabel100x150({
+      orderCode: `SYN-${c.cargo}`,
+      ...(c.trackingNumber ? { trackingNumber: c.trackingNumber } : {}),
+      ...(c.shipmentPackageId ? { shipmentPackageId: c.shipmentPackageId } : {}),
+      cargo: c.cargo,
+      source: c.source,
+      format: "zpl",
+      zpl: c.zpl,
+      zplSize: c.zplSize,
+      zplRotation: c.zplRotation,
+      official: true,
+      margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+    });
+    assert.equal(res.ok, true, `${c.source} engellenmemeliydi: ${res.error}`);
+    assert.ok(lastPrintedHtml.includes("data:image/png;base64,"), `${c.source} yazdirilmaliydi`);
+  }
+});
+
+// 39. Multiple ^XA...^XZ blocks: NEVER overlaid on same canvas, ~DG preserved across blocks, mismatched/ambiguous blocked
+await test("39. Birden fazla ^XA...^XZ blogu ust uste basilmaz, ~DG korunur, eslesmeyen/belirsiz paket engellenir", async () => {
+  setPrefs({ autoCrop: false, renderScale: 2 });
+  // 2x4 monochrome logo stored via ~DG before first ^XA
+  const dgLogo = "~DGE:SHAREDLOGO.GRF,8,2,FFFF80018001FFFF";
+  const label1 = "^XA^PW812^LL400^FO30,30^XGE:SHAREDLOGO.GRF,2,2^FS^FO100,40^A0N,30,30^FDPKG-AAA-1111^FS^FO60,120^BY2,3,80^BCN,80,N,N,N^FDTRKAAA1111^FS^XZ";
+  const label2 = "^XA^PW812^LL400^FO30,30^XGE:SHAREDLOGO.GRF,2,2^FS^FO100,40^A0N,30,30^FDPKG-BBB-2222^FS^FO60,120^BY2,3,80^BCN,80,N,N,N^FDTRKBBB2222^FS^XZ";
+  const multiZpl = `${dgLogo}\n${label1}\n${label2}`;
+
+  // 39a: Low-level render without options renders Block 1 ONLY (no overlay of Block 2)
+  const rawRes = await zplMod.renderZplToResultAsync(multiZpl, "4x4", 0);
+  assert.equal(rawRes.ok, true, `Coklu blok varsayilan render basarisiz: ${rawRes.error}`);
+  const rawCanvas = getCanvasFromDataUrl(rawRes.dataUrl);
+  assert.ok(rawCanvas.drawnTexts.some((t) => t.text === "PKG-AAA-1111"), "Ilk etiket metni cizilmeli");
+  assert.ok(!rawCanvas.drawnTexts.some((t) => t.text === "PKG-BBB-2222"), "Ikinci etiket ilk etiketin ustune cizilmemeli");
+
+  // 39b: Print targeting Block 2 selects Block 2 ONLY and preserves ~DG logo
+  lastPrintedHtml = "";
+  const matchB = await printMod.printCargoLabel100x150({
+    orderCode: "ORD-BBB-2222",
+    trackingNumber: "TRKBBB2222",
+    cargo: "DHL",
+    source: "DHL Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: multiZpl,
+    zplSize: "4x4",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(matchB.ok, true, `Eslesen 2. etiket yazdirilamadi: ${matchB.error}`);
+  const mBUrl = lastPrintedHtml.match(/src="(data:image\/png;base64,[^"]+)"/);
+  assert.ok(mBUrl?.[1], "2. etiket PNG dataUrl bulunamadi");
+  const canvasB = getCanvasFromDataUrl(mBUrl[1]);
+  assert.ok(canvasB.drawnTexts.some((t) => t.text === "PKG-BBB-2222"), "Secilen 2. etiket metni olmali");
+  assert.ok(!canvasB.drawnTexts.some((t) => t.text === "PKG-AAA-1111"), "1. etiket metni 2. etikete karismamali");
+  // Verify ~DG logo pixel was preserved on Block 2 (at x=30*2=60, y=30*2=60)
+  const logoIdx = (60 * canvasB.width + 60) * 4;
+  assert.equal(canvasB.data[logoIdx], 0, "Blok 2'de ~DG grafik tanimi korunmaliydi");
+  const decodedB = await decodeDataUrl(mBUrl[1]);
+  assert.ok(decodedB.some((r) => r.text === "TRKBBB2222"), `2. etiket barkodu okunamadi: ${JSON.stringify(decodedB)}`);
+  assert.ok(!decodedB.some((r) => r.text === "TRKAAA1111"), `1. etiket barkodu 2. etikette olmamali: ${JSON.stringify(decodedB)}`);
+
+  // 39c: Mismatched package identifier -> blocked
+  lastPrintedHtml = "";
+  const mismatch = await printMod.printCargoLabel100x150({
+    orderCode: "ORD-ZZZ-9999",
+    trackingNumber: "TRKZZZ9999",
+    cargo: "DHL",
+    source: "DHL Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: multiZpl,
+    zplSize: "4x4",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(mismatch.ok, false, "Secilen paketle eslesmeyen coklu etiket engellenmeli");
+  assert.equal(lastPrintedHtml, "", "Eslesmeyen coklu etiket yaziciya gitmemeli");
+
+  // 39d: Ambiguous multi-label (both blocks match same identifier) -> blocked
+  const dupZpl =
+    "^XA^PW812^LL400^FO60,60^BY2,3,80^BCN,80,N,N,N^FDTRKDUP5555^FS^XZ" +
+    "^XA^PW812^LL400^FO60,60^BY2,3,80^BCN,80,N,N,N^FDTRKDUP5555^FS^XZ";
+  lastPrintedHtml = "";
+  const ambiguous = await printMod.printCargoLabel100x150({
+    orderCode: "ORD-DUP-5555",
+    trackingNumber: "TRKDUP5555",
+    cargo: "DHL",
+    source: "DHL Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: dupZpl,
+    zplSize: "4x4",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(ambiguous.ok, false, "Belirsiz (birden fazla eslesen) coklu etiket engellenmeli");
+  assert.equal(lastPrintedHtml, "", "Belirsiz coklu etiket yaziciya gitmemeli");
+});
+
+// 40. Missing ^XG logo produces a clear warning without blocking valid barcode print
+await test("40. Eksik ^XG logosu sessizce atlanmaz, uyari uretir ama gecerli barkodun yazdirilmasini engellemez", async () => {
+  setPrefs({ autoCrop: false, renderScale: 2 });
+  const zplMissingLogo =
+    "^XA^PW812^LL630^LH0,0" +
+    "^FO40,20^XGE:HJLOGO.GRF,1,1^FS" +
+    "^FO30,100^BXN,5,200^FDSYN-LOGO-DM1^FS" +
+    "^FO620,420^BXN,5,200^FDSYN-LOGO-DM2^FS" +
+    "^FO140,480^BY2,3,80^BCN,80,N,N,N^FDSYNLOGOLIN01^FS^XZ";
+
+  const renderRes = await zplMod.renderZplToResultAsync(zplMissingLogo, "4x3.1", 270);
+  assert.equal(renderRes.ok, true, `Eksik logo gecerli barkod renderini engellememeli: ${renderRes.error}`);
+  assert.ok(
+    Array.isArray(renderRes.warnings) && renderRes.warnings.some((w) => /HJLOGO\.GRF/i.test(w)),
+    `Eksik logo uyarisi bekleniyordu, gelen: ${JSON.stringify(renderRes.warnings)}`,
+  );
+
+  lastPrintedHtml = "";
+  const printRes = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-LOGO-1",
+    trackingNumber: "SYNLOGOLIN01",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: zplMissingLogo,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(printRes.ok, true, `Sadece logo eksikligi yazdirmayi engellememeli: ${printRes.error}`);
+  assert.ok(lastPrintedHtml.includes("data:image/png;base64,"), "Gecerli barkod logo eksik olsa da yazdirilmali");
+  assert.ok(
+    Array.isArray(printRes.warnings) && printRes.warnings.some((w) => /HJLOGO\.GRF/i.test(w)),
+    `printCargoLabel100x150 uyariyi iletmeli, gelen: ${JSON.stringify(printRes.warnings)}`,
+  );
+
+  // When ~DG defines E:HJLOGO.GRF, no warning is produced
+  const zplWithLogo = `~DGE:HJLOGO.GRF,4,2,FFFF8001${zplMissingLogo}`;
+  const withLogoRes = await zplMod.renderZplToResultAsync(zplWithLogo, "4x3.1", 270);
+  assert.equal(withLogoRes.ok, true);
+  assert.ok(!withLogoRes.warnings || withLogoRes.warnings.length === 0, `Tanimli logo icin uyari olmamali: ${JSON.stringify(withLogoRes.warnings)}`);
+
+  // UI wiring check: OrdersPage renders zplRenderResult warnings and uses buildZplRenderOptionsForLabel
+  const ordersPageSrc = fs.readFileSync(path.join(ROOT, "apps", "desktop", "src", "components", "OrdersPage.tsx"), "utf8");
+  assert.ok(ordersPageSrc.includes("buildZplRenderOptionsForLabel"), "OrdersPage onizleme icin buildZplRenderOptionsForLabel kullanmali");
+  assert.ok(ordersPageSrc.includes("zplRenderResult?.warnings"), "OrdersPage eksik logo uyarilarini kullaniciya gostermeli");
+});
+
+// 41. Exact barcode identifier matching: no includes() partial match, no plain text match, single & multi-label
+await test("41. Kismi includes eslesmesi ve duz metin reddedilir; tekli/coklu etikette tam barkod kimligi dogrulanir", async () => {
+  setPrefs({ autoCrop: false, renderScale: 2 });
+  const blkLong = "^XA^PW812^LL400^FO40,40^A0N,30,30^FDPKG-LONG^FS^FO60,120^BY2,3,80^BCN,80,N,N,N^FD123456789012^FS^XZ";
+  const blkOther = "^XA^PW812^LL400^FO40,40^A0N,30,30^FDPKG-OTHER^FS^FO60,120^BY2,3,80^BCN,80,N,N,N^FD999988887777^FS^XZ";
+  const blkExact = "^XA^PW812^LL400^FO40,40^A0N,30,30^FDPKG-EXACT^FS^FO60,120^BY2,3,80^BCN,80,N,N,N^FD1234567890^FS^XZ";
+  const blkTextOnly = "^XA^PW812^LL400^FO40,40^A0N,30,30^FD1234567890^FS^FO60,120^BY2,3,80^BCN,80,N,N,N^FD888877776666^FS^XZ";
+
+  // 41a: Multi-label partial prefix (1234567890 vs 123456789012) MUST be blocked
+  lastPrintedHtml = "";
+  const multiPartial = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-ORD-41A",
+    trackingNumber: "1234567890",
+    cargo: "DHL",
+    source: "DHL Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: `${blkLong}\n${blkOther}`,
+    zplSize: "4x4",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(multiPartial.ok, false, "1234567890 ile 123456789012 coklu etikette eslesmemeli");
+  assert.equal(lastPrintedHtml, "", "Yanlis kismi eslesme yaziciya gonderilmemeli");
+
+  // 41b: Single-label partial prefix (1234567890 vs 123456789012) MUST be blocked
+  lastPrintedHtml = "";
+  const singlePartial = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-ORD-41B",
+    trackingNumber: "1234567890",
+    cargo: "DHL",
+    source: "DHL Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: blkLong,
+    zplSize: "4x4",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(singlePartial.ok, false, "1234567890 ile 123456789012 tekli etikette eslesmemeli");
+  assert.equal(lastPrintedHtml, "", "Tekli etikette yanlis barkod yaziciya gonderilmemeli");
+
+  // 41c: Plain text ^FD MUST NOT be accepted as barcode identifier (single & multi-label)
+  lastPrintedHtml = "";
+  const textOnlySingle = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-ORD-41C",
+    trackingNumber: "1234567890",
+    cargo: "DHL",
+    source: "DHL Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: blkTextOnly,
+    zplSize: "4x4",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(textOnlySingle.ok, false, "Duz metin alani barkod kimligi olarak kabul edilmemeli (tekli)");
+  assert.equal(lastPrintedHtml, "");
+
+  lastPrintedHtml = "";
+  const textOnlyMulti = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-ORD-41C2",
+    trackingNumber: "1234567890",
+    cargo: "DHL",
+    source: "DHL Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: `${blkTextOnly}\n${blkOther}`,
+    zplSize: "4x4",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(textOnlyMulti.ok, false, "Duz metin alani barkod kimligi olarak kabul edilmemeli (coklu)");
+  assert.equal(lastPrintedHtml, "");
+
+  // 41d: Multi-label with prefix-colliding sibling selects ONLY the exact barcode block
+  lastPrintedHtml = "";
+  const multiExact = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-ORD-41D",
+    trackingNumber: "1234567890",
+    cargo: "DHL",
+    source: "DHL Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: `${blkLong}\n${blkExact}`,
+    zplSize: "4x4",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(multiExact.ok, true, `Tam eslesen blok secilmeliydi: ${multiExact.error}`);
+  const exactImg = lastPrintedHtml.match(/src="(data:image\/png;base64,[^"]+)"/)?.[1];
+  assert.ok(exactImg, "Tam eslesen blok PNG bulunamadi");
+  const decodedExact = await decodeDataUrl(exactImg);
+  assert.ok(decodedExact.some((r) => r.text === "1234567890"), `Tam barkod okunamadi: ${JSON.stringify(decodedExact)}`);
+  assert.ok(!decodedExact.some((r) => r.text === "123456789012"), "Uzun onekli yanlis blok secilmemeli");
+
+  // 41e: Single-label exact match succeeds
+  lastPrintedHtml = "";
+  const singleExact = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-ORD-41E",
+    trackingNumber: "1234567890",
+    cargo: "DHL",
+    source: "DHL Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: blkExact,
+    zplSize: "4x4",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(singleExact.ok, true, `Tekli tam eslesme basarili olmaliydi: ${singleExact.error}`);
+});
+
+// 42. Duplicate 2D barcode at same/overlapping position must NOT be counted as two separate barcodes
+await test("42. Ayni konuma iki kez cizilen kare barkod iki ayri barkod sayilmaz; farkli konumlarda 2 kare + 1 cizgili dogrulanir", async () => {
+  setPrefs({ autoCrop: false, renderScale: 2 });
+  const hdr = "^XA^PW812^LL630^LH0,0";
+  const lin = "^FO140,480^BY2,3,80^BCN,80,N,N,N^FDSYNHJDUP4200^FS";
+  const dmSamePosTwice =
+    `${hdr}^FO30,40^BXN,5,200^FDSYN-DM-SAME-42^FS^FO30,40^BXN,5,200^FDSYN-DM-SAME-42^FS${lin}^XZ`;
+
+  // 42a: Low-level render counts distinct non-overlapping 2D barcodes as 1, NOT 2
+  const rawDup = await zplMod.renderZplToResultAsync(dmSamePosTwice, "4x3.1", 270);
+  assert.equal(rawDup.ok, true);
+  assert.equal(rawDup.rendered2dCount, 1, `Ayni konumdaki cift kare barkod 1 sayilmali, gelen: ${rawDup.rendered2dCount}`);
+
+  // HepsiJet 4x3.1 official print MUST reject duplicate-at-same-position 2D barcode
+  lastPrintedHtml = "";
+  const dupPrint = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HJ-42A",
+    trackingNumber: "SYNHJDUP4200",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: dmSamePosTwice,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(dupPrint.ok, false, "Ayni konuma iki kez cizilen kare barkod HepsiJet baskisinda engellenmeli");
+  assert.equal(lastPrintedHtml, "", "Cift sayilan kare barkod yaziciya gonderilmemeli");
+
+  // 42b: Overlapping 2D barcodes MUST also be rejected
+  const dmOverlap =
+    `${hdr}^FO30,40^BXN,5,200^FDSYN-DM-OVL-1^FS^FO45,50^BXN,5,200^FDSYN-DM-OVL-2^FS${lin}^XZ`;
+  lastPrintedHtml = "";
+  const ovlPrint = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HJ-42B",
+    trackingNumber: "SYNHJDUP4200",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: dmOverlap,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(ovlPrint.ok, false, "Cakisan iki kare barkod engellenmeli");
+  assert.equal(lastPrintedHtml, "");
+
+  // 42c: Distinct non-overlapping 2 square + 1 linear on HepsiJet 4x3.1 -> passes and ZXing decodes all 3
+  const dmDistinct =
+    `${hdr}^FO30,40^BXN,5,200^FDSYN-DM-DIST-1^FS^FO620,420^BXN,5,200^FDSYN-DM-DIST-2^FS${lin}^XZ`;
+  lastPrintedHtml = "";
+  const distPrint = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HJ-42C",
+    trackingNumber: "SYNHJDUP4200",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: dmDistinct,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(distPrint.ok, true, `Farkli konumlardaki 2 kare + 1 cizgili barkod gecmeliydi: ${distPrint.error}`);
+  const distImg = lastPrintedHtml.match(/src="(data:image\/png;base64,[^"]+)"/)?.[1];
+  assert.ok(distImg);
+  const decodedDist = await decodeDataUrl(distImg);
+  assert.ok(decodedDist.some((r) => r.format === "DataMatrix" && r.text === "SYN-DM-DIST-1"));
+  assert.ok(decodedDist.some((r) => r.format === "DataMatrix" && r.text === "SYN-DM-DIST-2"));
+  assert.ok(decodedDist.some((r) => r.format === "Code128" && r.text === "SYNHJDUP4200"));
+
+  // 42d: Other carrier (DHL) with 1 matching linear barcode is NOT subject to HepsiJet's 2-square rule
+  lastPrintedHtml = "";
+  const dhlOk = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-DHL-42D",
+    trackingNumber: "SYNDHL420001",
+    cargo: "DHL",
+    source: "DHL Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: "^XA^PW812^LL1218^FO60,60^BY2,3,90^BCN,90,N,N,N^FDSYNDHL420001^FS^XZ",
+    zplSize: "4x6",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(dhlOk.ok, true, `DHL etiketine HepsiJet sayi sarti uygulanmamali: ${dhlOk.error}`);
+});
+
+// 43. Missing trackingNumber: verify carrier's official package identifier; block unmatched or unverifiable labels
+await test("43. Takip numarasi yokken resmi paket kimligi dogrulanir, eslesmeyen/dogrulanamayan etiket engellenir", async () => {
+  setPrefs({ autoCrop: false, renderScale: 2 });
+  const hjHdr = "^XA^PW620^LL812^LH0,0";
+  const hjDm = "^FO30,40^BXN,5,200^FDSYN-DM-43-1^FS^FO30,460^BXN,5,200^FDSYN-DM-43-2^FS";
+
+  // 43a: HepsiJet without trackingNumber, linear barcode has WRONG package id -> BLOCKED
+  lastPrintedHtml = "";
+  const hjWrong = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-ORD-43A",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: `${hjHdr}${hjDm}^FO360,80^BY2,3,80^BCR,80,N,N,N^FDSYN-OTHER-9999^FS^XZ`,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(hjWrong.ok, false, "Takip no yokken yanlis barkodlu HepsiJet etiketi engellenmeli");
+  assert.equal(lastPrintedHtml, "");
+
+  // 43b: HepsiJet without trackingNumber, linear barcode matches official orderCode -> PASSES
+  lastPrintedHtml = "";
+  const hjOk = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-ORD-43B",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: `${hjHdr}${hjDm}^FO360,80^BY2,3,80^BCR,80,N,N,N^FDSYN-ORD-43B^FS^XZ`,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(hjOk.ok, true, `Takip no yokken resmi siparis koduyla eslesen HepsiJet gecmeli: ${hjOk.error}`);
+
+  // 43c: Hepsiburada Ortak Barkod without trackingNumber AND without shipmentPackageId -> UNVERIFIABLE -> BLOCKED
+  lastPrintedHtml = "";
+  const hbUnverifiable = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HB-43C",
+    cargo: "HepsiJet",
+    source: "Hepsiburada Ortak Barkod (ZPL)",
+    format: "zpl",
+    zpl: "^XA^PW812^LL1218^FO60,60^BY2,3,90^BCN,90,N,N,N^FDSYN-HB-43C^FS^XZ",
+    zplSize: "4x6",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(hbUnverifiable.ok, false, "Takip no ve paket ID olmadan Hepsiburada Ortak Barkod engellenmeli");
+  assert.equal(lastPrintedHtml, "");
+
+  // 43d: Hepsiburada Ortak Barkod without trackingNumber, WITH shipmentPackageId -> exact matches, mismatch/prefix blocked
+  lastPrintedHtml = "";
+  const hbPkgOk = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HB-43D",
+    shipmentPackageId: "SYNHBPKG4300",
+    cargo: "HepsiJet",
+    source: "Hepsiburada Ortak Barkod (ZPL)",
+    format: "zpl",
+    zpl: "^XA^PW812^LL1218^FO60,60^BY2,3,90^BCN,90,N,N,N^FDSYNHBPKG4300^FS^XZ",
+    zplSize: "4x6",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(hbPkgOk.ok, true, `Hepsiburada paket ID tam eslesince gecmeli: ${hbPkgOk.error}`);
+
+  lastPrintedHtml = "";
+  const hbPkgWrong = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HB-43D",
+    shipmentPackageId: "SYNHBPKG4300",
+    cargo: "HepsiJet",
+    source: "Hepsiburada Ortak Barkod (ZPL)",
+    format: "zpl",
+    zpl: "^XA^PW812^LL1218^FO60,60^BY2,3,90^BCN,90,N,N,N^FDSYNHBPKG430099^FS^XZ",
+    zplSize: "4x6",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(hbPkgWrong.ok, false, "Hepsiburada kismi paket ID eslesmesi engellenmeli");
+  assert.equal(lastPrintedHtml, "");
+
+  // 43e: DHL without trackingNumber -> matches exact orderCode, blocks mismatch
+  lastPrintedHtml = "";
+  const dhlWrong = await printMod.printCargoLabel100x150({
+    orderCode: "SYNDHL4300",
+    cargo: "DHL",
+    source: "DHL Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: "^XA^PW812^LL1218^FO60,60^BY2,3,90^BCN,90,N,N,N^FDSYNDHL9999^FS^XZ",
+    zplSize: "4x6",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(dhlWrong.ok, false, "Takip no yokken DHL siparis koduyla eslesmeyen barkod engellenmeli");
+  assert.equal(lastPrintedHtml, "");
+
+  // 43f: Trendyol Ortak Barkod without trackingNumber and without shipmentPackageId -> BLOCKED
+  lastPrintedHtml = "";
+  const tyUnverifiable = await printMod.printCargoLabel100x150({
+    orderCode: "SYNTY4300",
+    cargo: "Trendyol",
+    source: "Trendyol Ortak Barkod (ZPL)",
+    format: "zpl",
+    zpl: "^XA^PW812^LL1218^FO60,60^BY2,3,90^BCN,90,N,N,N^FDSYNTY4300^FS^XZ",
+    zplSize: "4x6",
+    zplRotation: 0,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(tyUnverifiable.ok, false, "Takip no ve paket ID olmadan Trendyol Ortak Barkod engellenmeli");
+  assert.equal(lastPrintedHtml, "");
+});
+
+// 44. HepsiJet 4x3.1: 2D square barcode matching is NOT enough when linear barcode is wrong
+await test("44. HepsiJet etiketinde kare barkod dogru, cizgili barkod yanlissa yazdirma engellenir", async () => {
+  setPrefs({ autoCrop: false, renderScale: 2 });
+  const hjHdr = "^XA^PW620^LL812^LH0,0";
+
+  // 44a: Single HepsiJet label: 2D barcodes contain exact trackingNumber, linear barcode has WRONG trackingNumber -> BLOCKED
+  const badLinearZpl =
+    `${hjHdr}^FO30,40^BXN,5,200^FDSYNHJ440001^FS^FO30,460^BXN,5,200^FDSYNHJ440001^FS` +
+    `^FO360,80^BY2,3,80^BCR,80,N,N,N^FDSYNHJ999999^FS^XZ`;
+  lastPrintedHtml = "";
+  const badLinearRes = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HJ-44A",
+    trackingNumber: "SYNHJ440001",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: badLinearZpl,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(badLinearRes.ok, false, "Kare barkod dogru olsa bile cizgili barkod yanlissa HepsiJet baskisi engellenmeli");
+  assert.equal(lastPrintedHtml, "", "Cizgili barkodu yanlis HepsiJet etiketi yaziciya gitmemeli");
+
+  // 44b: Multi-label HepsiJet ZPL: Block 1 has matching 2D but WRONG linear -> MUST NOT be selected
+  const multiConflictZpl =
+    `${hjHdr}^FO30,40^BXN,5,200^FDSYNHJ440001^FS^FO30,460^BXN,5,200^FDSYNHJ440001^FS^FO360,80^BY2,3,80^BCR,80,N,N,N^FDSYNHJ999999^FS^XZ\n` +
+    `${hjHdr}^FO30,40^BXN,5,200^FDSYNHJ888888^FS^FO30,460^BXN,5,200^FDSYNHJ888888^FS^FO360,80^BY2,3,80^BCR,80,N,N,N^FDSYNHJ888888^FS^XZ`;
+  lastPrintedHtml = "";
+  const multiConflictRes = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HJ-44B",
+    trackingNumber: "SYNHJ440001",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: multiConflictZpl,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(multiConflictRes.ok, false, "Coklu HepsiJet ZPL'de sadece kare barkodu eslesen ama cizgili barkodu yanlis blok engellenmeli");
+  assert.equal(lastPrintedHtml, "");
+
+  // 44c: Single HepsiJet label: linear barcode matches exact trackingNumber + 2 distinct 2D barcodes -> PASSES & ZXing verifies all 3
+  const goodLinearZpl =
+    `${hjHdr}^FO30,40^BXN,5,200^FDSYN-DM-44-1^FS^FO30,460^BXN,5,200^FDSYN-DM-44-2^FS` +
+    `^FO360,80^BY2,3,80^BCR,80,N,N,N^FDSYNHJ440001^FS^XZ`;
+  lastPrintedHtml = "";
+  const goodLinearRes = await printMod.printCargoLabel100x150({
+    orderCode: "SYN-HJ-44C",
+    trackingNumber: "SYNHJ440001",
+    cargo: "HepsiJet",
+    source: "HepsiJet Resmi Barkod (ZPL)",
+    format: "zpl",
+    zpl: goodLinearZpl,
+    zplSize: "4x3.1",
+    zplRotation: 270,
+    official: true,
+    margin: { offsetXMm: 0, offsetYMm: 0, scalePct: 100 },
+  });
+  assert.equal(goodLinearRes.ok, true, `Cizgili barkodu dogru olan gecerli HepsiJet etiketi gecmeli: ${goodLinearRes.error}`);
+  const img = lastPrintedHtml.match(/src="(data:image\/png;base64,[^"]+)"/)?.[1];
+  assert.ok(img);
+  const decoded = await decodeDataUrl(img);
+  assert.ok(decoded.some((r) => r.format === "DataMatrix" && r.text === "SYN-DM-44-1"));
+  assert.ok(decoded.some((r) => r.format === "DataMatrix" && r.text === "SYN-DM-44-2"));
+  assert.ok(decoded.some((r) => r.format === "Code128" && r.text === "SYNHJ440001"));
+});
+
+await test("45. HepsiJet: celiskili iki cizgili barkod ve paket yerine ortak siparis kodu reddedilir", async () => {
+  setPrefs({ autoCrop: true, renderScale: 2 });
+  const header = "^XA^PW812^LL630^FO30,510^BXN,6,200^FDBOTTOM89^FS^FO660,30^BXN,6,200^FDTEST123^FS";
+  const right = "^FO200,510^BY2^BCN,80,N,N,N^FD999999999999^FS";
+  const middle = "^FO200,250^BY2^BCN,80,N,N,N^FD123456789012^FS";
+  const label = { source: "HepsiJet Resmi Barkod (ZPL) (Önbellek)", trackingNumber: "123456789012",
+    cargo: "HepsiJet", format: "zpl", zplSize: "4x3.1", zplRotation: 270, official: true,
+    margin: { offsetXMm: 6, offsetYMm: 2, scalePct: 100 } };
+  for (const body of [right + middle, middle + right]) {
+    lastPrintedHtml = "";
+    const result = await printMod.printCargoLabel100x150({ ...label, zpl: header + body + "^XZ" });
+    assert.equal(result.ok, false);
+    assert.equal(lastPrintedHtml, "");
+  }
+  const single = header + middle + "^XZ";
+  for (const zpl of [single, single + header + right + "^XZ"]) {
+    lastPrintedHtml = "";
+    const result = await printMod.printCargoLabel100x150({ ...label, trackingNumber: "", orderCode: "123456789012",
+      shipmentPackageId: "777777777777", zpl });
+    assert.equal(result.ok, false);
+    assert.equal(lastPrintedHtml, "");
+  }
+  assert.equal((await printMod.printCargoLabel100x150({ ...label, zpl: single })).ok, true);
+  assert.equal((await printMod.printCargoLabel100x150({ ...label, source: "DHL eCommerce Resmi Barkod (ZPL)",
+    cargo: "DHL", zplSize: "4x4", zpl: header + right + middle + "^XZ" })).ok, true);
+});
+
+await test("46. DHL gonderi no, paket barkodu ve eski onbellek referansi ayri dogrulanir", async () => {
+  setPrefs({ autoCrop: true, renderScale: 2 });
+  const block = value => "^XA^PW812^LL812^FO75,80^BY2^BCN,90,N,N,N^FD" + value + "^FS^FO450,350^BXN,5,200^FDTEST-DM^FS^XZ";
+  const base = { orderCode: "TS-TEST-5678", trackingNumber: "888888888888", cargo: "DHL", format: "zpl",
+    source: "DHL eCommerce Resmi Barkod (ZPL) (Önbellek)", zplSize: "4x4", zplRotation: 270, official: true,
+    margin: { offsetXMm: 5, offsetYMm: 3, scalePct: 100 }, dhlReference: "TS-TEST-5678" };
+  const check = async (zpl, options, ok) => {
+    lastPrintedHtml = "";
+    const res = await printMod.printCargoLabel100x150({ ...base, ...options, zpl });
+    assert.equal(res.ok, ok, res.error);
+    assert.equal(Boolean(lastPrintedHtml), ok);
+  };
+  await check(block(base.orderCode), {}, true);
+  await check(block("123456789012"), { dhlPieceBarcode: "123456789012" }, true);
+  await check(block(base.trackingNumber), {}, true);
+  await check(block("TS-TEST-56789"), {}, false);
+  await check(block("OTHER999"), {}, false);
+  await check(block(base.orderCode), { dhlReference: undefined }, false);
+  await check(block(base.orderCode) + block(base.trackingNumber), {}, false);
+  await check(block("OTHER999") + block(base.orderCode), {}, true);
+  await check(block(base.orderCode), { source: "Trendyol Ortak Barkod (ZPL)", cargo: "Aras" }, false);
+});
+
 fs.rmSync(tmpDir, { recursive: true, force: true });
 
 console.log(`\nSonuc: ${passed} gecti, ${failed} basarisiz`);

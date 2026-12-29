@@ -4,8 +4,8 @@
   "private": true,
   "description": "Multi-tenant, white-label e-commerce, marketplace, and accounting automation platform",
   "scripts": {
-    "install:all": "npm --prefix packages/shared-contracts install && npm --prefix packages/core-security install && npm --prefix workers/erp-connect install && npm --prefix workers/orders-hub install && npm --prefix workers/api-gateway install && npm --prefix apps/desktop install",
-    "typecheck": "npm --prefix packages/shared-contracts run typecheck && npm --prefix packages/core-security run typecheck && npm --prefix workers/erp-connect run typecheck && npm --prefix workers/orders-hub run typecheck && npm --prefix workers/api-gateway run typecheck && npm --prefix apps/desktop run typecheck",
+    "install:all": "npm --prefix packages/shared-contracts install && npm --prefix packages/core-security install && npm --prefix workers/erp-connect install && npm --prefix workers/orders-hub install && npm --prefix workers/hr-hub install && npm --prefix workers/api-gateway install && npm --prefix apps/desktop install",
+    "typecheck": "npm --prefix packages/shared-contracts run typecheck && npm --prefix packages/core-security run typecheck && npm --prefix workers/erp-connect run typecheck && npm --prefix workers/orders-hub run typecheck && npm --prefix workers/hr-hub run typecheck && npm --prefix workers/api-gateway run typecheck && npm --prefix apps/desktop run typecheck",
     "dev:gateway": "npm --prefix workers/api-gateway run dev",
     "dev:desktop": "npm --prefix apps/desktop run dev",
     "start:desktop": "npm --prefix apps/desktop run start",
@@ -15,10 +15,11 @@
     "test:integration": "node scripts/tests/integration.test.mjs",
     "test:tsoft": "node scripts/test-variant-repair-integration.mjs && node scripts/tests/tsoft-pricing-discount.test.mjs",
     "test:orders": "node scripts/tests/orders.test.mjs && node scripts/tests/order-package-identity.test.mjs",
+    "test:hr": "node scripts/tests/hr.test.mjs",
     "test:security": "node scripts/tests/security.test.mjs",
     "test:labels": "node scripts/test-cargo-labels.mjs && node scripts/tests/zpl-2d-barcodes.test.mjs",
     "test:regression": "node scripts/tests/regression.test.mjs",
-    "test:all": "npm run test:unit && npm run test:database && npm run test:integration && npm run test:orders && npm run test:security && npm run test:labels && npm run test:tsoft",
+    "test:all": "npm run test:unit && npm run test:database && npm run test:integration && npm run test:orders && npm run test:hr && npm run test:security && npm run test:labels && npm run test:tsoft",
     "verify": "npm run test:all && npm run typecheck && npm run build:desktop"
   }
 }

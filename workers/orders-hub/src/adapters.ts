@@ -53,6 +53,7 @@ export interface AdapterOrderRecord {
   readonly desi: number;
   readonly cargo: string;
   readonly trackingNumber: string;
+  readonly secondaryTrackingNumber?: string;
   readonly shipmentPackageId: string;
   readonly isBayi: boolean;
   readonly isCancelled: boolean;
@@ -70,6 +71,7 @@ export interface FetchChannelOrdersOptions {
   readonly daysBack?: number;
   readonly forceRefresh?: boolean;
   readonly autoApproveN11Weekdays?: boolean;
+  readonly nowMs?: number;
   readonly includeShippedOrderCodes?: ReadonlySet<string>;
   readonly includeShippedPackageKeys?: ReadonlySet<string>;
 }
@@ -1449,8 +1451,9 @@ async function approveN11CreatedPackages(
   apiBase: string,
   headers: Record<string, string>,
   createdPackages: readonly Record<string, unknown>[],
+  nowMs = Date.now(),
 ): Promise<number> {
-  if (!isIstanbulWeekday() || createdPackages.length === 0) return 0;
+  if (!isIstanbulWeekday(nowMs) || createdPackages.length === 0) return 0;
   const lineIds: number[] = [];
   const seenLineIds = new Set<number>();
   for (const pkg of createdPackages) {
@@ -1571,6 +1574,11 @@ async function fetchN11Orders(
     });
     // N11: cargoSenderNumber is the marketplace campaign code required by DHL/MNG (marketPlaceSaleCode)
     const trackingNumber = str(raw.cargoSenderNumber) || str(raw.cargoTrackingNumber);
+    const n11CargoTrack = str(raw.cargoTrackingNumber);
+    const secondaryTrackingNumber =
+      n11CargoTrack && n11CargoTrack.toUpperCase() !== trackingNumber.toUpperCase()
+        ? n11CargoTrack
+        : "";
     return {
       orderCode: `${prefix}${orderNumber}`,
       rawOrderCode: orderNumber,
@@ -1589,6 +1597,7 @@ async function fetchN11Orders(
       desi: Math.max(1, lines.reduce((s, l) => s + l.qty, 0)),
       cargo: normalizeCarrierName(str(raw.cargoProviderName)),
       trackingNumber,
+      ...(secondaryTrackingNumber ? { secondaryTrackingNumber } : {}),
       shipmentPackageId: str(raw.id),
       isBayi: false,
       isCancelled,
@@ -1647,8 +1656,8 @@ async function fetchN11Orders(
   if (extraPicking.length > 0) pickingItems = [...pickingItems, ...extraPicking];
 
   // Weekday-only (Mon-Fri Istanbul) auto-approval: Created -> Picking via N11 UpdateOrder REST API
-  if (!opts?.includeAllStatuses && opts?.autoApproveN11Weekdays && createdItems.length > 0 && isIstanbulWeekday()) {
-    const approvedLines = await approveN11CreatedPackages(apiBase, headers, createdItems);
+  if (!opts?.includeAllStatuses && opts?.autoApproveN11Weekdays && createdItems.length > 0 && isIstanbulWeekday(opts?.nowMs)) {
+    const approvedLines = await approveN11CreatedPackages(apiBase, headers, createdItems, opts?.nowMs);
     if (approvedLines > 0) {
       try {
         const refreshedPicking = await fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Picking&orderByDirection=DESC&size=100`, {
@@ -1824,11 +1833,29 @@ export async function fetchOrdersForChannel(
   opts?: FetchChannelOrdersOptions,
 ): Promise<FetchChannelOrdersResult> {
   if (!channel.isEnabled) return { orders: [], cancelled: [] };
-  const cacheKey = `${channel.id}|${opts?.includeAllStatuses ? "all" : "ops"}|${opts?.daysBack ?? 0}`;
+  const statusScope = opts?.includeAllStatuses ? "all" : "ops";
+  const daysScope = opts?.daysBack ?? 0;
+  const isN11ApproveRequest =
+    channel.provider === "n11" &&
+    !opts?.includeAllStatuses &&
+    Boolean(opts?.autoApproveN11Weekdays) &&
+    isIstanbulWeekday(opts?.nowMs);
+  const tenantScope = opts?.tenantId ?? "";
+  const roCacheKey = `${tenantScope}|${channel.id}|${statusScope}|ro|${daysScope}`;
+  const approveCacheKey = `${tenantScope}|${channel.id}|${statusScope}|approve|${daysScope}`;
+  const cacheKey = isN11ApproveRequest ? approveCacheKey : roCacheKey;
+
   if (!opts?.forceRefresh) {
+    const now = Date.now();
     const cached = CHANNEL_ORDERS_CACHE.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
+    if (cached && cached.expiresAt > now) {
       return cached.result;
+    }
+    if (channel.provider === "n11" && !isN11ApproveRequest) {
+      const approvedCached = CHANNEL_ORDERS_CACHE.get(approveCacheKey);
+      if (approvedCached && approvedCached.expiresAt > now) {
+        return approvedCached.result;
+      }
     }
   }
   try {
@@ -1854,7 +1881,15 @@ export async function fetchOrdersForChannel(
         return { orders: [], cancelled: [] };
     }
     if (!result.warning) {
-      CHANNEL_ORDERS_CACHE.set(cacheKey, { result, expiresAt: Date.now() + CHANNEL_ORDERS_TTL_MS });
+      const entry = { result, expiresAt: Date.now() + CHANNEL_ORDERS_TTL_MS };
+      CHANNEL_ORDERS_CACHE.set(cacheKey, entry);
+      if (channel.provider === "n11") {
+        if (isN11ApproveRequest) {
+          CHANNEL_ORDERS_CACHE.set(roCacheKey, entry);
+        } else if (opts?.forceRefresh) {
+          CHANNEL_ORDERS_CACHE.delete(approveCacheKey);
+        }
+      }
     }
     return result;
   } catch (err) {

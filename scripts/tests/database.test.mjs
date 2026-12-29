@@ -23,10 +23,10 @@ export { ensureOrdersHubSchema } from ${JSON.stringify(path.join(repoRoot, "work
 
 const suite = createSuite("VERITABANI & MIGRATION TESTLERI (DATABASE)");
 
-// 1. Fresh install: all 10 migrations apply cleanly
-await suite.test("Yeni kurulum: 0001..0010 tum migration dosyalari gercek SQLite uzerinde hatasiz uygulanir", () => {
+// 1. Fresh install: all 11 migrations apply cleanly
+await suite.test("Yeni kurulum: 0001..0011 tum migration dosyalari gercek SQLite uzerinde hatasiz uygulanir", () => {
   const { sqlite, migrationCount } = createRealD1();
-  assert.equal(migrationCount, 10, `10 migration bekleniyordu, ${migrationCount} uygulandi`);
+  assert.equal(migrationCount, 11, `11 migration bekleniyordu, ${migrationCount} uygulandi`);
 
   const tables = new Set(
     sqlite.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name),
@@ -42,6 +42,7 @@ await suite.test("Yeni kurulum: 0001..0010 tum migration dosyalari gercek SQLite
     "storefront_connections",
     "tsoft_variant_add_locks",
     "variant_repair_snapshots",
+    "hr_employees",
   ]) {
     assert.ok(tables.has(required), `Zorunlu tablo eksik: ${required}`);
   }
@@ -66,9 +67,9 @@ await suite.test("Eski surumden guncelleme: 0001..0004 uzerine 0005..0010 uygula
     )
     .run();
 
-  // Apply remaining migrations 0005..0010
+  // Apply remaining migrations 0005..0011
   const upgraded = db.applyMigrationsFrom(5);
-  assert.equal(upgraded.length, 6, "0005..0010 arasi 6 migration uygulanmali");
+  assert.equal(upgraded.length, 7, "0005..0011 arasi 7 migration uygulanmali");
 
   // Verify legacy row is 100% preserved and new column last_movement_at exists
   const row = await db.d1

@@ -29,6 +29,10 @@ service = "omni-commerce-erp-connect"
 binding = "ORDERS_HUB"
 service = "omni-commerce-orders-hub"
 
+[[services]]
+binding = "HR_HUB"
+service = "omni-commerce-hr-hub"
+
 # [[services]]
 # binding = "CHANNEL_TSOFT"
 # service = "omni-commerce-channel-tsoft"

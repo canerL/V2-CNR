@@ -1,6 +1,6 @@
 import type { CargoLabelResponse, PicklistResponse } from "@omni-commerce/shared-contracts";
 import { loadPrinterPreferences, type PicklistPaperMode } from "./printerPrefs";
-import { buildCode128Svg, renderZplToResultAsync, resolveZplPrintMargin } from "./zplRenderer";
+import { buildCode128Svg, buildZplRenderOptionsForLabel, renderZplToResultAsync, resolveZplPrintMargin } from "./zplRenderer";
 
 function esc(value: string): string {
   return value
@@ -83,20 +83,33 @@ function openPrintWindow(html: string, title: string): void {
 
 export async function printCargoLabel100x150(
   label: CargoLabelResponse,
-): Promise<{ readonly ok: boolean; readonly silent?: boolean; readonly printer?: string; readonly error?: string }> {
+): Promise<{
+  readonly ok: boolean;
+  readonly silent?: boolean;
+  readonly printer?: string;
+  readonly error?: string;
+  readonly warnings?: readonly string[];
+}> {
   let { offsetXMm, offsetYMm, scalePct } = label.margin;
   let bodyMarkup = "";
+  let renderWarnings: readonly string[] | undefined;
 
   if (label.format === "png" && label.imageDataUrl) {
     bodyMarkup = `<img src="${label.imageDataUrl}" class="label-img" alt="Kargo Barkodu" />`;
   } else if (label.format === "zpl" && label.zpl) {
-    const rendered = await renderZplToResultAsync(label.zpl, label.zplSize, label.zplRotation);
+    const rendered = await renderZplToResultAsync(
+      label.zpl,
+      label.zplSize,
+      label.zplRotation,
+      buildZplRenderOptionsForLabel(label),
+    );
     if (!rendered.ok || !rendered.dataUrl) {
       return {
         ok: false,
         error: rendered.error || "ZPL kargo etiketindeki barkod çizilemediği için yazdırma iptal edildi.",
       };
     }
+    renderWarnings = rendered.warnings;
     const boundsCheck = resolveZplPrintMargin(rendered, label.margin);
     ({ offsetXMm, offsetYMm, scalePct } = boundsCheck.margin);
     if (!boundsCheck.ok) {
@@ -187,10 +200,13 @@ export async function printCargoLabel100x150(
 
   if (window.desktopBridge?.printLabelHtml) {
     const prefs = loadPrinterPreferences();
-    return await window.desktopBridge.printLabelHtml(html, prefs.labelPrinter || undefined);
+    const printOut = await window.desktopBridge.printLabelHtml(html, prefs.labelPrinter || undefined);
+    return renderWarnings && renderWarnings.length > 0 ? { ...printOut, warnings: renderWarnings } : printOut;
   }
   openPrintWindow(html, `Kargo Barkodu - ${label.orderCode}`);
-  return { ok: true, silent: false };
+  return renderWarnings && renderWarnings.length > 0
+    ? { ok: true, silent: false, warnings: renderWarnings }
+    : { ok: true, silent: false };
 }
 
 export interface PicklistCategoryBucket {

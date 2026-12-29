@@ -13,6 +13,7 @@ export const DepartmentCodeSchema = z.enum([
   "products",
   "warehouse",
   "accounting",
+  "hr",
   "users",
   "settings",
 ]);

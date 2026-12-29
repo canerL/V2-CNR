@@ -30,6 +30,7 @@ export interface RawErpProductRow {
   readonly vatRatePercent: number | null;
   readonly lastMovementAt: string | null;
   readonly fields: Readonly<Record<string, string>>;
+  readonly validationErrors?: readonly string[] | undefined;
 }
 
 export interface WsdlDiscoveryResult {
@@ -69,29 +70,96 @@ function buildSoapAction(namespace: string, operation: string): string {
   return `${cleanNs}/${operation}`;
 }
 
-export function parseTurkishNumber(raw: string | undefined): number {
-  if (!raw) return 0;
-  const cleaned = raw.trim().replace(/\s+/g, "");
-  if (!cleaned) return 0;
+export type ParsedNumberResult =
+  | { readonly kind: "empty" }
+  | { readonly kind: "valid"; readonly value: number }
+  | { readonly kind: "invalid"; readonly raw: string };
 
-  // Handle "1.250,50" vs "1250.50" vs "1250,50"
+export function parseStrictTurkishNumber(raw: string | undefined): ParsedNumberResult {
+  if (raw === undefined || raw === null) return { kind: "empty" };
+  const cleaned = raw.trim();
+  if (!cleaned) return { kind: "empty" };
+
+  if (!/^[+-]?[\d.,]+$/.test(cleaned) || !/\d/.test(cleaned)) {
+    return { kind: "invalid", raw: cleaned };
+  }
+
   let normalized = cleaned;
   if (cleaned.includes(",") && cleaned.includes(".")) {
     const lastComma = cleaned.lastIndexOf(",");
     const lastDot = cleaned.lastIndexOf(".");
-    normalized = lastComma > lastDot ? cleaned.replace(/\./g, "").replace(",", ".") : cleaned.replace(/,/g, "");
+    if (lastComma > lastDot) {
+      if (!/^[+-]?\d{1,3}(?:\.\d{3})+,\d+$/.test(cleaned)) return { kind: "invalid", raw: cleaned };
+      normalized = cleaned.replace(/\./g, "").replace(",", ".");
+    } else {
+      if (!/^[+-]?\d{1,3}(?:,\d{3})+\.\d+$/.test(cleaned)) return { kind: "invalid", raw: cleaned };
+      normalized = cleaned.replace(/,/g, "");
+    }
   } else if (cleaned.includes(",")) {
-    normalized = cleaned.replace(",", ".");
+    const parts = cleaned.split(",");
+    if (parts.length > 2) {
+      if (!/^[+-]?\d{1,3}(?:,\d{3})+$/.test(cleaned)) return { kind: "invalid", raw: cleaned };
+      normalized = cleaned.replace(/,/g, "");
+    } else {
+      if (!/^[+-]?\d+,\d+$/.test(cleaned)) return { kind: "invalid", raw: cleaned };
+      normalized = cleaned.replace(",", ".");
+    }
+  } else if (cleaned.includes(".")) {
+    const parts = cleaned.split(".");
+    if (parts.length > 2) {
+      if (!/^[+-]?\d{1,3}(?:\.\d{3})+$/.test(cleaned)) return { kind: "invalid", raw: cleaned };
+      normalized = cleaned.replace(/\./g, "");
+    } else if (!/^[+-]?\d+\.\d+$/.test(cleaned)) {
+      return { kind: "invalid", raw: cleaned };
+    }
   }
 
-  const parsed = Number.parseFloat(normalized);
-  return Number.isFinite(parsed) ? parsed : 0;
+  if (!/^[+-]?\d+(?:\.\d+)?$/.test(normalized)) {
+    return { kind: "invalid", raw: cleaned };
+  }
+  const parsed = Number(normalized);
+  if (!Number.isFinite(parsed)) {
+    return { kind: "invalid", raw: cleaned };
+  }
+  return { kind: "valid", value: parsed };
+}
+
+export function parseTurkishNumber(raw: string | undefined): number {
+  const res = parseStrictTurkishNumber(raw);
+  return res.kind === "valid" ? res.value : 0;
+}
+
+export type StrictMinorResult =
+  | { readonly kind: "empty" }
+  | { readonly kind: "valid"; readonly minor: number }
+  | { readonly kind: "invalid"; readonly raw: string };
+
+export function toStrictMinorUnits(raw: string | undefined): StrictMinorResult {
+  const res = parseStrictTurkishNumber(raw);
+  if (res.kind === "empty") return { kind: "empty" };
+  if (res.kind === "invalid" || res.value < 0) {
+    return { kind: "invalid", raw: res.kind === "invalid" ? res.raw : String(raw ?? "").trim() };
+  }
+  return { kind: "valid", minor: Math.round(res.value * 100) };
 }
 
 export function toMinorUnits(raw: string | undefined): number {
-  const num = parseTurkishNumber(raw);
-  if (num <= 0) return 0;
-  return Math.round(num * 100);
+  const res = toStrictMinorUnits(raw);
+  return res.kind === "valid" ? res.minor : 0;
+}
+
+export function normalizeLocationCodes(locations: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const loc of locations) {
+    const trimmed = String(loc ?? "").trim();
+    if (!trimmed) continue;
+    const key = trimmed.toUpperCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
 }
 
 /**
@@ -148,9 +216,10 @@ export async function discoverWsdlSchema(
 function buildOperationParamsXml(
   paramNames: readonly string[],
   locationCode: string,
-): string {
-  if (paramNames.length === 0) return "";
+): { readonly xml: string; readonly boundLocationParam: boolean } {
+  if (paramNames.length === 0) return { xml: "", boundLocationParam: false };
   const parts: string[] = [];
+  let boundLocationParam = false;
   for (const name of paramNames) {
     const lower = name.toLowerCase();
     let value = "";
@@ -163,10 +232,11 @@ function buildOperationParamsXml(
       lower === "kod"
     ) {
       value = locationCode;
+      boundLocationParam = true;
     }
     parts.push(`<${name}>${escapeXml(value)}</${name}>`);
   }
-  return parts.join("");
+  return { xml: parts.join(""), boundLocationParam };
 }
 
 /**
@@ -366,11 +436,33 @@ function normalizeRecord(record: Readonly<Record<string, string>>): RawErpProduc
   const rawStock = pickField(record, ["Miktar", "Mevcut", "Stok", "StokMiktari", "Bakiye"]);
   const rawVat = pickField(record, ["KdvOran", "KdvOrani", "KDV", "Kdv"]);
 
-  const rawStockTrimmed = rawStock.trim();
-  const hasStockField = rawStockTrimmed !== "" && /[0-9]/.test(rawStockTrimmed);
-  const stockFloat = hasStockField ? parseTurkishNumber(rawStockTrimmed) : 0;
-  const stockQuantity = Math.max(0, Math.floor(stockFloat));
-  const vatRatePercent = rawVat ? parseTurkishNumber(rawVat) : null;
+  const validationErrors: string[] = [];
+  const stockParsed = parseStrictTurkishNumber(rawStock);
+  let hasStockField = false;
+  let stockQuantity = 0;
+  if (stockParsed.kind === "valid") {
+    if (stockParsed.value < 0) {
+      validationErrors.push(`Geçersiz negatif stok miktarı: ${rawStock.trim()}`);
+    } else {
+      hasStockField = true;
+      stockQuantity = Math.floor(stockParsed.value);
+    }
+  } else if (stockParsed.kind === "invalid") {
+    validationErrors.push(`Geçersiz stok miktarı: ${stockParsed.raw}`);
+  }
+
+  const vatParsed = parseStrictTurkishNumber(rawVat);
+  let vatRatePercent: number | null = null;
+  if (vatParsed.kind === "valid") {
+    if (vatParsed.value < 0 || vatParsed.value > 100) {
+      validationErrors.push(`Geçersiz KDV oranı: ${rawVat.trim()}`);
+    } else {
+      vatRatePercent = vatParsed.value;
+    }
+  } else if (vatParsed.kind === "invalid") {
+    validationErrors.push(`Geçersiz KDV oranı: ${vatParsed.raw}`);
+  }
+
   const lastMovementAt = extractMovementDateFromRecord(record);
 
   return {
@@ -386,6 +478,7 @@ function normalizeRecord(record: Readonly<Record<string, string>>): RawErpProduc
     vatRatePercent,
     lastMovementAt,
     fields: record,
+    ...(validationErrors.length > 0 ? { validationErrors } : {}),
   };
 }
 
@@ -399,7 +492,7 @@ export async function invokeKorgunOperation(
 ): Promise<readonly RawErpProductRow[]> {
   const endpoint = secrets.endpointUrl.trim().replace(/\?wsdl$/i, "");
   const cleanNs = namespace.replace(/\/+$/, "");
-  const paramsXml = buildOperationParamsXml(paramNames, locationCode);
+  const { xml: paramsXml } = buildOperationParamsXml(paramNames, locationCode);
 
   const envelope =
     `<?xml version="1.0" encoding="utf-8"?>` +
@@ -914,12 +1007,31 @@ function mergeNonEmptyFields(
   return merged;
 }
 
-  const locations = config.locations.length > 0 ? config.locations : [""];
+  const dedupedLocations = normalizeLocationCodes(config.locations);
+  const locations = dedupedLocations.length > 0 ? dedupedLocations : [""];
+
+  if (locations.length > 1) {
+    const probe = buildOperationParamsXml(opParams, locations[0] ?? "");
+    if (!probe.boundLocationParam) {
+      throw new Error(
+        `Çoklu depo senkronizasyonu durduruldu: '${config.stockOperation}' SOAP işleminde tanınan bir depo/lokasyon parametresi bulunamadı.`,
+      );
+    }
+  }
 
   // Aggregate by barcode across locations (sum stock, keep latest non-zero prices & latest movement date)
   const aggregated = new Map<string, RawErpProductRow>();
+  const seenRequestXml = new Set<string>();
 
   for (const loc of locations) {
+    const built = buildOperationParamsXml(opParams, loc);
+    if (locations.length > 1 && seenRequestXml.has(built.xml)) {
+      throw new Error(
+        `Çoklu depo senkronizasyonu durduruldu: '${loc}' deposu önceki depo ile aynı SOAP gövdesini üretti.`,
+      );
+    }
+    seenRequestXml.add(built.xml);
+
     const locRows = await invokeKorgunOperation(
       secrets,
       config.soapNamespace,
@@ -933,6 +1045,10 @@ function mergeNonEmptyFields(
       if (!existing) {
         aggregated.set(row.barcode, row);
       } else {
+        const combinedErrors = [
+          ...(existing.validationErrors ?? []),
+          ...(row.validationErrors ?? []),
+        ];
         aggregated.set(row.barcode, {
           ...existing,
           productCode: existing.productCode || row.productCode,
@@ -947,6 +1063,7 @@ function mergeNonEmptyFields(
           vatRatePercent: existing.vatRatePercent ?? row.vatRatePercent,
           lastMovementAt: pickLaterDate(existing.lastMovementAt, row.lastMovementAt),
           fields: mergeNonEmptyFields(existing.fields, row.fields),
+          ...(combinedErrors.length > 0 ? { validationErrors: combinedErrors } : {}),
         });
       }
     }

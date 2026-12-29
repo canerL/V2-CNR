@@ -18,6 +18,7 @@ export { signJwtHs256 } from ${JSON.stringify(path.join(repoRoot, "packages/core
 export { default as ordersHubApp } from ${JSON.stringify(path.join(repoRoot, "workers/orders-hub/src/index.ts"))};
 export { ensureOrdersHubSchema } from ${JSON.stringify(path.join(repoRoot, "workers/orders-hub/src/schema.ts"))};
 export { sealSecret } from ${JSON.stringify(path.join(repoRoot, "workers/orders-hub/src/crypto.ts"))};
+export { fetchOrdersForChannel } from ${JSON.stringify(path.join(repoRoot, "workers/orders-hub/src/adapters.ts"))};
 export { buildNormalPicklist, buildBayiPicklist } from ${JSON.stringify(path.join(repoRoot, "workers/orders-hub/src/picklist.ts"))};
 export * as ordersCache from ${JSON.stringify(path.join(repoRoot, "apps/desktop/src/utils/ordersCache.ts"))};
 `);
@@ -827,5 +828,812 @@ await SUITE.test(
     }
   },
 );
+
+await SUITE.test("21. HepsiJet: pakete ozel takip yoksa eski etiket dahil engelle, takip varsa siparis koduna donme", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, { id: "n11-test", tenantId: tenant, provider: "n11", label: "Test", credentials: { appKey: "k", appSecret: "s" } });
+    await seedChannel(d1, { id: "hj-test", tenantId: tenant, provider: "hepsijet", label: "HJ", credentials: { username: "offline", password: "offline" } });
+    const packages = ["", "", "HJ-12345", "HJ-67890", "SAME1234", "SAME1234"].map((cargoSenderNumber, i) => ({
+      id: String(8001 + i), orderNumber: "123456789012", shipmentPackageStatus: "Picking",
+      cargoProviderName: "HepsiJet", cargoSenderNumber, lastModifiedDate: Date.now(), totalAmount: 10,
+      shippingAddress: { fullName: "Test" }, lines: [{ productName: "Test", quantity: 1 }],
+    }));
+    const calls = [];
+    await withOfflineFetch(async input => {
+      const url = new URL(input);
+      if (url.pathname.includes("/rest/delivery/v1/shipmentPackages")) {
+        return Response.json({ content: url.searchParams.get("status") === "Picking" ? packages : [], totalPages: 1 });
+      }
+      if (url.pathname === "/auth/getToken") return Response.json({ status: "OK", token: "fake" });
+      if (url.pathname.includes("/generateZplBarcode/")) {
+        const ref = url.pathname.split("/").at(-2);
+        calls.push(ref);
+        if (ref === "HJ-12345") return Response.json({}, { status: 404 });
+        return Response.json({ data: [{ zplBarcode: "^XA^FO30,80^BCN,80^FD" + ref + "^FS^XZ" }] });
+      }
+      return undefined;
+    }, async () => {
+      const report = await callOrdersHub(d1, { pathAndQuery: "/internal/report?tab=pending&refresh=1" });
+      const key = id => report.json.data.rows.find(r => r.shipmentPackageId === id).packageKey;
+      const get = id => callOrdersHub(d1, { pathAndQuery: "/internal/cargo-label?packageKey=" + encodeURIComponent(key(id)) });
+      sqlite.prepare("INSERT INTO orders_label_cache (tenant_id,order_code,package_key,source,format,payload,cargo,tracking_number) VALUES (?,?,?,?,?,?,?,?)")
+        .run(tenant, key("8001"), key("8001"), "HepsiJet Resmi Barkod (ZPL)", "zpl", "^XA^BCN^FD123456789012^FS^XZ", "HepsiJet", "123456789012");
+      for (const id of ["8001","8002","8005","8006"]) assert.equal((await get(id)).status, 409, id);
+      assert.deepEqual(calls, []);
+      const missing = await get("8003");
+      assert.notEqual(missing.json.data?.official, true);
+      assert.deepEqual(calls, ["HJ-12345"]);
+      for (let i = 0; i < 2; i++) {
+        const valid = await get("8004");
+        assert.equal(valid.json.data.trackingNumber, "HJ-67890");
+        assert.equal(valid.json.data.official, true);
+      }
+      assert.deepEqual(calls, ["HJ-12345", "HJ-67890"]);
+    });
+  } finally { sqlite.close(); }
+});
+
+await SUITE.test("22. DHL paket barkodu ve gonderi numarasi ilk yanitta ve onbellekte korunur", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, { id: "test-dhl", tenantId: tenant, provider: "dhl_mng", label: "DHL",
+      credentials: { clientId: "test", clientSecret: "test", customerNumber: "0001", password: "test" } });
+    await seedChannel(d1, { id: "test-ty", tenantId: tenant, provider: "trendyol", label: "TY",
+      credentials: { supplierId: "9010", apiKey: "test", apiSecret: "test" } });
+    const row = pkg(1, { cargoProviderName: "DHL", trackingNumber: "TRK-1001" });
+    let requests = 0;
+    await withOfflineFetch(async input => {
+      const url = new URL(input);
+      if (url.pathname.endsWith("/orders")) return Response.json({ content: ["Cancelled","UnSupplied"].includes(url.searchParams.get("status")) ? [] : [row] });
+      if (url.pathname.endsWith("/token")) return Response.json({ jwt: "offline" });
+      if (url.pathname.endsWith("/createOrder")) return Response.json({ message: "already exists" });
+      if (url.pathname.endsWith("/createbarcode")) {
+        requests++;
+        return Response.json({ referenceId: row.cargoTrackingNumber, shipmentId: "888888888888",
+          barcodes: [{ barcode: "PIECE-1001", value: "^XA^FO30,80^BCN,80^FDPIECE-1001^FS^XZ" }] });
+      }
+      return Response.json([]);
+    }, async () => {
+      const report = await callOrdersHub(d1, { pathAndQuery: "/internal/report?tab=pending&refresh=1" });
+      const key = report.json.data.rows[0].packageKey;
+      const get = async () => (await callOrdersHub(d1, { pathAndQuery: "/internal/cargo-label?packageKey=" + encodeURIComponent(key) })).json.data;
+      for (let i = 0; i < 2; i++) {
+        const label = await get();
+        assert.equal(label.trackingNumber, "888888888888");
+        assert.equal(label.dhlReference, "TRK-1001");
+        assert.equal(label.dhlPieceBarcode, "PIECE-1001");
+        assert.equal(label.source.includes("Önbellek"), i === 1);
+      }
+      assert.equal(requests, 1);
+      sqlite.prepare("UPDATE orders_label_cache SET dhl_reference='', dhl_piece_barcode='', payload=? WHERE tenant_id=? AND package_key=?")
+        .run("^XA^FO30,80^BCN,80^FDTRK-1001^FS^XZ",tenant,key);
+      const legacy = await get();
+      assert.equal(legacy.dhlReference, "TRK-1001");
+      assert.equal(requests, 1);
+      row.cargoTrackingNumber = "TRK-2002";
+      await callOrdersHub(d1, { pathAndQuery: "/internal/report?tab=pending&refresh=1" });
+      assert.equal((await get()).dhlReference, "TRK-2002");
+      assert.equal(requests, 2);
+    });
+  } finally { sqlite.close(); }
+});
+
+await SUITE.test("23. N11 DHL: takip no referans degilse paket bazli eski ZPL salt okunur dogrulanir", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, { id: "n11-dhl-shop", tenantId: tenant, provider: "n11", label: "N11", credentials: { appKey: "k", appSecret: "s" } });
+    await seedChannel(d1, { id: "n11-dhl-api", tenantId: tenant, provider: "dhl_mng", label: "DHL",
+      credentials: { clientId: "test", clientSecret: "test", customerNumber: "0001", password: "test" } });
+    const tracking = "104000000001";
+    const row = { id: "112000000000001", orderNumber: "283000000001", shipmentPackageStatus: "Shipped",
+      cargoProviderName: "DHL", cargoSenderNumber: tracking, lastModifiedDate: Date.now(), totalAmount: 10,
+      shippingAddress: { fullName: "Test", city: "Test", address: "Test" }, lines: [{ productName: "Test", quantity: 1 }] };
+    let shipment = { shipmentId: tracking, referenceId: "N11REF1234" };
+    const calls = [];
+    await withOfflineFetch(async input => {
+      const url = new URL(input);
+      if (url.pathname.endsWith("/shipmentPackages")) return Response.json({ content: url.searchParams.get("status") === "Picking" ? [row] : [], totalPages: 1 });
+      if (url.pathname.endsWith("/token")) return Response.json({ jwt: "offline" });
+      calls.push(url.pathname);
+      if (url.pathname.endsWith("/getorder/" + tracking)) return Response.json({}, { status: 404 });
+      if (url.pathname.endsWith("/getshipmentByShipmentId/" + tracking)) return Response.json([{ shipment }]);
+      return Response.json([]);
+    }, async () => {
+      const report = await callOrdersHub(d1, { pathAndQuery: "/internal/report?tab=pending&refresh=1" });
+      const key = report.json.data.rows[0].packageKey;
+      const get = (route = "cargo-label") => callOrdersHub(d1, { pathAndQuery: "/internal/" + route + "?packageKey=" + encodeURIComponent(key) });
+      sqlite.prepare("INSERT INTO orders_label_cache (tenant_id,order_code,package_key,source,format,payload,cargo,tracking_number) VALUES (?,?,?,?,?,?,?,?)")
+        .run(tenant,key,key,"DHL eCommerce Resmi Barkod (ZPL)","zpl","^XA^BCN^FDN11REF1234^FS^XZ","DHL",tracking);
+      const label = (await get()).json.data;
+      assert.equal(label.dhlReference, "N11REF1234");
+      assert.equal(label.trackingNumber, tracking);
+      assert.equal((await get("cargo-query")).json.data.steps.at(-1).ok,true);
+      assert.equal(calls.filter(path => path.includes("/getshipmentByShipmentId/")).length,2);
+      shipment = { ...shipment, shipmentId: "104000000002" };
+      assert.equal((await get()).status,409);
+      shipment = { shipmentId: tracking, referenceId: "N11REF123" };
+      assert.equal((await get()).status,409);
+      sqlite.prepare("UPDATE orders_label_cache SET dhl_reference=? WHERE package_key=?").run("N11REF1234",key);
+      assert.equal((await get()).json.data.dhlReference,"N11REF1234");
+      shipment = { shipmentId: tracking, referenceId: "N11REF1234" };
+      const refresh = () => callOrdersHub(d1, { pathAndQuery: "/internal/cargo-label?refresh=1&packageKey=" + encodeURIComponent(key) });
+      assert.equal((await refresh()).json.data.dhlReference,"N11REF1234");
+      sqlite.prepare("DELETE FROM orders_label_cache WHERE package_key=?").run(key);
+      assert.equal((await refresh()).status,409);
+      assert.equal(calls.some(path => /createOrder|createbarcode/i.test(path)),false);
+    });
+  } finally { sqlite.close(); }
+});
+
+await SUITE.test("24. N11 DHL: getshipment/{referenceId} ve secondaryTrackingNumber ile salt-okunur dogrulama", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, { id: "n11-ref-shop", tenantId: tenant, provider: "n11", label: "N11 Ref", credentials: { appKey: "k", appSecret: "s" } });
+    await seedChannel(d1, { id: "n11-ref-dhl", tenantId: tenant, provider: "dhl_mng", label: "DHL",
+      credentials: { clientId: "test", clientSecret: "test", customerNumber: "0001", password: "test" } });
+
+    const senderCodeA = "105000000011";
+    const senderCodeB = "105000000022";
+    const secondaryShipB = "905000000022";
+    const senderCodeC = "105000000033";
+
+    const rows = [
+      {
+        id: "113000000000011",
+        orderNumber: "284000000011",
+        shipmentPackageStatus: "Shipped",
+        cargoProviderName: "DHL",
+        cargoSenderNumber: senderCodeA,
+        lastModifiedDate: Date.now(),
+        totalAmount: 10,
+        shippingAddress: { fullName: "Test A", city: "Istanbul", address: "Test Adres A" },
+        lines: [{ productName: "Test A", quantity: 1 }],
+      },
+      {
+        id: "113000000000022",
+        orderNumber: "284000000022",
+        shipmentPackageStatus: "Shipped",
+        cargoProviderName: "DHL",
+        cargoSenderNumber: senderCodeB,
+        cargoTrackingNumber: secondaryShipB,
+        lastModifiedDate: Date.now(),
+        totalAmount: 10,
+        shippingAddress: { fullName: "Test B", city: "Istanbul", address: "Test Adres B" },
+        lines: [{ productName: "Test B", quantity: 1 }],
+      },
+      {
+        id: "113000000000033",
+        orderNumber: "284000000033",
+        shipmentPackageStatus: "Shipped",
+        cargoProviderName: "DHL",
+        cargoSenderNumber: senderCodeC,
+        lastModifiedDate: Date.now(),
+        totalAmount: 10,
+        shippingAddress: { fullName: "Test C", city: "Istanbul", address: "Test Adres C" },
+        lines: [{ productName: "Test C", quantity: 1 }],
+      },
+    ];
+
+    const calls = [];
+    await withOfflineFetch(async (input) => {
+      const url = new URL(input);
+      if (url.pathname.endsWith("/shipmentPackages")) {
+        return Response.json({ content: url.searchParams.get("status") === "Picking" ? rows : [], totalPages: 1 });
+      }
+      if (url.pathname.endsWith("/token")) return Response.json({ jwt: "offline" });
+      calls.push(url.pathname);
+
+      // Case A: getorder & getshipmentByShipmentId return 404, getshipment/{referenceId} succeeds
+      if (url.pathname.endsWith("/getshipment/" + senderCodeA)) {
+        return Response.json([{
+          shipment: { shipmentId: "905000000011", referenceId: senderCodeA },
+          shipmentPieceList: [{ barcode: "SYNPIECE24011" }],
+        }]);
+      }
+
+      // Case B: getshipmentByShipmentId/{senderCodeB} & getshipment/{senderCodeB} return 404,
+      //         getshipmentByShipmentId/{secondaryShipB} succeeds
+      if (url.pathname.endsWith("/getshipmentByShipmentId/" + secondaryShipB)) {
+        return Response.json([{
+          shipment: { shipmentId: secondaryShipB, referenceId: senderCodeB },
+          shipmentPieceList: [{ barcode: "SYNPIECE24022" }],
+        }]);
+      }
+
+      // Case C & all other queries return 404
+      return Response.json({}, { status: 404 });
+    }, async () => {
+      const report = await callOrdersHub(d1, { pathAndQuery: "/internal/report?tab=pending&refresh=1" });
+      assert.equal(report.status, 200);
+      const keyOf = (pkgId) => report.json.data.rows.find((r) => r.shipmentPackageId === pkgId).packageKey;
+      const keyA = keyOf("113000000000011");
+      const keyB = keyOf("113000000000022");
+      const keyC = keyOf("113000000000033");
+
+      // Seed cached legacy ZPLs (empty dhl_reference / dhl_piece_barcode) carrying piece barcodes
+      const ins = sqlite.prepare(
+        "INSERT INTO orders_label_cache (tenant_id,order_code,package_key,source,format,payload,cargo,tracking_number) VALUES (?,?,?,?,?,?,?,?)",
+      );
+      ins.run(tenant, keyA, keyA, "DHL eCommerce Resmi Barkod (ZPL)", "zpl", "^XA^FO30,80^BCN,80^FDSYNPIECE24011^FS^XZ", "DHL", senderCodeA);
+      ins.run(tenant, keyB, keyB, "DHL eCommerce Resmi Barkod (ZPL)", "zpl", "^XA^FO30,80^BCN,80^FDSYNPIECE24022^FS^XZ", "DHL", senderCodeB);
+      ins.run(tenant, keyC, keyC, "DHL eCommerce Resmi Barkod (ZPL)", "zpl", "^XA^FO30,80^BCN,80^FDWRONGPIECE999^FS^XZ", "DHL", senderCodeC);
+
+      // (a) Case A: verified via GET /standardqueryapi/getshipment/{referenceId}
+      const resA = await callOrdersHub(d1, { pathAndQuery: "/internal/cargo-label?packageKey=" + encodeURIComponent(keyA) });
+      assert.equal(resA.status, 200, `Case A 200 donmeli, gelen: ${resA.status} ${JSON.stringify(resA.json)}`);
+      assert.equal(resA.json.data.dhlReference, senderCodeA);
+      assert.equal(resA.json.data.dhlPieceBarcode, "SYNPIECE24011");
+
+      // (b) Case B: verified via secondaryTrackingNumber (cargoTrackingNumber)
+      const resB = await callOrdersHub(d1, { pathAndQuery: "/internal/cargo-label?packageKey=" + encodeURIComponent(keyB) });
+      assert.equal(resB.status, 200, `Case B 200 donmeli, gelen: ${resB.status} ${JSON.stringify(resB.json)}`);
+      assert.equal(resB.json.data.dhlReference, senderCodeB);
+      assert.equal(resB.json.data.dhlPieceBarcode, "SYNPIECE24022");
+
+      // (c) Case C: unverified shipment MUST stay blocked with 409
+      const resC = await callOrdersHub(d1, { pathAndQuery: "/internal/cargo-label?packageKey=" + encodeURIComponent(keyC) });
+      assert.equal(resC.status, 409);
+      assert.equal(resC.json.error.code, "UNVERIFIED_N11_DHL_LABEL");
+
+      // Read-only guarantee: never calls createOrder / createbarcode
+      assert.equal(calls.some((p) => /createOrder|createbarcode/i.test(p)), false);
+    });
+  } finally {
+    mod.ordersCache.invalidateOrdersCaches();
+    sqlite.close();
+  }
+});
+
+await SUITE.test("25. N11 Shipped DHL: cargoTrackingNumber (kampanya kodu) uzerinden getshipment/getorder ile dogrulama", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, { id: "n11-camp-shop", tenantId: tenant, provider: "n11", label: "N11 Camp", credentials: { appKey: "k", appSecret: "s" } });
+    await seedChannel(d1, { id: "n11-camp-dhl", tenantId: tenant, provider: "dhl_mng", label: "DHL",
+      credentials: { clientId: "test", clientSecret: "test", customerNumber: "0001", password: "test" } });
+
+    const senderA = "105000000044";
+    const campA = "113000000000044";
+    const senderB = "105000000055";
+    const campB = "113000000000055";
+    const dhlShipB = "905000000055";
+
+    const rows = [
+      {
+        id: campA,
+        orderNumber: "284000000044",
+        shipmentPackageStatus: "Shipped",
+        cargoProviderName: "DHL",
+        cargoSenderNumber: senderA,
+        cargoTrackingNumber: campA,
+        lastModifiedDate: Date.now(),
+        totalAmount: 10,
+        shippingAddress: { fullName: "Test Camp A", city: "Istanbul", address: "Test Adres A" },
+        lines: [{ productName: "Test A", quantity: 1 }],
+      },
+      {
+        id: campB,
+        orderNumber: "284000000055",
+        shipmentPackageStatus: "Shipped",
+        cargoProviderName: "DHL",
+        cargoSenderNumber: senderB,
+        cargoTrackingNumber: campB,
+        lastModifiedDate: Date.now(),
+        totalAmount: 10,
+        shippingAddress: { fullName: "Test Camp B", city: "Istanbul", address: "Test Adres B" },
+        lines: [{ productName: "Test B", quantity: 1 }],
+      },
+    ];
+
+    const calls = [];
+    await withOfflineFetch(async (input) => {
+      const url = new URL(input);
+      if (url.pathname.endsWith("/shipmentPackages")) {
+        return Response.json({ content: url.searchParams.get("status") === "Picking" ? rows : [], totalPages: 1 });
+      }
+      if (url.pathname.endsWith("/token")) return Response.json({ jwt: "offline" });
+      calls.push(url.pathname);
+
+      // Case A: only GET /standardqueryapi/getshipment/{cargoTrackingNumber} returns 200
+      if (url.pathname.endsWith("/getshipment/" + campA)) {
+        return Response.json([{
+          shipment: { shipmentId: "905000000044", referenceId: campA },
+          shipmentPieceList: [{ barcode: "SYNPIECE25044" }],
+        }]);
+      }
+
+      // Case B: only GET /standardqueryapi/getorder/{cargoTrackingNumber} returns 200
+      if (url.pathname.endsWith("/getorder/" + campB)) {
+        return Response.json([{
+          order: { referenceId: campB, shipmentId: dhlShipB },
+          orderPieceList: [{ barcode: campB }],
+        }]);
+      }
+
+      return Response.json({}, { status: 404 });
+    }, async () => {
+      const report = await callOrdersHub(d1, { pathAndQuery: "/internal/report?tab=pending&refresh=1" });
+      assert.equal(report.status, 200);
+      const keyOf = (pkgId) => report.json.data.rows.find((r) => r.shipmentPackageId === pkgId).packageKey;
+      const keyA = keyOf(campA);
+      const keyB = keyOf(campB);
+
+      const ins = sqlite.prepare(
+        "INSERT INTO orders_label_cache (tenant_id,order_code,package_key,source,format,payload,cargo,tracking_number,dhl_reference) VALUES (?,?,?,?,?,?,?,?,?)",
+      );
+      ins.run(tenant, keyA, keyA, "DHL eCommerce Resmi Barkod (ZPL)", "zpl", "^XA^FO30,80^BCN,80^FDSYNPIECE25044^FS^XZ", "DHL", senderA, "");
+      ins.run(tenant, keyB, keyB, "DHL eCommerce Resmi Barkod (ZPL)", "zpl", `^XA^FO30,80^BCN,80^FD${campB}^FS^XZ`, "DHL", dhlShipB, campB);
+
+      // Case A: cargo-label and cargo-query succeed via getshipment/{cargoTrackingNumber}
+      const resA = await callOrdersHub(d1, { pathAndQuery: "/internal/cargo-label?packageKey=" + encodeURIComponent(keyA) });
+      assert.equal(resA.status, 200, `Case A 200 donmeli, gelen: ${resA.status} ${JSON.stringify(resA.json)}`);
+      assert.equal(resA.json.data.dhlReference, campA);
+      assert.equal(resA.json.data.dhlPieceBarcode, "SYNPIECE25044");
+
+      const qA = await callOrdersHub(d1, { pathAndQuery: "/internal/cargo-query?packageKey=" + encodeURIComponent(keyA) });
+      assert.equal(qA.status, 200);
+      assert.equal(qA.json.data.steps.some((s) => s.url.endsWith("/getshipment/" + campA) && s.ok), true);
+
+      // Case B: cached label with DHL shipmentId + storedRef===campB succeeds on both normal and refresh=1 via getorder/{campB}
+      const resB = await callOrdersHub(d1, { pathAndQuery: "/internal/cargo-label?packageKey=" + encodeURIComponent(keyB) });
+      assert.equal(resB.status, 200, `Case B 200 donmeli, gelen: ${resB.status} ${JSON.stringify(resB.json)}`);
+      assert.equal(resB.json.data.dhlReference, campB);
+
+      const resBRefresh = await callOrdersHub(d1, { pathAndQuery: "/internal/cargo-label?refresh=1&packageKey=" + encodeURIComponent(keyB) });
+      assert.equal(resBRefresh.status, 200, `Case B refresh 200 donmeli, gelen: ${resBRefresh.status} ${JSON.stringify(resBRefresh.json)}`);
+      assert.equal(resBRefresh.json.data.dhlReference, campB);
+
+      // Wrong ZPL barcode on Case A must still block with 409
+      sqlite.prepare("UPDATE orders_label_cache SET payload=? WHERE package_key=?")
+        .run("^XA^FO30,80^BCN,80^FDWRONGZPL999^FS^XZ", keyA);
+      const resAWrong = await callOrdersHub(d1, { pathAndQuery: "/internal/cargo-label?packageKey=" + encodeURIComponent(keyA) });
+      assert.equal(resAWrong.status, 409);
+      assert.equal(resAWrong.json.error.code, "UNVERIFIED_N11_DHL_LABEL");
+
+      // Never calls createOrder / createbarcode
+      assert.equal(calls.some((p) => /createOrder|createbarcode/i.test(p)), false);
+    });
+  } finally {
+    mod.ordersCache.invalidateOrdersCaches();
+    sqlite.close();
+  }
+});
+
+await SUITE.test("26. N11 Shipped DHL: 15 haneli Code128 (>6) ZPL ve getorder->shipmentId parca barkodu dogrulamasi", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, { id: "n11-c128-shop", tenantId: tenant, provider: "n11", label: "N11 C128", credentials: { appKey: "k", appSecret: "s" } });
+    await seedChannel(d1, { id: "n11-c128-dhl", tenantId: tenant, provider: "dhl_mng", label: "DHL",
+      credentials: { clientId: "test", clientSecret: "test", customerNumber: "0001", password: "test" } });
+
+    const senderA = "105000000066";
+    const campA = "113000000000066"; // 15-digit odd-length N11 campaign code
+    const senderB = "105000000077";
+    const campB = "113000000000077";
+    const realShipB = "905000000077";
+
+    const rows = [
+      {
+        id: campA,
+        orderNumber: "284000000066",
+        shipmentPackageStatus: "Shipped",
+        cargoProviderName: "DHL",
+        cargoSenderNumber: senderA,
+        cargoTrackingNumber: campA,
+        lastModifiedDate: Date.now(),
+        totalAmount: 10,
+        shippingAddress: { fullName: "Test C128 A", city: "Istanbul", address: "Test Adres A" },
+        lines: [{ productName: "Test A", quantity: 1 }],
+      },
+      {
+        id: campB,
+        orderNumber: "284000000077",
+        shipmentPackageStatus: "Shipped",
+        cargoProviderName: "DHL",
+        cargoSenderNumber: senderB,
+        cargoTrackingNumber: campB,
+        lastModifiedDate: Date.now(),
+        totalAmount: 10,
+        shippingAddress: { fullName: "Test C128 B", city: "Istanbul", address: "Test Adres B" },
+        lines: [{ productName: "Test B", quantity: 1 }],
+      },
+    ];
+
+    const calls = [];
+    await withOfflineFetch(async (input) => {
+      const url = new URL(input);
+      if (url.pathname.endsWith("/shipmentPackages")) {
+        return Response.json({ content: url.searchParams.get("status") === "Picking" ? rows : [], totalPages: 1 });
+      }
+      if (url.pathname.endsWith("/token")) return Response.json({ jwt: "offline" });
+      calls.push(url.pathname);
+
+      if (url.pathname.endsWith("/getorder/" + campA)) {
+        return Response.json([{
+          order: { referenceId: campA },
+          orderPieceList: [{ barcode: campA }],
+        }]);
+      }
+      if (url.pathname.endsWith("/getorder/" + campB)) {
+        return Response.json([{
+          order: { referenceId: campB, shipmentId: realShipB },
+          orderPieceList: [{ barcode: campB }],
+        }]);
+      }
+      if (url.pathname.endsWith("/getshipmentByShipmentId/" + realShipB)) {
+        return Response.json([{
+          shipment: { shipmentId: realShipB, referenceId: campB },
+          shipmentPieceList: [{ barcode: "SYNPIECE26077" }],
+        }]);
+      }
+      return Response.json({}, { status: 404 });
+    }, async () => {
+      const report = await callOrdersHub(d1, { pathAndQuery: "/internal/report?tab=pending&refresh=1" });
+      assert.equal(report.status, 200);
+      const keyOf = (pkgId) => report.json.data.rows.find((r) => r.shipmentPackageId === pkgId).packageKey;
+      const keyA = keyOf(campA);
+      const keyB = keyOf(campB);
+
+      const ins = sqlite.prepare(
+        "INSERT INTO orders_label_cache (tenant_id,order_code,package_key,source,format,payload,cargo,tracking_number,dhl_reference) VALUES (?,?,?,?,?,?,?,?,?)",
+      );
+      // Case A: ZPL encodes 15-digit campA using Zebra Code128 Subset C -> Subset B (>6) switch
+      ins.run(tenant, keyA, keyA, "DHL eCommerce Resmi Barkod (ZPL)", "zpl", "^XA^FO30,80^BCN,80,N,N,N^FD>;11300000000006>66^FS^XZ", "DHL", senderA, "");
+      // Case B: ZPL encodes DHL piece barcode resolved via getorder -> shipmentId -> getshipmentByShipmentId
+      ins.run(tenant, keyB, keyB, "DHL eCommerce Resmi Barkod (ZPL)", "zpl", "^XA^FO30,80^BCN,80,N,N,N^FDSYNPIECE26077^FS^XZ", "DHL", senderB, "");
+
+      const resA = await callOrdersHub(d1, { pathAndQuery: "/internal/cargo-label?packageKey=" + encodeURIComponent(keyA) });
+      assert.equal(resA.status, 200, `Case A (Code128 >6) 200 donmeli, gelen: ${resA.status} ${JSON.stringify(resA.json)}`);
+      assert.equal(resA.json.data.dhlReference, campA);
+
+      const resB = await callOrdersHub(d1, { pathAndQuery: "/internal/cargo-label?packageKey=" + encodeURIComponent(keyB) });
+      assert.equal(resB.status, 200, `Case B (getorder->shipmentId piece) 200 donmeli, gelen: ${resB.status} ${JSON.stringify(resB.json)}`);
+      assert.equal(resB.json.data.dhlReference, campB);
+      assert.equal(resB.json.data.dhlPieceBarcode, "SYNPIECE26077");
+
+      assert.equal(calls.some((p) => /createOrder|createbarcode/i.test(p)), false);
+    });
+  } finally {
+    mod.ordersCache.invalidateOrdersCaches();
+    sqlite.close();
+  }
+});
+
+await SUITE.test("27. [Bulgu #4] Salt-okunur kargo sorgusu ve DB/kapali ayar durumlarinda N11 siparisi asla onaylanmaz; yetkili onay hafta ici calisir, hafta sonu calismaz", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, { id: "n11-ro-shop", tenantId: tenant, provider: "n11", label: "N11 RO", credentials: { appKey: "k", appSecret: "s" } });
+    await seedChannel(d1, { id: "ty-ro-shop", tenantId: tenant, provider: "trendyol", label: "TY RO", credentials: { supplierId: "9001", apiKey: "k", apiSecret: "s" } });
+
+    const createdN11Pkg = {
+      id: "114000000000001",
+      orderNumber: "285000000001",
+      shipmentPackageStatus: "Created",
+      cargoProviderName: "DHL",
+      cargoTrackingNumber: "114000000000001",
+      lastModifiedDate: Date.now(),
+      totalAmount: 100,
+      shippingAddress: { fullName: "Test RO", city: "Istanbul", address: "Test" },
+      lines: [{ orderLineId: 990001, productName: "Test Urun", quantity: 1 }],
+    };
+
+    const tyPkg = pkg(1, { cargoProviderName: "Trendyol Express", trackingNumber: "TRK-TY-RO-1" });
+
+    let n11UpdatePutCalls = 0;
+    let n11ListCalls = 0;
+
+    await withOfflineFetch(async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname.endsWith("/rest/order/v1/update") && (init?.method || "GET").toUpperCase() === "PUT") {
+        n11UpdatePutCalls += 1;
+        return Response.json({ content: [{ lineId: 990001, status: "SUCCESS" }] });
+      }
+      if (url.pathname.includes("/rest/delivery/v1/shipmentPackages")) {
+        n11ListCalls += 1;
+        const st = url.searchParams.get("status");
+        return Response.json({ content: st === "Created" ? [createdN11Pkg] : [], totalPages: 1 });
+      }
+      if (url.pathname.endsWith("/orders")) {
+        const st = url.searchParams.get("status");
+        return Response.json({ content: st && st.includes("Created") ? [tyPkg] : [] });
+      }
+      return Response.json({});
+    }, async () => {
+      // (1) Cold cache + NO setting row + GET /internal/cargo-query on N11 package -> ZERO PUT calls!
+      n11UpdatePutCalls = 0;
+      const qN11 = await callOrdersHub(d1, {
+        pathAndQuery: "/internal/cargo-query?order=N11-285000000001&channelId=n11-ro-shop",
+      });
+      assert.equal(qN11.status, 200);
+      assert.equal(n11UpdatePutCalls, 0, "Salt-okunur /internal/cargo-query N11 siparisini asla onaylamamali (PUT=0)");
+
+      // (2) GET /internal/cargo-query for ANOTHER channel (Trendyol) -> ZERO N11 PUT calls and must NOT even scan N11!
+      n11UpdatePutCalls = 0;
+      n11ListCalls = 0;
+      const qTy = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-query?order=TY-${order}&channelId=ty-ro-shop`,
+      });
+      assert.equal(qTy.status, 200);
+      assert.equal(n11UpdatePutCalls, 0, "Baska kanal kargo sorgusu N11 siparisini onaylamamali");
+      assert.equal(n11ListCalls, 0, "Kanal kimligi belli kargo sorgusu ilgisiz N11 kanalini taramamali");
+
+      // (3) Missing package on /internal/cargo-query -> 404 and ZERO PUT calls
+      n11UpdatePutCalls = 0;
+      const qMissing = await callOrdersHub(d1, {
+        pathAndQuery: "/internal/cargo-query?order=N11-999999999999",
+      });
+      assert.equal(qMissing.status, 404);
+      assert.equal(n11UpdatePutCalls, 0, "Eksik paket sorgusu N11 siparisini onaylamamali");
+
+      // (4) Setting explicitly disabled -> operational /internal/report?tab=pending MUST NOT PUT
+      await d1
+        .prepare(`INSERT OR REPLACE INTO orders_hub_settings (tenant_id, setting_key, setting_value) VALUES (?, 'n11_auto_approve_weekdays', '0')`)
+        .bind(tenant)
+        .run();
+      n11UpdatePutCalls = 0;
+      await callOrdersHub(d1, { pathAndQuery: "/internal/report?tab=pending&refresh=1" });
+      assert.equal(n11UpdatePutCalls, 0, "Otomatik onay kapaliyken PUT atilmamali");
+
+      // (5) DB error while reading orders_hub_settings -> FAIL-CLOSED (ZERO PUT calls!)
+      await d1.prepare(`DELETE FROM orders_hub_settings WHERE tenant_id = ?`).bind(tenant).run();
+      n11UpdatePutCalls = 0;
+      const failingDb = {
+        ...d1,
+        prepare(sql) {
+          if (String(sql).includes("orders_hub_settings") && String(sql).trim().toUpperCase().startsWith("SELECT")) {
+            return {
+              bind() {
+                return {
+                  async first() { throw new Error("Simulated D1 read failure"); },
+                  async all() { throw new Error("Simulated D1 read failure"); },
+                };
+              },
+            };
+          }
+          return d1.prepare(sql);
+        },
+      };
+      await callOrdersHub(failingDb, { pathAndQuery: "/internal/report?tab=pending&refresh=1" });
+      assert.equal(n11UpdatePutCalls, 0, "Ayar okuma DB hatasinda fail-closed olmali ve PUT atilmamali");
+
+      // (6) Authorized normal approval on weekday (even right after read-only cargo-query cached the channel!) -> approves on weekday, skips on weekend
+      await d1
+        .prepare(`INSERT OR REPLACE INTO orders_hub_settings (tenant_id, setting_key, setting_value) VALUES (?, 'n11_auto_approve_weekdays', '1')`)
+        .bind(tenant)
+        .run();
+      n11UpdatePutCalls = 0;
+      await callOrdersHub(d1, { pathAndQuery: "/internal/cargo-query?order=N11-285000000001&channelId=n11-ro-shop" });
+      assert.equal(n11UpdatePutCalls, 0, "Read-only sorgu PUT atmamali");
+
+      const weekdayMs = Date.parse("2026-12-29T10:00:00+03:00"); // Tuesday
+      const weekendMs = Date.parse("2026-12-27T10:00:00+03:00"); // Sunday
+      const chCfg = {
+        id: "n11-ro-shop",
+        tenantId: tenant,
+        provider: "n11",
+        label: "N11 RO",
+        codePrefix: "N11-",
+        badgeColor: "#7c3aed",
+        isEnabled: true,
+        credentials: { appKey: "k", appSecret: "s" },
+      };
+
+      n11UpdatePutCalls = 0;
+      await mod.fetchOrdersForChannel(chCfg, {
+        tenantId: tenant,
+        autoApproveN11Weekdays: true,
+        nowMs: weekendMs,
+        forceRefresh: true,
+      });
+      assert.equal(n11UpdatePutCalls, 0, "Hafta sonu otomatik onay calismamali");
+
+      n11UpdatePutCalls = 0;
+      await mod.fetchOrdersForChannel(chCfg, {
+        tenantId: tenant,
+        autoApproveN11Weekdays: true,
+        nowMs: weekdayMs,
+        forceRefresh: false,
+      });
+      assert.equal(n11UpdatePutCalls, 1, "Yetkili hafta ici onay read-only onbellekle cakismadan calismali");
+    });
+  } finally {
+    mod.ordersCache.invalidateOrdersCaches();
+    sqlite.close();
+  }
+});
+
+await SUITE.test("28. DHL barkod penceresinde API'den Yenile (refresh=1) siparis listesi yenilenmeden guncel takip no ve barkodu alir", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    mod.ordersCache.invalidateOrdersCaches();
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, {
+      id: "ty-dhl-refresh",
+      tenantId: tenant,
+      provider: "trendyol",
+      label: "TY DHL Refresh",
+      credentials: { supplierId: "778899", apiKey: "k", apiSecret: "s" },
+    });
+    await seedChannel(d1, {
+      id: "dhl-refresh-carrier",
+      tenantId: tenant,
+      provider: "dhl_mng",
+      label: "DHL",
+      credentials: { clientId: "test", clientSecret: "test", customerNumber: "0001", password: "test" },
+    });
+
+    const pkgId = "777001122";
+    const orderNo = "9988776655";
+    let currentTracking = "TRK-OLD-111";
+    let channelFetchCalls = 0;
+
+    await withOfflineFetch(async (input) => {
+      const url = new URL(input);
+      if (url.pathname.endsWith("/orders")) {
+        const st = url.searchParams.get("status");
+        if (st && st.includes("Created")) {
+          channelFetchCalls += 1;
+          return Response.json({
+            content: [
+              {
+                id: pkgId,
+                shipmentPackageId: pkgId,
+                orderNumber: orderNo,
+                status: "Created",
+                orderDate: Date.now(),
+                totalPrice: 120,
+                cargoProviderName: "DHL eCommerce",
+                cargoTrackingNumber: currentTracking,
+                customerFirstName: "Test",
+                customerLastName: "Alici",
+                shipmentAddress: { fullName: "Test Alici", city: "Istanbul", fullAddress: "Test Adres" },
+                lines: [{ productName: "Test Urun", quantity: 1 }],
+              },
+            ],
+          });
+        }
+        return Response.json({ content: [] });
+      }
+      if (url.pathname.endsWith("/token")) return Response.json({ jwt: "offline" });
+      if (url.pathname.includes("/createOrder")) return Response.json({});
+      if (url.pathname.includes("/createbarcode")) {
+        const piece = currentTracking === "TRK-NEW-222" ? "PIECE-NEW-222" : "PIECE-OLD-111";
+        return Response.json({
+          referenceId: currentTracking,
+          shipmentId: currentTracking === "TRK-NEW-222" ? "SHP-NEW-222" : "SHP-OLD-111",
+          barcodes: [{ pieceNumber: 1, value: `^XA^FO30,80^BCN,80^FD${piece}^FS^XZ`, barcode: piece }],
+        });
+      }
+      if (url.pathname.includes("/getshipment")) return Response.json([], { status: 404 });
+      return Response.json({}, { status: 404 });
+    }, async () => {
+      // 1) Initial cargo-label warms both channel cache and label cache with TRK-OLD-111
+      const r1 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent(`TY-${orderNo}`)}&channelId=ty-dhl-refresh&shipmentPackageId=${encodeURIComponent(pkgId)}`,
+      });
+      assert.equal(r1.status, 200);
+      const pkgKey = r1.json.data.packageKey;
+      assert.ok(pkgKey, "packageKey donmeli");
+      assert.equal(r1.json.data.trackingNumber, "SHP-OLD-111");
+      assert.equal(r1.json.data.dhlReference, "TRK-OLD-111");
+      assert.equal(r1.json.data.dhlPieceBarcode, "PIECE-OLD-111");
+      assert.equal(channelFetchCalls, 1);
+
+      // 2) Upstream tracking number changes WITHOUT refreshing /internal/report
+      currentTracking = "TRK-NEW-222";
+
+      // 3) Clicking "API'den Yenile" (/internal/cargo-label?refresh=1) must forceRefresh the order channel and fetch new barcode
+      const r2 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?packageKey=${encodeURIComponent(pkgKey)}&refresh=1`,
+      });
+      assert.equal(r2.status, 200);
+      assert.equal(channelFetchCalls, 2, "refresh=1 ilgili siparis kanalini forceRefresh ile yenilemeli");
+      assert.equal(r2.json.data.trackingNumber, "SHP-NEW-222", "Guncel DHL gonderi numarasi donmeli");
+      assert.equal(r2.json.data.dhlReference, "TRK-NEW-222", "Guncel DHL referans/takip numarasi donmeli");
+      assert.equal(r2.json.data.dhlPieceBarcode, "PIECE-NEW-222", "Yeni parca barkodu donmeli");
+      assert.equal(String(r2.json.data.zpl || "").includes("PIECE-NEW-222"), true, "Yeni ZPL barkodu donmeli");
+      assert.equal(String(r2.json.data.zpl || "").includes("PIECE-OLD-111"), false, "Eski ZPL barkodu donmemeli");
+
+      // 4) Subsequent normal read uses updated cache consistently
+      const r3 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?packageKey=${encodeURIComponent(pkgKey)}`,
+      });
+      assert.equal(r3.status, 200);
+      assert.equal(r3.json.data.trackingNumber, "SHP-NEW-222");
+      assert.equal(r3.json.data.dhlReference, "TRK-NEW-222");
+      assert.equal(r3.json.data.dhlPieceBarcode, "PIECE-NEW-222");
+    });
+  } finally {
+    mod.ordersCache.invalidateOrdersCaches();
+    sqlite.close();
+  }
+});
+
+await SUITE.test("29. N11 otomatik onay ayari yoksa veya gecersizse varsayilan kapali kalir, salt-okunur sorgular asla onaylamaz", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    mod.ordersCache.invalidateOrdersCaches();
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, {
+      id: "n11-default-off",
+      tenantId: tenant,
+      provider: "n11",
+      label: "N11 Default Off",
+      credentials: { appKey: "k", appSecret: "s" },
+    });
+
+    const createdN11Pkg = {
+      id: "990011223344",
+      orderNumber: "286000000001",
+      shipmentPackageStatus: "Created",
+      cargoProviderName: "DHL",
+      cargoSenderNumber: "106000000001",
+      lastModifiedDate: Date.now(),
+      totalAmount: 95,
+      shippingAddress: { fullName: "Test Alici", city: "Istanbul", address: "Test Adres" },
+      lines: [{ orderLineId: 770001, productName: "Test Urun", quantity: 1 }],
+    };
+
+    let n11PutCalls = 0;
+
+    await withOfflineFetch(async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname.endsWith("/rest/order/v1/update") && (init?.method || "GET").toUpperCase() === "PUT") {
+        n11PutCalls += 1;
+        return Response.json({ content: [{ lineId: 770001, status: "SUCCESS" }] });
+      }
+      if (url.pathname.includes("/rest/delivery/v1/shipmentPackages")) {
+        const st = url.searchParams.get("status");
+        return Response.json({ content: st === "Created" ? [createdN11Pkg] : [], totalPages: 1 });
+      }
+      return Response.json({});
+    }, async () => {
+      // (1) Missing setting row -> default OFF
+      await d1.prepare(`DELETE FROM orders_hub_settings WHERE tenant_id = ?`).bind(tenant).run();
+      const sMissing = await callOrdersHub(d1, { pathAndQuery: "/internal/settings/n11-auto-approve" });
+      assert.equal(sMissing.status, 200);
+      assert.equal(sMissing.json.data.enabled, false, "Ayar satiri yokken varsayilan kapali (false) olmali");
+
+      n11PutCalls = 0;
+      await callOrdersHub(d1, { pathAndQuery: "/internal/report?tab=pending&refresh=1" });
+      assert.equal(n11PutCalls, 0, "Ayar satiri yokken /internal/report?tab=pending N11 siparisini onaylamamali");
+
+      // (2) Invalid setting values -> default OFF
+      for (const badVal of ["", "yes", "invalid", "2", "on"]) {
+        await d1
+          .prepare(`INSERT OR REPLACE INTO orders_hub_settings (tenant_id, setting_key, setting_value) VALUES (?, 'n11_auto_approve_weekdays', ?)`)
+          .bind(tenant, badVal)
+          .run();
+        const sBad = await callOrdersHub(d1, { pathAndQuery: "/internal/settings/n11-auto-approve" });
+        assert.equal(sBad.json.data.enabled, false, `Gecersiz ayar degeri ('${badVal}') kapali (false) sayilmali`);
+        n11PutCalls = 0;
+        await callOrdersHub(d1, { pathAndQuery: "/internal/report?tab=pending&refresh=1" });
+        assert.equal(n11PutCalls, 0, `Gecersiz ayar degeri ('${badVal}') ile PUT atilmamali`);
+      }
+
+      // (3) Explicitly enabled ('1') -> read-only endpoints still NEVER approve, weekday authorized flow approves
+      await d1
+        .prepare(`INSERT OR REPLACE INTO orders_hub_settings (tenant_id, setting_key, setting_value) VALUES (?, 'n11_auto_approve_weekdays', '1')`)
+        .bind(tenant)
+        .run();
+      const sEnabled = await callOrdersHub(d1, { pathAndQuery: "/internal/settings/n11-auto-approve" });
+      assert.equal(sEnabled.json.data.enabled, true, "Acikca '1' ayarlandiginda enabled=true olmali");
+
+      n11PutCalls = 0;
+      await callOrdersHub(d1, { pathAndQuery: "/internal/cargo-query?order=N11-286000000001&channelId=n11-default-off" });
+      assert.equal(n11PutCalls, 0, "Ayar acikken bile salt-okunur /internal/cargo-query PUT atmamali");
+    });
+  } finally {
+    mod.ordersCache.invalidateOrdersCaches();
+    sqlite.close();
+  }
+});
 
 SUITE.finish();

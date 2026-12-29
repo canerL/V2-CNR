@@ -48,7 +48,7 @@ import {
   printCargoLabel100x150,
   printPicklistA5,
 } from "../utils/ordersPrint";
-import { buildCode128Svg, renderZplToResultAsync, resolveZplPrintMargin, type ZplRenderResult } from "../utils/zplRenderer";
+import { buildCode128Svg, buildZplRenderOptionsForLabel, renderZplToResultAsync, resolveZplPrintMargin, type ZplRenderResult } from "../utils/zplRenderer";
 
 
 function getOrderRowIdentity(r: UnifiedOrderRow): string {
@@ -919,7 +919,12 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     setZplRenderError("");
     setZplRenderResult(null);
     if (labelData?.format === "zpl" && labelData.zpl) {
-      void renderZplToResultAsync(labelData.zpl, labelData.zplSize, labelData.zplRotation).then((res) => {
+      void renderZplToResultAsync(
+        labelData.zpl,
+        labelData.zplSize,
+        labelData.zplRotation,
+        buildZplRenderOptionsForLabel(labelData),
+      ).then((res) => {
         if (cancelled) return;
         setZplRenderResult(res);
         if (res.ok && res.dataUrl) {
@@ -1754,6 +1759,21 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                       Taşmayı önlemek için bu baskıda X {Number(zplFit.margin.offsetXMm.toFixed(2))} mm,
                       Y {Number(zplFit.margin.offsetYMm.toFixed(2))} mm kullanılacak. Kayıtlı ayarlar değişmedi.
                     </small>
+                  )}
+                  {labelData.format === "zpl" && zplRenderResult?.warnings && zplRenderResult.warnings.length > 0 && (
+                    <div
+                      role="status"
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: "8px",
+                        fontSize: "12px",
+                        background: "rgba(245, 158, 11, 0.14)",
+                        border: "1px solid rgba(245, 158, 11, 0.45)",
+                        color: "#fde68a",
+                      }}
+                    >
+                      <strong>Grafik / Logo Uyarısı:</strong> {zplRenderResult.warnings.join(" ")}
+                    </div>
                   )}
                   <div className="orders-label-btn-row">
                     <button

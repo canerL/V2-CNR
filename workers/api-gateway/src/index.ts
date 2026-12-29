@@ -43,6 +43,7 @@ export interface GatewayBindings extends NotificationBindings {
   readonly SYNC_QUEUE?: Queue<unknown>;
   readonly ERP_CONNECT?: Fetcher;
   readonly ORDERS_HUB?: Fetcher;
+  readonly HR_HUB?: Fetcher;
 }
 
 interface GatewayVariables {
@@ -62,7 +63,7 @@ async function ensureConnectPermissionSchema(db: D1Database): Promise<void> {
     .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'user_department_permissions' LIMIT 1`)
     .first<{ sql: string | null }>();
   const ddl = meta?.sql ?? "";
-  if (ddl.includes("'connect'")) {
+  if (ddl.includes("'connect'") && ddl.includes("'hr'")) {
     connectPermSchemaVerified = true;
     return;
   }
@@ -72,7 +73,7 @@ async function ensureConnectPermissionSchema(db: D1Database): Promise<void> {
          tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
          department_code TEXT NOT NULL CHECK (
-           department_code IN ('overview', 'connect', 'channels', 'orders', 'products', 'warehouse', 'accounting', 'users', 'settings')
+           department_code IN ('overview', 'connect', 'channels', 'orders', 'products', 'warehouse', 'accounting', 'hr', 'users', 'settings')
          ),
          granted_by_user_id TEXT REFERENCES users(id),
          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -86,6 +87,10 @@ async function ensureConnectPermissionSchema(db: D1Database): Promise<void> {
     ),
     db.prepare(`DROP TABLE user_department_permissions`),
     db.prepare(`ALTER TABLE user_department_permissions_new RENAME TO user_department_permissions`),
+    db.prepare(
+      `INSERT OR IGNORE INTO user_department_permissions (tenant_id, user_id, department_code)
+       SELECT tenant_id, id, 'hr' FROM users WHERE role = 'super_admin'`,
+    ),
   ]);
   connectPermSchemaVerified = true;
 }
@@ -106,7 +111,7 @@ async function ensureSaasPlatformSchema(db: D1Database): Promise<void> {
   if (!tNames.has("max_users")) alters.push(`ALTER TABLE tenants ADD COLUMN max_users INTEGER NOT NULL DEFAULT 10`);
   if (!tNames.has("enabled_modules_json")) {
     alters.push(
-      `ALTER TABLE tenants ADD COLUMN enabled_modules_json TEXT NOT NULL DEFAULT '["overview","connect","channels","orders","products","warehouse","accounting","users","settings"]'`,
+      `ALTER TABLE tenants ADD COLUMN enabled_modules_json TEXT NOT NULL DEFAULT '["overview","connect","channels","orders","products","warehouse","accounting","hr","users","settings"]'`,
     );
   }
   if (!tNames.has("notes")) alters.push(`ALTER TABLE tenants ADD COLUMN notes TEXT`);
@@ -839,6 +844,7 @@ const ALL_SUPER_ADMIN_DEPARTMENTS: readonly DepartmentCode[] = [
   "products",
   "warehouse",
   "accounting",
+  "hr",
   "users",
   "settings",
 ];
@@ -1678,6 +1684,64 @@ app.all(
     },
   });
 });
+
+/**
+ * Proxy all HR (İnsan Kaynakları) routes to the isolated hr-hub Worker via Service Binding.
+ * Strictly enforces JWT authentication, 'hr' department RBAC, and tenant isolation.
+ */
+app.all(
+  "/api/v1/hr/*",
+  requireAuth,
+  requireDepartment("hr"),
+  async (c) => {
+    if (!c.env.HR_HUB) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: "HR_HUB_UNBOUND",
+            message: "İnsan Kaynakları servisi henüz bağlı değil (omni-commerce-hr-hub dağıtılmalı).",
+            retryable: true,
+          },
+        },
+        503,
+      );
+    }
+
+    const session = c.get("session");
+    const incomingUrl = new URL(c.req.url);
+    const subPath = incomingUrl.pathname.replace(/^\/api\/v1\/hr/, "") || "/health";
+    const method = c.req.method.toUpperCase();
+    const targetUrl = `https://hr-hub.internal/internal${subPath}${incomingUrl.search}`;
+
+    const headers = new Headers();
+    const contentType = c.req.header("content-type");
+    if (contentType) headers.set("content-type", contentType);
+    headers.set("x-internal-gateway", "omni-api-gateway");
+    headers.set("x-internal-tenant-id", session.tenantId);
+    headers.set("x-internal-actor", session.username);
+    headers.set("x-internal-role", session.role);
+    headers.set("x-correlation-id", c.get("correlationId"));
+
+    const init: RequestInit = {
+      method,
+      headers,
+    };
+    if (method !== "GET" && method !== "HEAD") {
+      init.body = await c.req.text();
+    }
+
+    const upstream = await c.env.HR_HUB.fetch(targetUrl, init);
+    const responseBody = await upstream.text();
+    return new Response(responseBody, {
+      status: upstream.status,
+      headers: {
+        "content-type": upstream.headers.get("content-type") ?? "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+  },
+);
 
 /**
  * Platform Admin Only: List all tenants (companies), plans, license dates, and user counts.

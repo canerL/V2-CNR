@@ -72,16 +72,21 @@ const {
 } = mod;
 
 // 2. D1-compatible adapter over real node:sqlite DatabaseSync
-function createRealD1FromMigrations() {
+function createRealD1FromMigrations(options = {}) {
+  const { excludeFiles = [], extraMigrations = [] } = options;
+  const excludeSet = new Set(excludeFiles);
   const sqlite = new DatabaseSync(":memory:");
   const migrationsDir = path.join(repoRoot, "packages/core-db/migrations");
-  const files = fs
+  const diskEntries = fs
     .readdirSync(migrationsDir)
-    .filter((f) => f.endsWith(".sql"))
-    .sort();
-  for (const file of files) {
-    const sql = fs.readFileSync(path.join(migrationsDir, file), "utf8");
-    sqlite.exec(sql);
+    .filter((f) => f.endsWith(".sql") && !excludeSet.has(f))
+    .sort()
+    .map((name) => ({ name, sql: fs.readFileSync(path.join(migrationsDir, name), "utf8") }));
+  const allEntries = [...diskEntries, ...extraMigrations].sort((a, b) => a.name.localeCompare(b.name));
+  const appliedFiles = [];
+  for (const entry of allEntries) {
+    sqlite.exec(entry.sql);
+    appliedFiles.push(entry.name);
   }
 
   function makeStatement(sql, bound = []) {
@@ -133,7 +138,36 @@ function createRealD1FromMigrations() {
       return out;
     },
   };
-  return { d1, sqlite, migrationCount: files.length };
+  return { d1, sqlite, migrationCount: appliedFiles.length, appliedFiles };
+}
+
+function assertRequiredVariantRepairSchema(sqlite, appliedFiles) {
+  const requiredMigrations = [
+    "0001_initial_schema.sql",
+    "0004_erp_connect.sql",
+    "0006_storefront_tsoft.sql",
+    "0010_variant_repair_and_locks.sql",
+  ];
+  for (const req of requiredMigrations) {
+    assert.ok(appliedFiles.includes(req), `Zorunlu migration eksik: ${req}`);
+  }
+  for (let i = 1; i < appliedFiles.length; i++) {
+    assert.ok(
+      appliedFiles[i - 1].localeCompare(appliedFiles[i]) < 0,
+      `Migration sirasi bozuk: ${appliedFiles[i - 1]} -> ${appliedFiles[i]}`,
+    );
+  }
+  const tables = new Set(
+    sqlite.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name),
+  );
+  for (const tbl of ["erp_connections", "erp_sku_state", "storefront_connections", "tsoft_variant_add_locks", "variant_repair_snapshots"]) {
+    assert.ok(tables.has(tbl), `Zorunlu tablo eksik: ${tbl}`);
+  }
+  const erpCols = new Set(sqlite.prepare("PRAGMA table_info(erp_sku_state)").all().map((c) => c.name));
+  for (const col of ["barcode", "product_code", "color_code", "size_code", "stock_quantity", "site_sale_minor", "vat_rate_bps", "currency"]) {
+    assert.ok(erpCols.has(col), `erp_sku_state zorunlu kolonu eksik: ${col}`);
+  }
+  assert.ok(!erpCols.has("group_key"), "erp_sku_state tablosunda group_key kolonu olmamali");
 }
 
 // 3. Stateful offline T-Soft mock server (ZERO live network calls)
@@ -535,14 +569,35 @@ async function seedBase(d1, storeDomain, sfId, erpConnId, includeV1 = true) {
     .run();
 }
 
-console.log("\n=== GERCEK SQLITE MIGRATION (0001..0010) + MOCK T-SOFT ENTEGRASYON TESTLERI ===");
+console.log("\n=== GERCEK SQLITE MIGRATION + MOCK T-SOFT ENTEGRASYON TESTLERI ===");
 
-// TEST 1: A1 — Real schema has NO erp_sku_state.group_key; preview & apply work for ::, __, and empty color_code
-await runTest("A1: Gercek erp_sku_state semasinda group_key kolonu yok; ::, __ ve bos color_code sorgulari hatasiz calisir", async () => {
-  const { d1, sqlite, migrationCount } = createRealD1FromMigrations();
-  assert.equal(migrationCount, 10, `10 migration bekleniyordu, ${migrationCount} yuklendi`);
-  const cols = sqlite.prepare("PRAGMA table_info(erp_sku_state)").all().map((c) => c.name);
-  assert.ok(!cols.includes("group_key"), "erp_sku_state tablosunda group_key kolonu olmamali");
+// TEST 1: A1 — Real schema has NO erp_sku_state.group_key; migration schema check tolerates extra harmless migrations and fails on missing required migration
+await runTest("A1: Gercek migration semasi, ekstra zararsiz migration toleransi, eksik zorunlu migration reddi ve ::/__/bos color_code", async () => {
+  const { d1, sqlite, migrationCount, appliedFiles } = createRealD1FromMigrations();
+  assert.ok(migrationCount >= 11, `En az 11 migration bekleniyordu, ${migrationCount} yuklendi`);
+  assertRequiredVariantRepairSchema(sqlite, appliedFiles);
+
+  // Extra harmless migration MUST pass
+  const extra = createRealD1FromMigrations({
+    extraMigrations: [{ name: "9999_noop_test.sql", sql: "CREATE TABLE IF NOT EXISTS _test_noop_mig (id TEXT PRIMARY KEY);" }],
+  });
+  try {
+    assertRequiredVariantRepairSchema(extra.sqlite, extra.appliedFiles);
+  } finally {
+    extra.sqlite.close();
+  }
+
+  // Missing required migration MUST fail
+  const missing = createRealD1FromMigrations({ excludeFiles: ["0010_variant_repair_and_locks.sql"] });
+  try {
+    assert.throws(
+      () => assertRequiredVariantRepairSchema(missing.sqlite, missing.appliedFiles),
+      /Zorunlu migration eksik|Zorunlu tablo eksik/,
+      "Eksik zorunlu migration hata vermeli",
+    );
+  } finally {
+    missing.sqlite.close();
+  }
 
   await seedBase(d1, "mock-a1.test", "sf-a1", "erp-a1");
   const store = world.ensureStore("mock-a1.test");

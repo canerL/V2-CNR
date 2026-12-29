@@ -24,6 +24,7 @@ const ALL_DEPARTMENTS: ReadonlyArray<{ readonly code: DepartmentCode; readonly l
   { code: "products", label: "Ürün & Stok" },
   { code: "warehouse", label: "Depo" },
   { code: "accounting", label: "Muhasebe" },
+  { code: "hr", label: "İnsan Kaynakları" },
   { code: "settings", label: "Ayarlar" },
   { code: "users", label: "Kullanıcı Yönetimi" },
 ];

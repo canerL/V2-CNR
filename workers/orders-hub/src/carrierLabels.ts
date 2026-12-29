@@ -382,13 +382,114 @@ export async function testDhlMngConnection(
   return { ok: true, message: `DHL / MNG Kargo bağlantısı doğrulandı (Müşteri No: ${creds.customerNumber}).` };
 }
 
-export async function fetchDhlMngOfficialLabel(
+// Use the same reference for label creation and verification of cached labels.
+// A shipped N11 package may carry either its DHL shipmentId or its original N11 campaign referenceId.
+export async function lookupN11DhlShipment(
   channel: ResolvedChannelConfig,
-  order: AdapterOrderRecord,
+  primaryId: string,
   steps?: CargoQueryStep[],
-  options?: { readonly readOnly?: boolean; readonly preRegisterOnly?: boolean },
-): Promise<OfficialCarrierLabelResult> {
+  existingJwt?: string,
+  secondaryShipmentId?: string,
+): Promise<{ readonly reference: string; readonly piece: string; readonly shipmentId: string } | null> {
+  const primary = primaryId.trim();
+  const secondary = (secondaryShipmentId ?? "").trim();
+  const hasValidPrimary = /^[A-Za-z0-9_-]{4,24}$/.test(primary);
+  const hasValidSecondary = /^[A-Za-z0-9_-]{4,24}$/.test(secondary) && secondary.toUpperCase() !== primary.toUpperCase();
+  if (!hasValidPrimary && !hasValidSecondary) return null;
   const creds = parseDhlCreds(channel);
+  const jwt = existingJwt || (await dhlGetJwt(creds, steps)).jwt;
+  if (!jwt) return null;
+
+  const queryOnce = async (
+    kind: "shipmentId" | "referenceId" | "orderReferenceId",
+    candidate: string,
+  ): Promise<{ readonly reference: string; readonly piece: string; readonly shipmentId: string } | null> => {
+    const path = kind === "shipmentId"
+      ? "/standardqueryapi/getshipmentByShipmentId/" + encodeURIComponent(candidate)
+      : kind === "orderReferenceId"
+        ? "/standardqueryapi/getorder/" + encodeURIComponent(candidate)
+        : "/standardqueryapi/getshipment/" + encodeURIComponent(candidate);
+    const res = await dhlRequest(creds, path, "GET", jwt);
+    const rows: unknown[] = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
+    const row = rows.length === 1 ? (rows[0] as Record<string, unknown> | null) : null;
+    const detail = (row?.shipment ?? row?.order ?? row) as Record<string, unknown> | null;
+    const returnedShipmentId = String(detail?.shipmentId ?? "").trim();
+    const reference = String(detail?.referenceId ?? "").trim().toUpperCase();
+    const verified =
+      res.status === 200 &&
+      (kind === "shipmentId"
+        ? returnedShipmentId === candidate
+        : reference === candidate.toUpperCase());
+    const pieces =
+      row?.shipmentPieceList ??
+      detail?.shipmentPieceList ??
+      row?.orderPieceList ??
+      detail?.orderPieceList;
+    const piece =
+      Array.isArray(pieces) && pieces.length === 1
+        ? String((pieces[0] as Record<string, unknown> | null)?.barcode ?? "").trim()
+        : "";
+    steps?.push({
+      title: kind === "shipmentId"
+        ? "N11 DHL gönderi numarasıyla salt-okunur sorgu"
+        : kind === "orderReferenceId"
+          ? "N11 DHL kampanya koduyla salt-okunur sipariş sorgusu"
+          : "N11 DHL referans numarasıyla salt-okunur sorgu",
+      method: "GET",
+      url: DHL_API_BASE + path,
+      status: res.status,
+      ok: verified,
+      durationMs: res.durationMs,
+      requestPreview: (kind === "shipmentId" ? "shipmentId=" : "referenceId=") + candidate,
+      responsePreview: verified ? "Gönderi doğrulandı." : "Gönderi doğrulanamadı.",
+    });
+    if (!verified || (Array.isArray(pieces) && pieces.length > 1)) return null;
+    return {
+      reference: /^[A-Z0-9_-]{4,20}$/.test(reference) ? reference : "",
+      piece: /^[a-zA-Z0-9_-]{4,64}$/.test(piece) ? piece : "",
+      shipmentId: /^[0-9]{4,20}$/.test(returnedShipmentId) ? returnedShipmentId : "",
+    };
+  };
+
+  if (hasValidPrimary && /^[0-9]{4,20}$/.test(primary)) {
+    const byShipmentId = await queryOnce("shipmentId", primary);
+    if (byShipmentId) return byShipmentId;
+  }
+  if (hasValidPrimary) {
+    const byReference = await queryOnce("referenceId", primary);
+    if (byReference) return byReference;
+  }
+  if (hasValidSecondary) {
+    // Official N11 API: cargoTrackingNumber is the campaign/barcode code used as DHL referenceId
+    const bySecondaryRef = await queryOnce("referenceId", secondary);
+    if (bySecondaryRef) return bySecondaryRef;
+    const bySecondaryOrder = await queryOnce("orderReferenceId", secondary);
+    if (bySecondaryOrder) {
+      if (
+        bySecondaryOrder.shipmentId &&
+        bySecondaryOrder.shipmentId !== primary &&
+        bySecondaryOrder.shipmentId !== secondary
+      ) {
+        const byOrderShip = await queryOnce("shipmentId", bySecondaryOrder.shipmentId);
+        if (byOrderShip) {
+          return {
+            reference: byOrderShip.reference || bySecondaryOrder.reference,
+            piece: byOrderShip.piece || bySecondaryOrder.piece,
+            shipmentId: byOrderShip.shipmentId || bySecondaryOrder.shipmentId,
+          };
+        }
+      }
+      return bySecondaryOrder;
+    }
+    if (/^[0-9]{4,20}$/.test(secondary)) {
+      const bySecondaryShip = await queryOnce("shipmentId", secondary);
+      if (bySecondaryShip) return bySecondaryShip;
+    }
+  }
+  return null;
+}
+
+export function dhlOrderIdentity(order: AdapterOrderRecord) {
   const mpShort =
     order.channelProvider === "trendyol"
       ? "TRND"
@@ -402,6 +503,19 @@ export async function fetchDhlMngOfficialLabel(
     /^[A-Za-z0-9_-]{4,24}$/.test(order.trackingNumber)
       ? order.trackingNumber
       : "";
+  const rawRef = mpShort ? mpSale : (order.rawOrderCode || order.orderCode);
+  const reference = rawRef.toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 20);
+  return { mpShort, mpSale, reference };
+}
+
+export async function fetchDhlMngOfficialLabel(
+  channel: ResolvedChannelConfig,
+  order: AdapterOrderRecord,
+  steps?: CargoQueryStep[],
+  options?: { readonly readOnly?: boolean; readonly preRegisterOnly?: boolean },
+): Promise<OfficialCarrierLabelResult> {
+  const creds = parseDhlCreds(channel);
+  const { mpShort, mpSale, reference } = dhlOrderIdentity(order);
   if (mpShort && !mpSale) {
     return {
       ok: false,
@@ -413,8 +527,6 @@ export async function fetchDhlMngOfficialLabel(
       error: `${mpShort} kampanya / kargo takip kodu henüz oluşmadığı için DHL etiketi alınamadı.`,
     };
   }
-  const rawRef = mpSale || order.rawOrderCode || order.orderCode;
-  const reference = rawRef.toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 20);
   if (!reference) {
     return {
       ok: false,
@@ -428,7 +540,7 @@ export async function fetchDhlMngOfficialLabel(
   }
 
   const addr = resolveAddressParts(order);
-  if (!addr.city || !addr.address) {
+  if (!(options?.readOnly && mpShort === "N11") && (!addr.city || !addr.address)) {
     return {
       ok: false,
       carrier: "dhl",
@@ -483,14 +595,17 @@ export async function fetchDhlMngOfficialLabel(
       requestPreview: `referenceId=${reference}, cityCode=${cityCode}, districtCode=${districtCode}${mpShort ? `, mp=${mpShort}` : ""}`,
       responsePreview: getOrderRes.rawText.slice(0, 1200) || extractDhlError(getOrderRes.data, getOrderRes.status),
     });
+    const shipment = getOrderRes.status === 404 && mpShort === "N11"
+      ? await lookupN11DhlShipment(channel, reference, steps, jwt, order.secondaryTrackingNumber) : null;
+    const found = getOrderRes.status === 200 || Boolean(shipment);
     return {
-      ok: getOrderRes.status === 200,
+      ok: found,
       carrier: "dhl",
-      reference,
-      barcode: reference,
+      reference: shipment?.reference || reference,
+      barcode: shipment?.piece || shipment?.reference || reference,
       zplSize: "4x4",
       zplRotation: 270,
-      ...(getOrderRes.status === 200 ? {} : { error: "Salt-okunur sorguda mevcut DHL kaydı bulunamadı (yeni gönderi açılmadı)." }),
+      ...(found ? {} : { error: "Salt-okunur sorguda mevcut DHL kaydı bulunamadı (yeni gönderi açılmadı)." }),
     };
   }
 
@@ -605,13 +720,19 @@ export async function fetchDhlMngOfficialLabel(
   };
 
   const parseBc = (res: { data: unknown }) => {
-    const it = (Array.isArray(res.data) ? res.data[0] : res.data) as Record<string, unknown> | null;
+    const entries = (Array.isArray(res.data) ? res.data : [res.data]) as (Record<string, unknown> | null)[];
+    const matching = entries.filter(entry => {
+      const returnedRef = String(entry?.referenceId ?? "").trim().toUpperCase();
+      return returnedRef ? returnedRef === reference : entries.length === 1;
+    });
+    const it = matching.length === 1 ? matching[0] : null;
     const bcs = Array.isArray(it?.barcodes) ? (it.barcodes as Array<Record<string, unknown>>) : [];
     const zpl = bcs
       .map((b) => (typeof b?.value === "string" ? b.value : ""))
       .filter(Boolean)
       .join("\n");
-    const barcode = String(bcs[0]?.barcode || it?.referenceId || reference).trim();
+    // Never promote an arbitrary first piece to the identity of a multi-piece response.
+    const barcode = bcs.length === 1 ? String(bcs[0]?.barcode || reference).trim() : reference;
     const shipmentId = String(it?.shipmentId || it?.invoiceId || "").trim();
     return { zpl, barcode, shipmentId };
   };
@@ -916,6 +1037,20 @@ export async function testHepsijetConnection(
   return { ok: true, message: `HepsiJet Kargo bağlantısı doğrulandı (${creds.username}).` };
 }
 
+// T-Soft stores OrderId in shipmentPackageId, not a carrier package number.
+// Other package-scoped rows must never use the parent order as a delivery reference.
+export function hepsijetDeliveryRef(order: AdapterOrderRecord): string {
+  const tracking = (order.trackingNumber || "").trim();
+  const raw = (order.rawOrderCode || order.orderCode || "").trim();
+  const ref = tracking || raw;
+  if (ref.length < 4 || cleanText(ref, 40) !== ref) return "";
+  if (order.channelProvider !== "tsoft_rest" && order.shipmentPackageId?.trim() &&
+      (!tracking || [raw, order.orderCode].some(code => code?.trim().toUpperCase() === tracking.toUpperCase()))) {
+    return "";
+  }
+  return ref;
+}
+
 export async function fetchHepsijetOfficialLabel(
   channel: ResolvedChannelConfig,
   order: AdapterOrderRecord,
@@ -923,7 +1058,7 @@ export async function fetchHepsijetOfficialLabel(
   options?: { readonly readOnly?: boolean },
 ): Promise<OfficialCarrierLabelResult> {
   const creds = parseHepsijetCreds(channel);
-  const primaryRef = cleanText(order.trackingNumber || order.rawOrderCode || order.orderCode, 40);
+  const primaryRef = hepsijetDeliveryRef(order);
   const altRef = cleanText(order.rawOrderCode || order.orderCode, 40);
   if (!primaryRef) {
     return {
@@ -965,23 +1100,9 @@ export async function fetchHepsijetOfficialLabel(
     };
   }
 
-  // 1b. Try rawOrderCode if different from trackingNumber
-  if (altRef && altRef !== primaryRef) {
-    const second = await hepsijetFetchZpl(creds.baseUrl, token, altRef, steps, `HepsiJet ZPL Çek (Sipariş No: ${altRef})`);
-    if (second.ok) {
-      return {
-        ok: true,
-        carrier: "hepsijet",
-        reference: altRef,
-        barcode: altRef,
-        zpl: second.zpl,
-        zplSize: "4x3.1",
-        zplRotation: 270,
-      };
-    }
-  }
-
-  if (options?.readOnly) {
+  // A failed lookup for a specific tracking number must not fall through
+  // to a parent label or a second shipment under the same order.
+  if (options?.readOnly || (altRef && altRef !== primaryRef)) {
     return {
       ok: false,
       carrier: "hepsijet",
@@ -989,7 +1110,9 @@ export async function fetchHepsijetOfficialLabel(
       barcode: primaryRef,
       zplSize: "4x3.1",
       zplRotation: 270,
-      error: "Salt-okunur sorguda mevcut HepsiJet ZPL bulunamadı (yeni gönderi açılmadı).",
+      error: options?.readOnly
+        ? "Salt-okunur sorguda mevcut HepsiJet ZPL bulunamadı (yeni gönderi açılmadı)."
+        : "HepsiJet takip numarasına ait etiket bulunamadı. Yeni gönderi açılmadı.",
     };
   }
 

@@ -456,6 +456,54 @@ test("Yerinde varyant onarimi silmeden yalnizca typeId1/typeId2/sku/variantCode 
   assert.match(sfRoutesSrc, /variant_repair_snapshots/, "Geri alma snapshot kaydi eksik");
 });
 
+test("orders-hub onbellek takip no dogrulamasi kismi includes kullanmaz ve tam barkod alani eslesmesi ister", () => {
+  assert.doesNotMatch(
+    ordersIndexSrc,
+    /cached\.payload\.toUpperCase\(\)\.includes\(order\.trackingNumber\.toUpperCase\(\)\)/,
+    "orders-hub onbellek kontrolunde kismi includes() kalmamali",
+  );
+  const fnBody = extractFunctionBody(ordersIndexSrc, "function zplHasExactBarcodeFieldMatch(");
+  const strippedBody = fnBody
+    .replace(/:\s*"linear"\s*\|\s*"2d"\s*\|\s*null/g, "")
+    .replace(/:\s*RegExpExecArray\s*\|\s*null/g, "");
+  const zplHasExactBarcodeFieldMatch = new Function("zpl", "targetId", strippedBody);
+
+  // Partial prefix must NOT match
+  assert.equal(
+    zplHasExactBarcodeFieldMatch("^XA^FO50,50^BCN,80,N,N,N^FD123456789012^FS^XZ", "1234567890"),
+    false,
+    "1234567890 kismi oneki 123456789012 barkoduyla eslesmemeli",
+  );
+  // Plain text ^FD must NOT match
+  assert.equal(
+    zplHasExactBarcodeFieldMatch("^XA^FO50,50^A0N,30,30^FD1234567890^FS^FO50,100^BCN,80,N,N,N^FD9999999999^FS^XZ", "1234567890"),
+    false,
+    "Duz metin ^FD alani barkod kimligi sayilmamali",
+  );
+  // Exact linear barcode (and Code128 subset prefix + mid-string mode switch for odd-length numeric codes) MUST match
+  assert.equal(
+    zplHasExactBarcodeFieldMatch("^XA^FO50,100^BCN,80,N,N,N^FD>:1234567890^FS^XZ", "1234567890"),
+    true,
+    "Tam cizgili barkod eslesmesi kabul edilmeli",
+  );
+  assert.equal(
+    zplHasExactBarcodeFieldMatch("^XA^FO50,100^BCN,80,N,N,N^FD>;11300000000004>64^FS^XZ", "113000000000044"),
+    true,
+    "Tek haneli Code128 Subset C->B (>6) gecisli tam barkod eslesmesi kabul edilmeli",
+  );
+  assert.equal(
+    zplHasExactBarcodeFieldMatch("^XA^FO50,100^BCN,80,N,N,N^FD>;11300000000004>64^FS^XZ", "11300000000004"),
+    false,
+    "Code128 >6 temizlendikten sonra kismi eslesme yine reddedilmeli",
+  );
+  // Exact 2D token MUST match
+  assert.equal(
+    zplHasExactBarcodeFieldMatch("^XA^FO50,100^BQN,2,4^FDQA,1234567890^FS^XZ", "1234567890"),
+    true,
+    "Tam 2D barkod token eslesmesi kabul edilmeli",
+  );
+});
+
 console.log("\n=== 5. Strict TypeScript (sifir any) Kontrolu ===");
 
 test("Barkod/ZPL ve ERP dosyalarinda any kullanimi yok", () => {

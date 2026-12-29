@@ -55,6 +55,7 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
   { id: "products", label: "Ürün & Stok", icon: <IconProducts /> },
   { id: "warehouse", label: "Depo", icon: <IconWarehouse /> },
   { id: "accounting", label: "Muhasebe", icon: <IconAccounting /> },
+  { id: "hr", label: "İnsan Kaynakları", icon: <IconUsers /> },
   { id: "users", label: "Kullanıcılar & Yetki", icon: <IconUsers /> },
   { id: "platform_tenants", label: "Firmalar & Lisans", icon: <IconChannels /> },
   { id: "settings", label: "Ayarlar", icon: <IconSettings /> },

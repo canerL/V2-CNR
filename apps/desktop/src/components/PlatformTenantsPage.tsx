@@ -24,6 +24,7 @@ const ALL_MODULES: ReadonlyArray<{ readonly code: DepartmentCode; readonly label
   { code: "products", label: "Ürün & Stok" },
   { code: "warehouse", label: "Depo" },
   { code: "accounting", label: "Muhasebe" },
+  { code: "hr", label: "İnsan Kaynakları" },
   { code: "users", label: "Kullanıcılar" },
   { code: "settings", label: "Ayarlar" },
 ];
@@ -69,6 +70,7 @@ export function PlatformTenantsPage({
     "products",
     "warehouse",
     "accounting",
+    "hr",
     "users",
     "settings",
   ]);

@@ -143,6 +143,8 @@ export async function ensureOrdersHubSchema(db: D1Database): Promise<void> {
     `ALTER TABLE orders_label_cache ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE orders_label_cache ADD COLUMN raw_order_code TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE orders_label_cache ADD COLUMN shipment_package_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_label_cache ADD COLUMN dhl_reference TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_label_cache ADD COLUMN dhl_piece_barcode TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE orders_picklist_prints ADD COLUMN package_key TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE orders_picklist_prints ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE orders_picklist_prints ADD COLUMN raw_order_code TEXT NOT NULL DEFAULT ''`,

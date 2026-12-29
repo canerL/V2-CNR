@@ -32,7 +32,7 @@ import {
   type FetchChannelOrdersOptions,
   type ResolvedChannelConfig,
 } from "./adapters.js";
-import { fetchDhlMngOfficialLabel, fetchHepsijetOfficialLabel } from "./carrierLabels.js";
+import { dhlOrderIdentity, lookupN11DhlShipment, fetchDhlMngOfficialLabel, fetchHepsijetOfficialLabel, hepsijetDeliveryRef } from "./carrierLabels.js";
 import { buildBayiPicklist, buildNormalPicklist } from "./picklist.js";
 import { enrichPicklistOrders, enrichTsoftOrdersDesi } from "./picklistEnrich.js";
 
@@ -73,6 +73,40 @@ app.use("/internal/*", async (c: Context<{ Bindings: OrdersHubBindings; Variable
 
 const ISTANBUL_OFFSET_MS = 3 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+function zplHasExactBarcodeFieldMatch(zpl: string, targetId: string): boolean {
+  const normTarget = targetId.trim().toUpperCase();
+  if (normTarget.length < 4 || !zpl) return false;
+  const cmdRe = /\^([A-Z0-9@]{2})([\s\S]*?)(?=\^[A-Z0-9@]{2}|~[A-Z0-9]{2}|$)/gi;
+  let activeBarcode: "linear" | "2d" | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = cmdRe.exec(zpl)) !== null) {
+    const cmd = `^${(match[1] || "").toUpperCase()}`;
+    const arg = (match[2] || "").trim();
+    if (cmd === "^FS" || cmd === "^XZ" || cmd === "^XA") {
+      activeBarcode = null;
+    } else if (
+      cmd === "^BC" || cmd === "^B2" || cmd === "^B3" || cmd === "^B8" ||
+      cmd === "^BE" || cmd === "^BI" || cmd === "^BK" || cmd === "^BL" || cmd === "^BU"
+    ) {
+      activeBarcode = "linear";
+    } else if (cmd === "^BX" || cmd === "^BQ" || cmd === "^B7" || cmd === "^BD") {
+      activeBarcode = "2d";
+    } else if ((cmd === "^FD" || cmd === "^FV") && activeBarcode) {
+      let val = arg.toUpperCase();
+      if (activeBarcode === "linear") {
+        val = val.replace(/^>[:;9]/, "").replace(/>[5678]/g, "");
+        if (val === normTarget) return true;
+      } else {
+        if (val === normTarget) return true;
+        const tokens = val.split(/[\x00-\x20|,;=:/\\{}[\]"'<>?]+/).filter(Boolean);
+        if (tokens.some((tok) => tok === normTarget)) return true;
+      }
+      activeBarcode = null;
+    }
+  }
+  return false;
+}
 
 /**
  * Returns true once `businessDays` full Mon-Fri days (excluding Saturday & Sunday in Europe/Istanbul)
@@ -518,11 +552,12 @@ async function loadN11AutoApproveSetting(db: D1Database, tenantId: string): Prom
          WHERE tenant_id = ? AND setting_key = ? LIMIT 1`,
       )
       .bind(tenantId, N11_AUTO_APPROVE_SETTING_KEY)
-      .first<{ setting_value: string }>();
-    if (!row) return true;
-    return row.setting_value !== "0" && row.setting_value !== "false";
+      .first<{ setting_value: string | null }>();
+    if (!row || typeof row.setting_value !== "string") return false;
+    const normalized = row.setting_value.trim().toLowerCase();
+    return normalized === "1" || normalized === "true";
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -621,23 +656,38 @@ async function loadUnpackedRecentLabeledCodes(
   }
 }
 
+interface AggregateLiveOrdersOptions extends FetchChannelOrdersOptions {
+  readonly allowN11AutoApprove?: boolean;
+  readonly onlyChannelId?: string;
+}
+
+function extractChannelIdFromPackageKey(packageKey: string): string {
+  return parseOrderPackageKey(packageKey)?.channelId.trim() || "";
+}
+
 async function aggregateLiveOrders(
   db: D1Database,
   tenantId: string,
   encryptionKey: string,
-  opts?: FetchChannelOrdersOptions,
+  opts?: AggregateLiveOrdersOptions,
 ): Promise<{
   channels: ResolvedChannelConfig[];
   liveOrders: AdapterOrderRecord[];
   liveCancelled: AdapterOrderRecord[];
   warnings: string[];
 }> {
+  const shouldCheckAutoApprove = Boolean(opts?.allowN11AutoApprove) && !opts?.includeAllStatuses;
   const [channels, autoApproveN11Weekdays] = await Promise.all([
     loadTenantOrderChannels(db, tenantId, encryptionKey),
-    opts?.includeAllStatuses ? Promise.resolve(false) : loadN11AutoApproveSetting(db, tenantId),
+    shouldCheckAutoApprove ? loadN11AutoApproveSetting(db, tenantId) : Promise.resolve(false),
   ]);
   const activeChannels = channels.filter((c) => c.isEnabled);
-  const hasEnabledN11 = activeChannels.some((c) => c.provider === "n11");
+  const targetChannelId = (opts?.onlyChannelId || "").trim();
+  const scopedChannels =
+    targetChannelId && activeChannels.some((c) => c.id === targetChannelId)
+      ? activeChannels.filter((c) => c.id === targetChannelId)
+      : activeChannels;
+  const hasEnabledN11 = scopedChannels.some((c) => c.provider === "n11");
   const unpackedRefs =
     !opts?.includeAllStatuses && hasEnabledN11
       ? await loadUnpackedRecentLabeledCodes(db, tenantId)
@@ -653,7 +703,7 @@ async function aggregateLiveOrders(
       ? { includeShippedPackageKeys: unpackedRefs.packageKeys }
       : {}),
   };
-  const results = await Promise.all(activeChannels.map((ch) => fetchOrdersForChannel(ch, effectiveOpts)));
+  const results = await Promise.all(scopedChannels.map((ch) => fetchOrdersForChannel(ch, effectiveOpts)));
 
   const liveOrders: AdapterOrderRecord[] = [];
   const liveCancelled: AdapterOrderRecord[] = [];
@@ -696,7 +746,13 @@ function resolveEffectiveOrderDesi(order: AdapterOrderRecord, dhlMarketplaceDesi
 
 const dhlPreRegCooldown = new Map<string, number>();
 
+function isShippedN11Dhl(order: AdapterOrderRecord): boolean {
+  return order.channelProvider === "n11" && detectOfficialCarrier(order.cargo) === "dhl" &&
+    order.processStatus.trim().toLowerCase() === "shipped";
+}
+
 function isEligibleForDhlPreReg(order: AdapterOrderRecord): boolean {
+  if (isShippedN11Dhl(order)) return false;
   if (!order.canPrintLabel) return false;
   if (detectOfficialCarrier(order.cargo) !== "dhl") return false;
   if (order.channelProvider === "tsoft_rest") return true;
@@ -822,7 +878,7 @@ app.get("/internal/report", async (c) => {
   const forceRefresh = c.req.query("refresh") === "1";
 
   const [agg, packedRows, errorRows, labelPrintRows, picklistRows, cancelRows] = await Promise.all([
-    aggregateLiveOrders(db, tenantId, encryptionKey, { forceRefresh }),
+    aggregateLiveOrders(db, tenantId, encryptionKey, { forceRefresh, allowN11AutoApprove: tab === "pending" }),
     db
       .prepare(
         `SELECT order_code, package_key, channel_id, shipment_package_id, display_order_code,
@@ -1477,7 +1533,11 @@ app.get("/internal/detail", async (c) => {
     return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu veya paket kimliği gerekli." } }, 400);
   }
 
-  const agg = await aggregateLiveOrders(db, tenantId, encryptionKey);
+  const targetChannelId = channelId || extractChannelIdFromPackageKey(packageKey);
+  const agg = await aggregateLiveOrders(db, tenantId, encryptionKey, {
+    allowN11AutoApprove: false,
+    ...(targetChannelId ? { onlyChannelId: targetChannelId } : {}),
+  });
   const resolved = resolveUniqueOrder(
     [...agg.liveOrders, ...agg.liveCancelled],
     agg.channels,
@@ -1560,6 +1620,28 @@ async function getCarrierMargin(db: D1Database, tenantId: string, carrierKey: st
   };
 }
 
+function isDirectHepsijet(order: AdapterOrderRecord): boolean {
+  return order.channelProvider !== "trendyol" && order.channelProvider !== "hepsiburada" &&
+    detectOfficialCarrier(order.cargo) === "hepsijet";
+}
+
+function hasAmbiguousHepsijetRef(order: AdapterOrderRecord, live: readonly AdapterOrderRecord[]): boolean {
+  if (!isDirectHepsijet(order)) return false;
+  const ref = hepsijetDeliveryRef(order).toUpperCase();
+  if (!ref) return true;
+  const raw = (order.rawOrderCode || order.orderCode).trim().toUpperCase();
+  const usesOrderCode = ref === raw || ref === order.orderCode.trim().toUpperCase();
+  return live.some(other => other !== order && isDirectHepsijet(other) && (
+    hepsijetDeliveryRef(other).toUpperCase() === ref ||
+    (usesOrderCode && (other.rawOrderCode || other.orderCode).trim().toUpperCase() === raw)
+  ));
+}
+
+const ambiguousHepsijetError = {
+  code: "AMBIGUOUS_HEPSIJET_PACKAGE",
+  message: "HepsiJet paketi için benzersiz takip numarası doğrulanamadı. Paket bilgilerini yenileyin.",
+};
+
 app.get("/internal/cargo-label", async (c) => {
   const { db, encryptionKey } = requireEnv(c);
   await ensureOrdersHubSchema(db);
@@ -1575,7 +1657,12 @@ app.get("/internal/cargo-label", async (c) => {
     return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sipariş kodu veya paket kimliği gerekli." } }, 400);
   }
 
-  const agg = await aggregateLiveOrders(db, tenantId, encryptionKey);
+  const targetChannelId = channelId || extractChannelIdFromPackageKey(packageKey);
+  const agg = await aggregateLiveOrders(db, tenantId, encryptionKey, {
+    allowN11AutoApprove: false,
+    ...(refresh ? { forceRefresh: true } : {}),
+    ...(targetChannelId ? { onlyChannelId: targetChannelId } : {}),
+  });
   const resolved = resolveUniqueOrder(agg.liveOrders, agg.channels, tenantId, {
     packageKey,
     orderCode,
@@ -1588,6 +1675,19 @@ app.get("/internal/cargo-label", async (c) => {
   }
   const order = resolved.order;
   const resolvedPkgKey = resolved.packageKey;
+  // Reject ambiguous packages before cache lookup, label creation or fallback printing.
+  if (hasAmbiguousHepsijetRef(order, agg.liveOrders)) {
+    return c.json({ ok: false, error: ambiguousHepsijetError }, 409);
+  }
+  const hjRef = isDirectHepsijet(order) ? hepsijetDeliveryRef(order) : "";
+  const isDirectDhl = (row: AdapterOrderRecord) =>
+    row.channelProvider !== "hepsiburada" && detectOfficialCarrier(row.cargo) === "dhl";
+  const dhl = isDirectDhl(order) ? dhlOrderIdentity(order) : null;
+  if (dhl?.reference && agg.liveOrders.some(other => other !== order && isDirectDhl(other) &&
+      dhlOrderIdentity(other).reference === dhl.reference)) {
+    return c.json({ ok: false, error: { code: "AMBIGUOUS_DHL_REFERENCE",
+      message: "DHL referansı birden fazla pakete ait. Yazdırma durduruldu." } }, 409);
+  }
   const freq = buildOrderCodeFrequencyMaps(agg.liveOrders, agg.channels);
   const rawOrderKey = (order.rawOrderCode || order.orderCode).trim();
   const isUnambiguousSingleOrder =
@@ -1626,10 +1726,11 @@ app.get("/internal/cargo-label", async (c) => {
   }
 
   // Check 3-day cache first — keyed strictly by unique packageKey (never colliding across packages/channels)
-  if (!refresh) {
+  const shippedN11Dhl = isShippedN11Dhl(order);
+  if (!refresh || shippedN11Dhl) {
     let cached = await db
       .prepare(
-        `SELECT source, format, payload, cargo, tracking_number, created_at
+        `SELECT package_key, source, format, payload, cargo, tracking_number, dhl_reference, dhl_piece_barcode, created_at
          FROM orders_label_cache
          WHERE tenant_id = ? AND (package_key = ? OR order_code = ?) LIMIT 1`,
       )
@@ -1640,12 +1741,15 @@ app.get("/internal/cargo-label", async (c) => {
         payload: string;
         cargo: string;
         tracking_number: string;
+        package_key: string | null;
+        dhl_reference: string;
+        dhl_piece_barcode: string;
         created_at: string;
       }>();
     if (!cached && isUnambiguousSingleOrder) {
       const legacyCached = await db
         .prepare(
-          `SELECT order_code, package_key, channel_id, shipment_package_id, source, format, payload, cargo, tracking_number, created_at
+          `SELECT order_code, package_key, channel_id, shipment_package_id, source, format, payload, cargo, tracking_number, dhl_reference, dhl_piece_barcode, created_at
            FROM orders_label_cache
            WHERE tenant_id = ? AND order_code = ? AND package_key = '' LIMIT 1`,
         )
@@ -1660,6 +1764,8 @@ app.get("/internal/cargo-label", async (c) => {
           payload: string;
           cargo: string;
           tracking_number: string;
+          dhl_reference: string;
+          dhl_piece_barcode: string;
           created_at: string;
         }>();
       if (
@@ -1671,23 +1777,66 @@ app.get("/internal/cargo-label", async (c) => {
     }
 
     const carrierMatches = !cached?.cargo || !order.cargo || cached.cargo === order.cargo;
+    const liveTrk = (hjRef || order.trackingNumber || "").trim().toUpperCase();
+    const cachedTrk = (cached?.tracking_number || "").trim().toUpperCase();
     const hasDistinctLiveTracking =
-      Boolean(order.trackingNumber) &&
-      order.trackingNumber.toUpperCase() !== order.rawOrderCode.toUpperCase() &&
-      order.trackingNumber.toUpperCase() !== order.orderCode.toUpperCase();
-    const trackingMatches =
-      !hasDistinctLiveTracking ||
-      (Boolean(cached?.tracking_number) && cached!.tracking_number.toUpperCase() === order.trackingNumber.toUpperCase()) ||
-      (cached?.format === "zpl" && cached.payload.toUpperCase().includes(order.trackingNumber.toUpperCase()));
+      Boolean(liveTrk) &&
+      liveTrk !== order.rawOrderCode.toUpperCase() &&
+      liveTrk !== order.orderCode.toUpperCase();
+    // DHL shipmentId and the marketplace reference are distinct identifiers.
+    const storedRef = cached?.dhl_reference?.trim().toUpperCase();
+    const secTrk = (order.secondaryTrackingNumber || "").trim().toUpperCase();
+    const n11Shipment = dhl?.mpShort === "N11" && Boolean(order.shipmentPackageId) &&
+      cached?.package_key === resolvedPkgKey &&
+      (liveTrk === cachedTrk ||
+        (Boolean(secTrk) &&
+          (secTrk === cachedTrk ||
+            storedRef === secTrk ||
+            (cached?.format === "zpl" && zplHasExactBarcodeFieldMatch(cached.payload, secTrk))))) &&
+      /^[0-9]{4,20}$/.test(liveTrk);
+    const dhlMatches = dhl?.reference && cached?.format === "zpl" &&
+      /\b(dhl|mng)\b/i.test(cached.source) && (n11Shipment || !storedRef || storedRef === dhl.reference) &&
+      (dhl.mpShort
+        ? Boolean(
+            storedRef ||
+            cachedTrk === liveTrk ||
+            (secTrk && (cachedTrk === secTrk || zplHasExactBarcodeFieldMatch(cached.payload, secTrk))) ||
+            zplHasExactBarcodeFieldMatch(cached.payload, dhl.reference),
+          )
+        : !hasDistinctLiveTracking || cachedTrk === liveTrk);
+    const trackingMatches = dhl ? dhlMatches :
+      hjRef || (liveTrk && cachedTrk)
+        ? cachedTrk === liveTrk
+        : !hasDistinctLiveTracking ||
+          (cached?.format === "zpl" && zplHasExactBarcodeFieldMatch(cached.payload, liveTrk));
 
     if (
       cached &&
       cached.format !== "fallback" &&
+      (!hjRef || (cached.format === "zpl" && /^HepsiJet Resmi/i.test(cached.source))) &&
       cached.payload &&
       carrierMatches &&
       trackingMatches &&
       Date.now() - Date.parse(cached.created_at) < 3 * 24 * 3600 * 1000
     ) {
+      let labelRef = dhl?.reference;
+      let piece = storedRef ? cached.dhl_piece_barcode : "";
+      if (n11Shipment) {
+        labelRef = storedRef || labelRef;
+        const matches = (id?: string) => Boolean(id && zplHasExactBarcodeFieldMatch(cached.payload, id));
+        if (refresh || (!matches(liveTrk) && !matches(labelRef) && !matches(piece))) {
+          const carrier = agg.channels.find(ch => ch.provider === "dhl_mng" && ch.isEnabled);
+          const shipment = carrier
+            ? await lookupN11DhlShipment(carrier, liveTrk, undefined, undefined, order.secondaryTrackingNumber)
+            : null;
+          if (!shipment || (!matches(liveTrk) && !matches(shipment.reference) && !matches(shipment.piece) && !matches(shipment.shipmentId))) {
+            return c.json({ ok: false, error: { code: "UNVERIFIED_N11_DHL_LABEL",
+              message: "N11 etiketi DHL gönderisiyle doğrulanamadı. DHL Online Şube üzerinden kontrol edin." } }, 409);
+          }
+          labelRef = shipment.reference || liveTrk;
+          piece = shipment.piece;
+        }
+      }
       const margin = await getCarrierMargin(db, tenantId, order.cargo || cached.cargo || "default");
       const layout = getCarrierZplLayout(order.cargo || cached.cargo || "", cached.source || "");
       const base: CargoLabelResponse = {
@@ -1703,6 +1852,7 @@ app.get("/internal/cargo-label", async (c) => {
         official: true,
         cargo: order.cargo || cached.cargo,
         trackingNumber: cached.tracking_number || order.trackingNumber,
+        ...(labelRef ? { dhlReference: labelRef, ...(piece ? { dhlPieceBarcode: piece } : {}) } : {}),
         customerName: order.customerName,
         desi: order.desi,
         margin,
@@ -1712,6 +1862,12 @@ app.get("/internal/cargo-label", async (c) => {
       };
       return c.json({ ok: true, data: base });
     }
+  }
+
+  // A shipped package cannot be recreated using its new tracking number as a sale code.
+  if (shippedN11Dhl) {
+    return c.json({ ok: false, error: { code: "N11_DHL_ALREADY_SHIPPED",
+      message: "Kargoya verilmiş N11 paketinin geçerli etiketi bulunamadı. DHL Online Şube üzerinden kontrol edin." } }, 409);
   }
 
   const channel = agg.channels.find((ch) => ch.id === order.channelId);
@@ -1727,6 +1883,8 @@ app.get("/internal/cargo-label", async (c) => {
   let pendingBranch = false;
   let note: string | undefined;
   let resolvedTracking = order.trackingNumber;
+  let dhlReference = "";
+  let dhlPieceBarcode = "";
 
   const carrierKey = detectOfficialCarrier(order.cargo);
   const isTrendyolDhl = channel?.provider === "trendyol" && carrierKey === "dhl";
@@ -1800,6 +1958,8 @@ app.get("/internal/cargo-label", async (c) => {
           pendingBranch = false;
           note = undefined;
           resolvedTracking = res.shipmentId || res.barcode || order.trackingNumber;
+          dhlReference = res.reference || "";
+          dhlPieceBarcode = res.barcode || "";
         } else {
           pendingBranch = Boolean(res.pendingBranch);
           note = res.error || "DHL resmi barkodu alınamadı; referans etiket gösteriliyor.";
@@ -1845,8 +2005,8 @@ app.get("/internal/cargo-label", async (c) => {
       .prepare(
         `INSERT INTO orders_label_cache
            (tenant_id, order_code, package_key, channel_id, raw_order_code, shipment_package_id,
-            source, format, payload, cargo, tracking_number, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            source, format, payload, cargo, tracking_number, dhl_reference, dhl_piece_barcode, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
          ON CONFLICT(tenant_id, order_code) DO UPDATE SET
            package_key = excluded.package_key,
            channel_id = excluded.channel_id,
@@ -1857,6 +2017,8 @@ app.get("/internal/cargo-label", async (c) => {
            payload = excluded.payload,
            cargo = excluded.cargo,
            tracking_number = excluded.tracking_number,
+           dhl_reference = excluded.dhl_reference,
+           dhl_piece_barcode = excluded.dhl_piece_barcode,
            created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`,
       )
       .bind(
@@ -1871,6 +2033,8 @@ app.get("/internal/cargo-label", async (c) => {
         cachePayload,
         order.cargo,
         resolvedTracking,
+        dhlReference,
+        dhlPieceBarcode,
       )
       .run()
       .catch(() => null);
@@ -1892,6 +2056,7 @@ app.get("/internal/cargo-label", async (c) => {
     ...(note ? { note } : {}),
     cargo: order.cargo,
     trackingNumber: resolvedTracking,
+    ...(dhlReference ? { dhlReference, dhlPieceBarcode } : {}),
     customerName: order.customerName,
     desi: order.desi,
     margin,
@@ -2101,7 +2266,11 @@ app.get("/internal/cargo-query", async (c) => {
     return c.json({ ok: false, error: { code: "BAD_REQUEST", message: "Sorgulanacak sipariş kodu gerekli." } }, 400);
   }
 
-  const agg = await aggregateLiveOrders(db, tenantId, encryptionKey);
+  const targetChannelId = channelId || extractChannelIdFromPackageKey(packageKey);
+  const agg = await aggregateLiveOrders(db, tenantId, encryptionKey, {
+    allowN11AutoApprove: false,
+    ...(targetChannelId ? { onlyChannelId: targetChannelId } : {}),
+  });
   const resolved = resolveUniqueOrder(agg.liveOrders, agg.channels, tenantId, {
     packageKey,
     orderCode,
@@ -2144,6 +2313,9 @@ app.get("/internal/cargo-query", async (c) => {
     },
   ];
 
+  if (hasAmbiguousHepsijetRef(order, agg.liveOrders)) {
+    return c.json({ ok: false, error: ambiguousHepsijetError }, 409);
+  }
   const queryCarrierKey = detectOfficialCarrier(order.cargo);
   if (channel?.provider === "trendyol" && queryCarrierKey !== "dhl") {
     await fetchTrendyolCommonLabel(channel, order.trackingNumber, steps, { readOnly: true });

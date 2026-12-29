@@ -262,6 +262,9 @@ export interface CargoLabelFallbackData {
 }
 
 export interface CargoLabelResponse {
+  /** DHL/MNG carrier identities for this package, separate from shipment tracking. */
+  readonly dhlReference?: string;
+  readonly dhlPieceBarcode?: string;
   readonly packageKey?: string | undefined;
   readonly orderCode: string;
   readonly rawOrderCode?: string | undefined;

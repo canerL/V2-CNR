@@ -21,6 +21,7 @@ const ALL_DEPARTMENTS = [
   "products",
   "warehouse",
   "accounting",
+  "hr",
   "users",
   "settings",
 ];

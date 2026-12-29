@@ -19,16 +19,86 @@ export interface Zpl2dNormalizedRect {
   readonly maxY: number;
 }
 
+export interface ZplRenderOptions {
+  readonly min2dBarcodes?: number;
+  readonly minLinearBarcodes?: number;
+  readonly targetIdentifiers?: readonly string[];
+  readonly requireBarcodeMatch?: boolean;
+  readonly requireLinearBarcodeMatch?: boolean;
+  readonly rejectAmbiguousMultiLabel?: boolean;
+}
+
 export interface ZplRenderResult {
   readonly ok: boolean;
   readonly dataUrl: string;
   readonly error?: string;
+  readonly warnings?: readonly string[];
+  readonly labelCount?: number;
   readonly rendered2dCount: number;
   readonly renderedLinearCount?: number;
   readonly imageWidthPx?: number;
   readonly imageHeightPx?: number;
   readonly barcodes2dBounds?: readonly Zpl2dNormalizedRect[];
   readonly barcodesLinearBounds?: readonly Zpl2dNormalizedRect[];
+}
+
+export function buildZplRenderOptionsForLabel(label: {
+  readonly source?: string | undefined;
+  readonly cargo?: string | undefined;
+  readonly zplSize?: string | undefined;
+  readonly zplRotation?: number | undefined;
+  readonly trackingNumber?: string | undefined;
+  readonly rawOrderCode?: string | undefined;
+  readonly orderCode?: string | undefined;
+  readonly dhlReference?: string | undefined;
+  readonly dhlPieceBarcode?: string | undefined;
+  readonly shipmentPackageId?: string | undefined;
+}): ZplRenderOptions {
+  const src = (label.source || "").trim();
+  const isOfficialCarrierSource = src.length > 0;
+  const normRot = ((((label.zplRotation ?? 0) % 360) + 360) % 360);
+  const normSize = (label.zplSize || "").trim().toLowerCase();
+  const isHepsiJetOfficial4x31 =
+    /hepsijet\s+resmi/i.test(src) &&
+    normSize === "4x3.1" &&
+    normRot === 270;
+  const isHepsiburadaOrtak = /hepsiburada\s+ortak/i.test(src);
+  const isTrendyolOrtak = /trendyol\s+ortak/i.test(src);
+  const isDhlOrMng = /\b(dhl|mng)\b/i.test(src);
+
+  const tracking = (label.trackingNumber || "").trim();
+  const seen = new Set<string>();
+  const targetIdentifiers: string[] = [];
+  if (tracking.length >= 4) {
+    targetIdentifiers.push(tracking);
+  } else {
+    // A parent order code alone cannot identify a specific HepsiJet package.
+    // For T-Soft the worker supplies its verified delivery reference as trackingNumber.
+    let fallbackCandidates = [label.shipmentPackageId, label.rawOrderCode, label.orderCode];
+    if (isHepsiJetOfficial4x31 && label.shipmentPackageId?.trim()) fallbackCandidates = [];
+    else if (isHepsiburadaOrtak || isTrendyolOrtak) fallbackCandidates = [label.shipmentPackageId];
+    else if (isHepsiJetOfficial4x31 || isDhlOrMng) fallbackCandidates = [label.rawOrderCode, label.orderCode];
+    for (const raw of fallbackCandidates) {
+      const val = (raw || "").trim();
+      if (val.length >= 4 && !seen.has(val)) {
+        seen.add(val);
+        targetIdentifiers.push(val);
+      }
+    }
+  }
+
+  if (isDhlOrMng) {
+    for (const raw of [label.dhlPieceBarcode, label.dhlReference]) {
+      const id = raw?.trim();
+      if (id && id.length >= 4 && !targetIdentifiers.includes(id)) targetIdentifiers.push(id);
+    }
+  }
+  return {
+    ...(isHepsiJetOfficial4x31 ? { min2dBarcodes: 2, minLinearBarcodes: 1, requireLinearBarcodeMatch: true } : {}),
+    ...(targetIdentifiers.length > 0 ? { targetIdentifiers } : {}),
+    ...(tracking.length >= 4 || isOfficialCarrierSource ? { requireBarcodeMatch: true } : {}),
+    rejectAmbiguousMultiLabel: true,
+  };
 }
 
 const CLIP_ERROR_MSG =
@@ -45,6 +115,27 @@ const MISSING_LINEAR_DATA_ERROR_MSG =
 
 const INCOMPLETE_ZPL_ERROR_MSG =
   "Resmi kargo etiketi eksik veya yarım geldiği için yazdırma durduruldu. Lütfen etiketi kontrol edin veya API'den yenileyin.";
+
+const OBSCURED_2D_ERROR_MSG =
+  "Resmi kargo etiketindeki kare barkod son görüntüde okunamadığı veya üzeri kapandığı için yazdırma durduruldu. Lütfen etiketi kontrol edin.";
+
+const OBSCURED_LINEAR_ERROR_MSG =
+  "Resmi kargo etiketindeki çizgili barkod son görüntüde okunamadığı veya üzeri kapandığı için yazdırma durduruldu. Lütfen etiketi kontrol edin.";
+
+const UNVERIFIABLE_PACKAGE_ERROR_MSG =
+  "Seçilen paket için taşıyıcının resmi formatına uygun doğrulanabilir takip veya paket kimliği bulunamadığı için yazdırma durduruldu.";
+
+const MISMATCH_LINEAR_BARCODE_ERROR_MSG =
+  "HepsiJet etiketindeki çizgili barkod verisi seçilen paketin takip/barkod kimliğiyle tam eşleşmediği için yazdırma durduruldu. Kare barkod eşleşmesi tek başına yeterli değildir.";
+
+const MISMATCH_SINGLE_LABEL_ERROR_MSG =
+  "ZPL etiketindeki barkod verisi seçilen paketin takip/barkod kimliğiyle tam eşleşmediği için yazdırma durduruldu. Lütfen etiketi kontrol edin.";
+
+const MISMATCH_MULTI_LABEL_ERROR_MSG =
+  "Çoklu ZPL verisinde seçilen paketle tam eşleşen barkodlu etiket bulunamadığı için yazdırma durduruldu. Lütfen paketi kontrol edin.";
+
+const AMBIGUOUS_MULTI_LABEL_ERROR_MSG =
+  "Çoklu ZPL verisinde seçilen paketle birden fazla etiket eşleştiği için yazdırma belirsizlik nedeniyle durduruldu.";
 
 // Keep the original pixels and scale. Only correct small margin overruns
 // on a complete label. At 100% the print stage has 3 mm padding per side.
@@ -978,20 +1069,390 @@ function tokenizeZplCommands(input: string): string[] {
   return tokens;
 }
 
-function renderZplInternal(
-  zplInput: string,
+interface StoredZplGraphic {
+  readonly bytes: Uint8Array;
+  readonly totalBytes: number;
+  readonly bytesPerRow: number;
+}
+
+interface Drawn2dVerificationRecord {
+  readonly kind: "matrix" | "maxicode";
+  readonly pixs?: readonly number[];
+  readonly cols?: number;
+  readonly rows?: number;
+  readonly modW?: number;
+  readonly modH?: number;
+  readonly orient: "N" | "R" | "I" | "B";
+  readonly curX: number;
+  readonly curY: number;
+  readonly symW: number;
+  readonly symH: number;
+  readonly isFieldTypeset: boolean;
+  readonly bounds: DotRect;
+}
+
+interface DrawnLinearVerificationRecord {
+  readonly runs: readonly number[];
+  readonly barcodeH: number;
+  readonly orient: "N" | "R" | "I" | "B";
+  readonly curX: number;
+  readonly curY: number;
+  readonly totalW: number;
+  readonly isFieldTypeset: boolean;
+}
+
+interface ZplLabelBlock {
+  readonly preTokens: readonly string[];
+  readonly tokens: readonly string[];
+}
+
+function localBarcodePointToCanvasDot(
+  lx: number,
+  ly: number,
+  orient: "N" | "R" | "I" | "B",
+  curX: number,
+  curY: number,
+  symW: number,
+  symH: number,
+  isFieldTypeset: boolean,
+): { readonly x: number; readonly y: number } {
+  if (orient === "R") {
+    return { x: curX + symH - ly, y: curY + lx };
+  }
+  if (orient === "B") {
+    const baseX = isFieldTypeset ? curX - symH : curX;
+    const baseY = isFieldTypeset ? curY : curY + symW;
+    return { x: baseX + ly, y: baseY - lx };
+  }
+  if (orient === "I") {
+    const baseX = isFieldTypeset ? curX : curX + symW;
+    const baseY = curY + symH;
+    return { x: baseX - lx, y: baseY - ly };
+  }
+  const baseY = isFieldTypeset ? curY - symH : curY;
+  return { x: curX + lx, y: baseY + ly };
+}
+
+function rotatePointPx(
+  px: number,
+  py: number,
+  srcW: number,
+  srcH: number,
+  normRot: number,
+): { readonly x: number; readonly y: number } {
+  if (normRot === 90) return { x: srcH - py, y: px };
+  if (normRot === 180) return { x: srcW - px, y: srcH - py };
+  if (normRot === 270) return { x: py, y: srcW - px };
+  return { x: px, y: py };
+}
+
+function sampleFinalPixelDark(
+  pixels: Uint8ClampedArray,
+  outW: number,
+  outH: number,
+  fx: number,
+  fy: number,
+): boolean | null {
+  const ix = Math.floor(fx);
+  const iy = Math.floor(fy);
+  if (ix < 0 || iy < 0 || ix >= outW || iy >= outH) return null;
+  const idx = (iy * outW + ix) * 4;
+  const lum = ((pixels[idx] ?? 255) * 77 + (pixels[idx + 1] ?? 255) * 150 + (pixels[idx + 2] ?? 255) * 29) >> 8;
+  return lum < 128;
+}
+
+function verify2dBarcodeInFinalImage(
+  rec: Drawn2dVerificationRecord,
+  pixels: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  scale: number,
+  normRot: number,
+  cropX: number,
+  cropY: number,
+  outW: number,
+  outH: number,
+): boolean {
+  if (rec.kind === "maxicode") {
+    const rb = rotateRectPx(
+      {
+        minX: rec.bounds.minX * scale,
+        minY: rec.bounds.minY * scale,
+        maxX: rec.bounds.maxX * scale,
+        maxY: rec.bounds.maxY * scale,
+      },
+      srcW,
+      srcH,
+      normRot,
+    );
+    const x0 = Math.max(0, Math.floor(rb.minX - cropX));
+    const y0 = Math.max(0, Math.floor(rb.minY - cropY));
+    const x1 = Math.min(outW - 1, Math.ceil(rb.maxX - cropX));
+    const y1 = Math.min(outH - 1, Math.ceil(rb.maxY - cropY));
+    if (x1 <= x0 || y1 <= y0) return false;
+    let total = 0;
+    let dark = 0;
+    const step = Math.max(1, Math.floor((x1 - x0) / 24));
+    for (let y = y0; y <= y1; y += step) {
+      for (let x = x0; x <= x1; x += step) {
+        const d = sampleFinalPixelDark(pixels, outW, outH, x, y);
+        if (d !== null) {
+          total += 1;
+          if (d) dark += 1;
+        }
+      }
+    }
+    if (total === 0) return false;
+    const ratio = dark / total;
+    return ratio >= 0.05 && ratio <= 0.95;
+  }
+
+  const { pixs, cols, rows, modW, modH } = rec;
+  if (!pixs || !cols || !rows || !modW || !modH) return false;
+  let normalMatches = 0;
+  let invertedMatches = 0;
+  const total = cols * rows;
+  for (let r = 0; r < rows; r++) {
+    const rowOff = r * cols;
+    const ly = (r + 0.5) * modH;
+    for (let c = 0; c < cols; c++) {
+      const lx = (c + 0.5) * modW;
+      const dot = localBarcodePointToCanvasDot(
+        lx,
+        ly,
+        rec.orient,
+        rec.curX,
+        rec.curY,
+        rec.symW,
+        rec.symH,
+        rec.isFieldTypeset,
+      );
+      const rot = rotatePointPx(dot.x * scale, dot.y * scale, srcW, srcH, normRot);
+      const isDark = sampleFinalPixelDark(pixels, outW, outH, rot.x - cropX, rot.y - cropY);
+      if (isDark === null) return false;
+      const expectedDark = Boolean(pixs[rowOff + c]);
+      if (isDark === expectedDark) normalMatches += 1;
+      else invertedMatches += 1;
+    }
+  }
+  return Math.max(normalMatches, invertedMatches) / Math.max(1, total) >= 0.99;
+}
+
+function verifyLinearBarcodeInFinalImage(
+  rec: DrawnLinearVerificationRecord,
+  pixels: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  scale: number,
+  normRot: number,
+  cropX: number,
+  cropY: number,
+  outW: number,
+  outH: number,
+): boolean {
+  if (rec.runs.length === 0 || rec.barcodeH <= 0) return false;
+  const scanFracs = [0.25, 0.5, 0.75] as const;
+  for (const frac of scanFracs) {
+    const ly = rec.barcodeH * frac;
+    let xAcc = 0;
+    let matches = 0;
+    for (let i = 0; i < rec.runs.length; i++) {
+      const w = rec.runs[i] ?? 0;
+      const lx = xAcc + w * 0.5;
+      xAcc += w;
+      const dot = localBarcodePointToCanvasDot(
+        lx,
+        ly,
+        rec.orient,
+        rec.curX,
+        rec.curY,
+        rec.totalW,
+        rec.barcodeH,
+        rec.isFieldTypeset,
+      );
+      const rot = rotatePointPx(dot.x * scale, dot.y * scale, srcW, srcH, normRot);
+      const isDark = sampleFinalPixelDark(pixels, outW, outH, rot.x - cropX, rot.y - cropY);
+      if (isDark === null) return false;
+      const expectedDark = i % 2 === 0;
+      if (isDark === expectedDark) matches += 1;
+    }
+    if (matches / rec.runs.length < 0.98) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function applyZplDownloadGraphic(
+  arg: string,
+  z64Cache: Map<string, Uint8Array>,
+  downloadedGraphics: Map<string, StoredZplGraphic>,
+): boolean {
+  const parts = arg.split(",");
+  const gName = normalizeZplGraphicName(parts[0] || "R:UNKNOWN.GRF");
+  const totalBytes = Number(parts[1]) || 0;
+  const bytesPerRow = Number(parts[2]) || 0;
+  const rawPayload = parts.slice(3).join(",").trim();
+  if (bytesPerRow <= 0 || totalBytes <= 0 || rawPayload.length === 0) {
+    return false;
+  }
+  if (/^:Z64:/i.test(rawPayload)) {
+    const z64Match = rawPayload.match(/^:Z64:([A-Za-z0-9+/=\s]+):/i);
+    const decoded = z64Match?.[1] ? z64Cache.get(z64Match[1].replace(/\s+/g, "")) : undefined;
+    if (decoded && decoded.length > 0) {
+      downloadedGraphics.set(gName, { bytes: decoded, totalBytes, bytesPerRow });
+      return true;
+    }
+    return false;
+  }
+  if (/^:B64:/i.test(rawPayload)) {
+    const b64Match = rawPayload.match(/^:B64:([A-Za-z0-9+/=\s]+):/i);
+    if (!b64Match?.[1]) return false;
+    try {
+      const decoded = base64ToBytes(b64Match[1]);
+      if (decoded.length > 0) {
+        downloadedGraphics.set(gName, { bytes: decoded, totalBytes, bytesPerRow });
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+  if (!rawPayload.startsWith(":")) {
+    const hasRleOrShorthand = /[G-Zg-z,:!]/.test(rawPayload);
+    const pureHexLen = rawPayload.replace(/[^0-9A-Fa-f]/g, "").length;
+    if (!hasRleOrShorthand && pureHexLen < totalBytes * 2) {
+      return false;
+    }
+    const bytes = decodeZplGfAscii(rawPayload, totalBytes, bytesPerRow);
+    downloadedGraphics.set(gName, { bytes, totalBytes, bytesPerRow });
+    return true;
+  }
+  return false;
+}
+
+function applyZplImageDelete(arg: string, downloadedGraphics: Map<string, StoredZplGraphic>): void {
+  const raw = arg.trim().toUpperCase();
+  if (!raw) return;
+  const target = normalizeZplGraphicName(raw);
+  if (!target.includes("*")) {
+    downloadedGraphics.delete(target);
+    return;
+  }
+  const escaped = target.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  const re = new RegExp(`^${escaped}$`, "i");
+  for (const key of Array.from(downloadedGraphics.keys())) {
+    if (re.test(key)) downloadedGraphics.delete(key);
+  }
+}
+
+function splitZplLabelBlocks(tokens: readonly string[]): {
+  readonly ok: boolean;
+  readonly blocks: readonly ZplLabelBlock[];
+} {
+  const blocks: ZplLabelBlock[] = [];
+  let pendingPre: string[] = [];
+  let currentBlock: string[] | null = null;
+
+  for (const rawToken of tokens) {
+    const token = rawToken.trim();
+    if (!token.startsWith("^") && !token.startsWith("~")) continue;
+    const cmd = token.slice(0, 3).toUpperCase();
+
+    if (cmd === "^XA") {
+      if (currentBlock !== null) {
+        return { ok: false, blocks: [] };
+      }
+      currentBlock = [token];
+    } else if (cmd === "^XZ") {
+      if (currentBlock === null) {
+        return { ok: false, blocks: [] };
+      }
+      currentBlock.push(token);
+      blocks.push({ preTokens: pendingPre, tokens: currentBlock });
+      pendingPre = [];
+      currentBlock = null;
+    } else if (currentBlock !== null) {
+      currentBlock.push(token);
+    } else {
+      if (cmd === "~DG" || cmd === "^ID") {
+        pendingPre.push(token);
+      } else if (cmd === "^FX" || token.startsWith("~")) {
+        // Non-label control commands or comments outside ^XA...^XZ are valid per Zebra ZPL II
+        continue;
+      } else {
+        // Label content outside ^XA...^XZ -> structurally incomplete
+        return { ok: false, blocks: [] };
+      }
+    }
+  }
+
+  if (currentBlock !== null || blocks.length === 0) {
+    return { ok: false, blocks: [] };
+  }
+  return { ok: true, blocks };
+}
+
+interface DrawnBarcodePayload {
+  readonly kind: "linear" | "2d";
+  readonly value: string;
+}
+
+interface SingleBlockRenderOutcome {
+  readonly result: ZplRenderResult;
+  readonly barcodePayloads: readonly DrawnBarcodePayload[];
+}
+
+function barcodePayloadMatchesExactId(payload: DrawnBarcodePayload, targetId: string): boolean {
+  const normTarget = targetId.trim().toUpperCase();
+  const normVal = payload.value.trim().toUpperCase();
+  if (!normTarget || !normVal) return false;
+  if (normVal === normTarget) return true;
+  if (payload.kind === "2d") {
+    const tokens = normVal.split(/[\x00-\x20|,;=:/\\{}[\]"'<>?]+/).filter(Boolean);
+    return tokens.some((tok) => tok === normTarget);
+  }
+  return false;
+}
+
+function rectsOverlap(a: Zpl2dNormalizedRect, b: Zpl2dNormalizedRect): boolean {
+  return Math.min(a.maxX, b.maxX) > Math.max(a.minX, b.minX) && Math.min(a.maxY, b.maxY) > Math.max(a.minY, b.minY);
+}
+
+function countDistinctNonOverlappingRects(rects: readonly Zpl2dNormalizedRect[]): number {
+  const distinct: Zpl2dNormalizedRect[] = [];
+  for (const r of rects) {
+    if (!distinct.some((prev) => rectsOverlap(prev, r))) {
+      distinct.push(r);
+    }
+  }
+  return distinct.length;
+}
+
+function renderSingleZplBlock(
+  block: ZplLabelBlock,
+  downloadedGraphics: Map<string, StoredZplGraphic>,
   sizeStr: string | undefined,
   rotationDeg: number,
   z64Cache: Map<string, Uint8Array>,
   quality: ZplPrintQualitySettings,
-): ZplRenderResult {
+): SingleBlockRenderOutcome {
   let widthDots = 812;
   let heightDots = 1218;
   const parsedSize = parseZplSizeDots(sizeStr);
-  const pwMatch = zplInput.match(/\^PW(\d+)/i);
-  const llMatch = zplInput.match(/\^LL(\d+)/i);
-  const zplW = pwMatch?.[1] ? Math.min(1600, Math.max(400, Number(pwMatch[1]))) : 0;
-  const zplH = llMatch?.[1] ? Math.min(2400, Math.max(400, Number(llMatch[1]))) : 0;
+  let zplW = 0;
+  let zplH = 0;
+  for (const t of block.tokens) {
+    const c = t.slice(0, 3).toUpperCase();
+    if (c === "^PW") {
+      const n = Number(t.slice(3).trim());
+      if (Number.isFinite(n) && n > 0) zplW = Math.min(1600, Math.max(400, n));
+    } else if (c === "^LL") {
+      const n = Number(t.slice(3).trim());
+      if (Number.isFinite(n) && n > 0) zplH = Math.min(2400, Math.max(400, n));
+    }
+  }
   if (parsedSize) {
     widthDots = zplW > parsedSize.widthDots ? zplW : parsedSize.widthDots;
     heightDots = zplH > parsedSize.heightDots ? zplH : parsedSize.heightDots;
@@ -1005,13 +1466,30 @@ function renderZplInternal(
   canvas.width = widthDots * scale;
   canvas.height = heightDots * scale;
   const ctx = canvas.getContext("2d");
-  if (!ctx) return { ok: false, dataUrl: "", error: "Canvas 2D bağlamı oluşturulamadı.", rendered2dCount: 0 };
+  if (!ctx) {
+    return {
+      result: { ok: false, dataUrl: "", error: "Canvas 2D bağlamı oluşturulamadı.", rendered2dCount: 0 },
+      barcodePayloads: [],
+    };
+  }
 
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.scale(scale, scale);
 
-  const tokens = tokenizeZplCommands(zplInput);
+  let hasIncompleteGraphic = false;
+  for (const preToken of block.preTokens) {
+    const pCmd = preToken.slice(0, 3).toUpperCase();
+    const pArg = preToken.slice(3);
+    if (pCmd === "~DG") {
+      if (!applyZplDownloadGraphic(pArg, z64Cache, downloadedGraphics)) {
+        hasIncompleteGraphic = true;
+      }
+    } else if (pCmd === "^ID") {
+      applyZplImageDelete(pArg, downloadedGraphics);
+    }
+  }
+
   let labelHomeX = 0;
   let labelHomeY = 0;
   let labelReverse = false;
@@ -1041,14 +1519,16 @@ function renderZplInternal(
   let inLabel = false;
   let completedLabelCount = 0;
   let hasIncompleteLabel = false;
-  let hasIncompleteGraphic = false;
   let openFieldNeedsFsOrXz = false;
   let rendered2dCount = 0;
   let renderedLinearCount = 0;
   const drawn2dDotBounds: DotRect[] = [];
   const drawnLinearDotBounds: DotRect[] = [];
-  const downloadedGraphics = new Map<string, { readonly bytes: Uint8Array; readonly totalBytes: number; readonly bytesPerRow: number }>();
+  const drawn2dVerifyRecords: Drawn2dVerificationRecord[] = [];
+  const drawnLinearVerifyRecords: DrawnLinearVerificationRecord[] = [];
+  const barcodePayloads: DrawnBarcodePayload[] = [];
   const barcodeErrors: string[] = [];
+  const warnings: string[] = [];
   let fieldBlockWidth = 0;
   let fieldBlockMaxLines = 1;
   let fieldBlockLineSpacing = 0;
@@ -1056,6 +1536,10 @@ function renderZplInternal(
 
   const pushErrorUnique = (msg: string) => {
     if (!barcodeErrors.includes(msg)) barcodeErrors.push(msg);
+  };
+
+  const pushWarningUnique = (msg: string) => {
+    if (!warnings.includes(msg)) warnings.push(msg);
   };
 
   const flushPendingBarcodeIfMissing = () => {
@@ -1094,7 +1578,7 @@ function renderZplInternal(
     return fallback;
   };
 
-  for (const rawToken of tokens) {
+  for (const rawToken of block.tokens) {
     const token = rawToken.trim();
     if (!token.startsWith("^") && !token.startsWith("~")) continue;
     const cmd = token.slice(0, 3).toUpperCase();
@@ -1155,47 +1639,11 @@ function renderZplInternal(
     } else if (cmd === "^FH") {
       hexIndicator = arg.trim()[0] || "_";
     } else if (cmd === "~DG") {
-      const parts = arg.split(",");
-      const gName = normalizeZplGraphicName(parts[0] || "R:UNKNOWN.GRF");
-      const totalBytes = Number(parts[1]) || 0;
-      const bytesPerRow = Number(parts[2]) || 0;
-      const rawPayload = parts.slice(3).join(",").trim();
-      if (bytesPerRow <= 0 || totalBytes <= 0 || rawPayload.length === 0) {
+      if (!applyZplDownloadGraphic(arg, z64Cache, downloadedGraphics)) {
         hasIncompleteGraphic = true;
-      } else if (/^:Z64:/i.test(rawPayload)) {
-        const z64Match = rawPayload.match(/^:Z64:([A-Za-z0-9+/=\s]+):/i);
-        const decoded = z64Match?.[1] ? z64Cache.get(z64Match[1].replace(/\s+/g, "")) : undefined;
-        if (decoded && decoded.length > 0) {
-          downloadedGraphics.set(gName, { bytes: decoded, totalBytes, bytesPerRow });
-        } else {
-          hasIncompleteGraphic = true;
-        }
-      } else if (/^:B64:/i.test(rawPayload)) {
-        const b64Match = rawPayload.match(/^:B64:([A-Za-z0-9+/=\s]+):/i);
-        if (!b64Match?.[1]) {
-          hasIncompleteGraphic = true;
-        } else {
-          try {
-            const decoded = base64ToBytes(b64Match[1]);
-            if (decoded.length > 0) {
-              downloadedGraphics.set(gName, { bytes: decoded, totalBytes, bytesPerRow });
-            } else {
-              hasIncompleteGraphic = true;
-            }
-          } catch {
-            hasIncompleteGraphic = true;
-          }
-        }
-      } else if (!rawPayload.startsWith(":")) {
-        const hasRleOrShorthand = /[G-Zg-z,:!]/.test(rawPayload);
-        const pureHexLen = rawPayload.replace(/[^0-9A-Fa-f]/g, "").length;
-        if (!hasRleOrShorthand && pureHexLen < totalBytes * 2) {
-          hasIncompleteGraphic = true;
-        } else {
-          const bytes = decodeZplGfAscii(rawPayload, totalBytes, bytesPerRow);
-          downloadedGraphics.set(gName, { bytes, totalBytes, bytesPerRow });
-        }
       }
+    } else if (cmd === "^ID") {
+      applyZplImageDelete(arg, downloadedGraphics);
     } else if (cmd === "^XG") {
       if (!inLabel) hasIncompleteLabel = true;
       openFieldNeedsFsOrXz = true;
@@ -1216,6 +1664,10 @@ function renderZplInternal(
       if (graphic) {
         const effectiveReverse = fieldReverse !== labelReverse;
         drawGfBitmap(ctx, graphic.bytes, curX, curY, graphic.totalBytes, graphic.bytesPerRow, effectiveReverse, isFieldTypeset, mx, my);
+      } else {
+        pushWarningUnique(
+          `Logo/grafik bulunamadı (${gName}). Geçerli barkodlar korundu ancak etiket logosuz basılabilir.`,
+        );
       }
     } else if (cmd === "^BY") {
       const parts = arg.split(",");
@@ -1462,8 +1914,9 @@ function renderZplInternal(
       if (!inLabel) hasIncompleteLabel = true;
       openFieldNeedsFsOrXz = true;
       const parts = arg.split(",");
-      const format = (parts[0] || "A").toUpperCase();
-      const totalBytes = Number(parts[2]) || 0;
+      const format = (parts[0] || "A").trim().toUpperCase() || "A";
+      const rawTotal = parts[2]?.trim() ?? "";
+      const totalBytes = rawTotal !== "" ? (Number(rawTotal) || 0) : (Number(parts[1]) || 0);
       const bytesPerRow = Number(parts[3]) || 0;
       const rawPayload = parts.slice(4).join(",").replace(/\^FS[\s\S]*$/i, "").trim();
       const effectiveReverse = fieldReverse !== labelReverse;
@@ -1544,6 +1997,22 @@ function renderZplInternal(
               } else {
                 drawMatrix2dOnCanvas(ctx, mat.pixs, mat.pixx, mat.pixy, mod, mod, barcode2dParams.orient, curX, curY, isFieldTypeset, effectiveReverse);
                 drawn2dDotBounds.push(bounds);
+                drawn2dVerifyRecords.push({
+                  kind: "matrix",
+                  pixs: mat.pixs,
+                  cols: mat.pixx,
+                  rows: mat.pixy,
+                  modW: mod,
+                  modH: mod,
+                  orient: barcode2dParams.orient,
+                  curX,
+                  curY,
+                  symW,
+                  symH,
+                  isFieldTypeset,
+                  bounds,
+                });
+                barcodePayloads.push({ kind: "2d", value: dmText });
                 rendered2dCount += 1;
               }
             }
@@ -1577,6 +2046,22 @@ function renderZplInternal(
               } else {
                 drawMatrix2dOnCanvas(ctx, mat.pixs, mat.pixx, mat.pixy, mod, mod, barcode2dParams.orient, curX, curY, isFieldTypeset, effectiveReverse);
                 drawn2dDotBounds.push(bounds);
+                drawn2dVerifyRecords.push({
+                  kind: "matrix",
+                  pixs: mat.pixs,
+                  cols: mat.pixx,
+                  rows: mat.pixy,
+                  modW: mod,
+                  modH: mod,
+                  orient: barcode2dParams.orient,
+                  curX,
+                  curY,
+                  symW,
+                  symH,
+                  isFieldTypeset,
+                  bounds,
+                });
+                barcodePayloads.push({ kind: "2d", value: qrText });
                 rendered2dCount += 1;
               }
             }
@@ -1622,6 +2107,22 @@ function renderZplInternal(
               } else {
                 drawMatrix2dOnCanvas(ctx, mat.pixs, cols, rows, modW, modH, barcode2dParams.orient, curX, curY, isFieldTypeset, effectiveReverse);
                 drawn2dDotBounds.push(bounds);
+                drawn2dVerifyRecords.push({
+                  kind: "matrix",
+                  pixs: mat.pixs,
+                  cols,
+                  rows,
+                  modW,
+                  modH,
+                  orient: barcode2dParams.orient,
+                  curX,
+                  curY,
+                  symW,
+                  symH,
+                  isFieldTypeset,
+                  bounds,
+                });
+                barcodePayloads.push({ kind: "2d", value: pdfText });
                 rendered2dCount += 1;
               }
             }
@@ -1650,6 +2151,17 @@ function renderZplInternal(
               pushErrorUnique(maxiRes.error || CLIP_ERROR_MSG);
             } else {
               drawn2dDotBounds.push(maxiRes.bounds);
+              drawn2dVerifyRecords.push({
+                kind: "maxicode",
+                orient: "N",
+                curX,
+                curY,
+                symW: maxiRes.bounds.maxX - maxiRes.bounds.minX,
+                symH: maxiRes.bounds.maxY - maxiRes.bounds.minY,
+                isFieldTypeset,
+                bounds: maxiRes.bounds,
+              });
+              barcodePayloads.push({ kind: "2d", value: decodedText });
               rendered2dCount += 1;
             }
           } catch {
@@ -1689,7 +2201,6 @@ function renderZplInternal(
           } else {
             ctx.save();
             if (barcodeOrient === "R") {
-              // Both ^FO (upper-left) and ^FT (baseline) place R-rotated bars in rawX [curX, curX + barcodeH]
               ctx.translate(curX + barcodeH, curY);
               ctx.rotate(Math.PI / 2);
               drawLinearRunsOnCanvas(ctx, runs, displayText, 0, 0, moduleW, barcodeH, barcodeShowText, barcodeTextAbove);
@@ -1711,6 +2222,16 @@ function renderZplInternal(
             }
             ctx.restore();
             drawnLinearDotBounds.push(bounds);
+            drawnLinearVerifyRecords.push({
+              runs,
+              barcodeH,
+              orient: barcodeOrient,
+              curX,
+              curY,
+              totalW: bcTotalW,
+              isFieldTypeset,
+            });
+            if (displayText.trim()) barcodePayloads.push({ kind: "linear", value: displayText });
             renderedLinearCount += 1;
           }
         }
@@ -1795,10 +2316,14 @@ function renderZplInternal(
 
   if (barcodeErrors.length > 0) {
     return {
-      ok: false,
-      dataUrl: "",
-      error: barcodeErrors.join(" "),
-      rendered2dCount,
+      result: {
+        ok: false,
+        dataUrl: "",
+        error: barcodeErrors.join(" "),
+        rendered2dCount,
+        renderedLinearCount,
+      },
+      barcodePayloads,
     };
   }
 
@@ -1850,10 +2375,14 @@ function renderZplInternal(
   );
   if (!finalized.dataUrl) {
     return {
-      ok: false,
-      dataUrl: "",
-      error: "ZPL etiketi PNG görüntüsüne dönüştürülemedi.",
-      rendered2dCount,
+      result: {
+        ok: false,
+        dataUrl: "",
+        error: "ZPL etiketi PNG görüntüsüne dönüştürülemedi.",
+        rendered2dCount,
+        renderedLinearCount,
+      },
+      barcodePayloads,
     };
   }
 
@@ -1867,11 +2396,14 @@ function renderZplInternal(
     const y1 = rb.maxY - finalized.cropY;
     if (x0 < -0.5 || y0 < -0.5 || x1 > outW + 0.5 || y1 > outH + 0.5) {
       return {
-        ok: false,
-        dataUrl: "",
-        error: CLIP_ERROR_MSG,
-        rendered2dCount,
-        renderedLinearCount,
+        result: {
+          ok: false,
+          dataUrl: "",
+          error: CLIP_ERROR_MSG,
+          rendered2dCount,
+          renderedLinearCount,
+        },
+        barcodePayloads,
       };
     }
     normalizedBounds.push({
@@ -1890,11 +2422,14 @@ function renderZplInternal(
     const y1 = rb.maxY - finalized.cropY;
     if (x0 < -0.5 || y0 < -0.5 || x1 > outW + 0.5 || y1 > outH + 0.5) {
       return {
-        ok: false,
-        dataUrl: "",
-        error: LINEAR_CLIP_ERROR_MSG,
-        rendered2dCount,
-        renderedLinearCount,
+        result: {
+          ok: false,
+          dataUrl: "",
+          error: LINEAR_CLIP_ERROR_MSG,
+          rendered2dCount,
+          renderedLinearCount,
+        },
+        barcodePayloads,
       };
     }
     normalizedLinearBounds.push({
@@ -1905,15 +2440,202 @@ function renderZplInternal(
     });
   }
 
+  // Final-image pixel-level readability verification: catches barcodes covered/obscured by later boxes/graphics/text
+  if (finalized.pixels) {
+    for (const rec of drawn2dVerifyRecords) {
+      const intact = verify2dBarcodeInFinalImage(
+        rec,
+        finalized.pixels,
+        canvas.width,
+        canvas.height,
+        scale,
+        normRot,
+        finalized.cropX,
+        finalized.cropY,
+        outW,
+        outH,
+      );
+      if (!intact) {
+        return {
+          result: {
+            ok: false,
+            dataUrl: "",
+            error: OBSCURED_2D_ERROR_MSG,
+            rendered2dCount,
+            renderedLinearCount,
+          },
+          barcodePayloads,
+        };
+      }
+    }
+    for (const rec of drawnLinearVerifyRecords) {
+      const intact = verifyLinearBarcodeInFinalImage(
+        rec,
+        finalized.pixels,
+        canvas.width,
+        canvas.height,
+        scale,
+        normRot,
+        finalized.cropX,
+        finalized.cropY,
+        outW,
+        outH,
+      );
+      if (!intact) {
+        return {
+          result: {
+            ok: false,
+            dataUrl: "",
+            error: OBSCURED_LINEAR_ERROR_MSG,
+            rendered2dCount,
+            renderedLinearCount,
+          },
+          barcodePayloads,
+        };
+      }
+    }
+  }
+
+  const distinct2dCount = countDistinctNonOverlappingRects(normalizedBounds);
+  const distinctLinearCount = countDistinctNonOverlappingRects(normalizedLinearBounds);
+
   return {
-    ok: true,
-    dataUrl: finalized.dataUrl,
-    rendered2dCount,
-    renderedLinearCount,
-    imageWidthPx: outW,
-    imageHeightPx: outH,
-    barcodes2dBounds: normalizedBounds,
-    barcodesLinearBounds: normalizedLinearBounds,
+    result: {
+      ok: true,
+      dataUrl: finalized.dataUrl,
+      ...(warnings.length > 0 ? { warnings } : {}),
+      rendered2dCount: distinct2dCount,
+      renderedLinearCount: distinctLinearCount,
+      imageWidthPx: outW,
+      imageHeightPx: outH,
+      barcodes2dBounds: normalizedBounds,
+      barcodesLinearBounds: normalizedLinearBounds,
+    },
+    barcodePayloads,
+  };
+}
+
+function renderZplInternal(
+  zplInput: string,
+  sizeStr: string | undefined,
+  rotationDeg: number,
+  z64Cache: Map<string, Uint8Array>,
+  quality: ZplPrintQualitySettings,
+  options?: ZplRenderOptions,
+): ZplRenderResult {
+  const tokens = tokenizeZplCommands(zplInput);
+  const split = splitZplLabelBlocks(tokens);
+  if (!split.ok || split.blocks.length === 0) {
+    return {
+      ok: false,
+      dataUrl: "",
+      error: INCOMPLETE_ZPL_ERROR_MSG,
+      rendered2dCount: 0,
+    };
+  }
+
+  const downloadedGraphics = new Map<string, StoredZplGraphic>();
+  const outcomes: SingleBlockRenderOutcome[] = [];
+  for (const block of split.blocks) {
+    const outcome = renderSingleZplBlock(block, downloadedGraphics, sizeStr, rotationDeg, z64Cache, quality);
+    if (!outcome.result.ok) {
+      return {
+        ...outcome.result,
+        labelCount: split.blocks.length,
+      };
+    }
+    outcomes.push(outcome);
+  }
+
+  const ids = (options?.targetIdentifiers ?? []).map((v) => v.trim().toUpperCase()).filter((v) => v.length >= 4);
+  if (options?.requireBarcodeMatch && ids.length === 0) {
+    return {
+      ok: false,
+      dataUrl: "",
+      error: UNVERIFIABLE_PACKAGE_ERROR_MSG,
+      labelCount: outcomes.length,
+      rendered2dCount: 0,
+    };
+  }
+  const requireLinear = Boolean(options?.requireLinearBarcodeMatch);
+  const outcomeMatchesId = (o: SingleBlockRenderOutcome, id: string): boolean => {
+    if (!requireLinear) return o.barcodePayloads.some(bp => barcodePayloadMatchesExactId(bp, id));
+    // On official HepsiJet 4x3.1 labels one correct code must not mask a conflicting one.
+    const linear = o.barcodePayloads.filter(bp => bp.kind === "linear");
+    return linear.length > 0 && linear.every(bp => barcodePayloadMatchesExactId(bp, id));
+  };
+
+  let selected: SingleBlockRenderOutcome | null = null;
+  if (outcomes.length === 1) {
+    const single = outcomes[0] ?? null;
+    if (single && options?.requireBarcodeMatch) {
+      const matched = ids.some((id) => outcomeMatchesId(single, id));
+      if (!matched) {
+        return {
+          ok: false,
+          dataUrl: "",
+          error: requireLinear ? MISMATCH_LINEAR_BARCODE_ERROR_MSG : MISMATCH_SINGLE_LABEL_ERROR_MSG,
+          labelCount: 1,
+          rendered2dCount: 0,
+        };
+      }
+    }
+    selected = single;
+  } else {
+    if (ids.length > 0 || options?.rejectAmbiguousMultiLabel) {
+      const matched = outcomes.filter(o => ids.some(id => outcomeMatchesId(o, id)));
+      const hadAmbiguous = matched.length > 1;
+      if (matched.length === 1) selected = matched[0] ?? null;
+      if (!selected) {
+        return {
+          ok: false,
+          dataUrl: "",
+          error: hadAmbiguous || ids.length === 0
+            ? AMBIGUOUS_MULTI_LABEL_ERROR_MSG
+            : (requireLinear ? MISMATCH_LINEAR_BARCODE_ERROR_MSG : MISMATCH_MULTI_LABEL_ERROR_MSG),
+          labelCount: outcomes.length,
+          rendered2dCount: 0,
+        };
+      }
+    } else {
+      selected = outcomes[0] ?? null;
+    }
+  }
+
+  if (!selected) {
+    return {
+      ok: false,
+      dataUrl: "",
+      error: INCOMPLETE_ZPL_ERROR_MSG,
+      rendered2dCount: 0,
+    };
+  }
+
+  const res = selected.result;
+  if (options?.min2dBarcodes && res.rendered2dCount < options.min2dBarcodes) {
+    return {
+      ok: false,
+      dataUrl: "",
+      error: `Resmi kargo etiketinde en az ${options.min2dBarcodes} okunabilir kare barkod bulunması gerekirken ${res.rendered2dCount} adet doğrulandı; yazdırma durduruldu.`,
+      labelCount: outcomes.length,
+      rendered2dCount: res.rendered2dCount,
+      renderedLinearCount: res.renderedLinearCount ?? 0,
+    };
+  }
+  if (options?.minLinearBarcodes && (res.renderedLinearCount ?? 0) < options.minLinearBarcodes) {
+    return {
+      ok: false,
+      dataUrl: "",
+      error: `Resmi kargo etiketinde en az ${options.minLinearBarcodes} okunabilir çizgili barkod bulunması gerekirken ${res.renderedLinearCount ?? 0} adet doğrulandı; yazdırma durduruldu.`,
+      labelCount: outcomes.length,
+      rendered2dCount: res.rendered2dCount,
+      renderedLinearCount: res.renderedLinearCount ?? 0,
+    };
+  }
+
+  return {
+    ...res,
+    labelCount: outcomes.length,
   };
 }
 
@@ -1928,15 +2650,23 @@ function finalizeThermalCanvas(
   monochrome1Bit: boolean,
   darknessThreshold: number,
   autoCrop: boolean,
-): { readonly dataUrl: string; readonly width: number; readonly height: number; readonly cropX: number; readonly cropY: number } {
+): {
+  readonly dataUrl: string;
+  readonly width: number;
+  readonly height: number;
+  readonly cropX: number;
+  readonly cropY: number;
+  readonly pixels: Uint8ClampedArray | null;
+} {
   const w = source.width;
   const h = source.height;
-  if (!monochrome1Bit && !autoCrop) {
-    return { dataUrl: source.toDataURL("image/png"), width: w, height: h, cropX: 0, cropY: 0 };
-  }
   const ctx = source.getContext("2d", { willReadFrequently: true });
   if (!ctx || w <= 0 || h <= 0) {
-    return { dataUrl: source.toDataURL("image/png"), width: w, height: h, cropX: 0, cropY: 0 };
+    return { dataUrl: source.toDataURL("image/png"), width: w, height: h, cropX: 0, cropY: 0, pixels: null };
+  }
+  if (!monochrome1Bit && !autoCrop) {
+    const rawData = ctx.getImageData(0, 0, w, h).data;
+    return { dataUrl: source.toDataURL("image/png"), width: w, height: h, cropX: 0, cropY: 0, pixels: rawData };
   }
 
   const imgData = ctx.getImageData(0, 0, w, h);
@@ -1976,7 +2706,7 @@ function finalizeThermalCanvas(
   }
 
   if (!autoCrop || maxX < minX || maxY < minY) {
-    return { dataUrl: source.toDataURL("image/png"), width: w, height: h, cropX: 0, cropY: 0 };
+    return { dataUrl: source.toDataURL("image/png"), width: w, height: h, cropX: 0, cropY: 0, pixels: data };
   }
 
   const cropX = Math.max(0, minX - quietPadPx);
@@ -1987,26 +2717,32 @@ function finalizeThermalCanvas(
   const cropH = cropBottom - cropY;
 
   if (cropW < 100 || cropH < 100 || (cropW >= w - quietPadPx && cropH >= h - quietPadPx)) {
-    return { dataUrl: source.toDataURL("image/png"), width: w, height: h, cropX: 0, cropY: 0 };
+    return { dataUrl: source.toDataURL("image/png"), width: w, height: h, cropX: 0, cropY: 0, pixels: data };
   }
 
   const outCanvas = document.createElement("canvas");
   outCanvas.width = cropW;
   outCanvas.height = cropH;
-  const octx = outCanvas.getContext("2d");
+  const octx = outCanvas.getContext("2d", { willReadFrequently: true });
   if (!octx) {
-    return { dataUrl: source.toDataURL("image/png"), width: w, height: h, cropX: 0, cropY: 0 };
+    return { dataUrl: source.toDataURL("image/png"), width: w, height: h, cropX: 0, cropY: 0, pixels: data };
   }
   octx.imageSmoothingEnabled = false;
   octx.fillStyle = "#ffffff";
   octx.fillRect(0, 0, cropW, cropH);
   octx.drawImage(source, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
-  return { dataUrl: outCanvas.toDataURL("image/png"), width: cropW, height: cropH, cropX, cropY };
+  const croppedPixels = octx.getImageData(0, 0, cropW, cropH).data;
+  return { dataUrl: outCanvas.toDataURL("image/png"), width: cropW, height: cropH, cropX, cropY, pixels: croppedPixels };
 }
 
-export function renderZplToDataUrl(zplInput: string, sizeStr?: string, rotationDeg = 0): string {
+export function renderZplToDataUrl(
+  zplInput: string,
+  sizeStr?: string,
+  rotationDeg = 0,
+  options?: ZplRenderOptions,
+): string {
   const quality = loadPrinterPreferences().zplQuality;
-  const res = renderZplInternal(zplInput, sizeStr, rotationDeg, new Map(), quality);
+  const res = renderZplInternal(zplInput, sizeStr, rotationDeg, new Map(), quality, options);
   return res.ok ? res.dataUrl : "";
 }
 
@@ -2020,10 +2756,14 @@ export async function renderZplToResultAsync(
   zplInput: string,
   sizeStr?: string,
   rotationDeg = 0,
+  options?: ZplRenderOptions,
 ): Promise<ZplRenderResult> {
   const quality = loadPrinterPreferences().zplQuality;
   const qKey = `${quality.autoCrop ? 1 : 0}:${quality.quietZoneDots}:${quality.monochrome1Bit ? 1 : 0}:${quality.darknessThreshold}:${quality.fontScalePct}:${quality.fontWidthPct}:${quality.boldText ? 1 : 0}:${quality.renderScale}`;
-  const cacheKey = `${qKey}|${sizeStr || ""}|${rotationDeg}|${zplInput}`;
+  const optKey = options
+    ? `${options.min2dBarcodes ?? ""}:${options.minLinearBarcodes ?? ""}:${options.requireBarcodeMatch ? 1 : 0}:${options.requireLinearBarcodeMatch ? 1 : 0}:${options.rejectAmbiguousMultiLabel ? 1 : 0}:${JSON.stringify(options.targetIdentifiers ?? [])}`
+    : "";
+  const cacheKey = `${qKey}|${optKey}|${sizeStr || ""}|${rotationDeg}|${zplInput}`;
   const cached = localZplPngCache.get(cacheKey);
   if (cached) {
     return cached;
@@ -2047,7 +2787,7 @@ export async function renderZplToResultAsync(
       }
     }),
   );
-  const result = renderZplInternal(zplInput, sizeStr, rotationDeg, z64Cache, quality);
+  const result = renderZplInternal(zplInput, sizeStr, rotationDeg, z64Cache, quality, options);
   if (result.ok && result.dataUrl) {
     if (localZplPngCache.size >= 80) {
       const firstKey = localZplPngCache.keys().next().value;
@@ -2062,8 +2802,9 @@ export async function renderZplToDataUrlAsync(
   zplInput: string,
   sizeStr?: string,
   rotationDeg = 0,
+  options?: ZplRenderOptions,
 ): Promise<string> {
-  const result = await renderZplToResultAsync(zplInput, sizeStr, rotationDeg);
+  const result = await renderZplToResultAsync(zplInput, sizeStr, rotationDeg, options);
   if (!result.ok) {
     throw new Error(result.error || "ZPL barkod etiketi çizilemedi.");
   }

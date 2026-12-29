@@ -45,6 +45,12 @@ import type {
   OrdersReportResponse,
   PicklistResponse,
   SaveOrderChannelConnectionInput,
+  CreateHrEmployeeInput,
+  HrEmployeeListItem,
+  HrEmployeeListResponse,
+  HrEmployeeRevealResponse,
+  HrRevealScope,
+  UpdateHrEmployeeInput,
 } from "@omni-commerce/shared-contracts";
 import type { ChannelConnectionSummary, ManagedUser } from "../types/ui";
 
@@ -1404,6 +1410,84 @@ export async function apiOrdersDeleteCancellation(
     token,
     "/api/v1/orders/cancellations/delete",
     { method: "POST", body: JSON.stringify(payload) },
+    15000,
+  );
+}
+
+// ---------- HR HUB API (İnsan Kaynakları) ----------
+
+export async function apiHrListEmployees(
+  gatewayUrl: string,
+  token: string,
+  filters?: { readonly status?: "all" | "active" | "terminated"; readonly search?: string },
+): Promise<ApiCallResult<HrEmployeeListResponse>> {
+  const params = new URLSearchParams();
+  if (filters?.status && filters.status !== "all") params.set("status", filters.status);
+  if (filters?.search) params.set("search", filters.search);
+  const qs = params.toString();
+  return requestGateway<HrEmployeeListResponse>(
+    gatewayUrl,
+    token,
+    `/api/v1/hr/employees${qs ? `?${qs}` : ""}`,
+    { method: "GET" },
+    15000,
+  );
+}
+
+export async function apiHrCreateEmployee(
+  gatewayUrl: string,
+  token: string,
+  payload: CreateHrEmployeeInput,
+): Promise<ApiCallResult<HrEmployeeListItem>> {
+  return requestGateway<HrEmployeeListItem>(
+    gatewayUrl,
+    token,
+    "/api/v1/hr/employees",
+    { method: "POST", body: JSON.stringify(payload) },
+    15000,
+  );
+}
+
+export async function apiHrUpdateEmployee(
+  gatewayUrl: string,
+  token: string,
+  employeeId: string,
+  payload: UpdateHrEmployeeInput,
+): Promise<ApiCallResult<HrEmployeeListItem>> {
+  return requestGateway<HrEmployeeListItem>(
+    gatewayUrl,
+    token,
+    `/api/v1/hr/employees/${encodeURIComponent(employeeId)}`,
+    { method: "PATCH", body: JSON.stringify(payload) },
+    15000,
+  );
+}
+
+export async function apiHrDeleteEmployee(
+  gatewayUrl: string,
+  token: string,
+  employeeId: string,
+): Promise<ApiCallResult<{ readonly id: string; readonly deleted: boolean }>> {
+  return requestGateway<{ readonly id: string; readonly deleted: boolean }>(
+    gatewayUrl,
+    token,
+    `/api/v1/hr/employees/${encodeURIComponent(employeeId)}`,
+    { method: "DELETE" },
+    15000,
+  );
+}
+
+export async function apiHrRevealEmployee(
+  gatewayUrl: string,
+  token: string,
+  employeeId: string,
+  scope: HrRevealScope = "salary",
+): Promise<ApiCallResult<HrEmployeeRevealResponse>> {
+  return requestGateway<HrEmployeeRevealResponse>(
+    gatewayUrl,
+    token,
+    `/api/v1/hr/employees/${encodeURIComponent(employeeId)}/reveal?scope=${encodeURIComponent(scope)}`,
+    { method: "GET" },
     15000,
   );
 }

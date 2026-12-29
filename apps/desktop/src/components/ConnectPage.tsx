@@ -1281,10 +1281,17 @@ export function ConnectPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin
       return;
     }
 
+    const seenLocations = new Set<string>();
     const locations = locationsText
       .split(",")
       .map((s) => s.trim())
-      .filter(Boolean);
+      .filter((s) => {
+        if (!s) return false;
+        const key = s.toUpperCase();
+        if (seenLocations.has(key)) return false;
+        seenLocations.add(key);
+        return true;
+      });
 
     setSaving(true);
     try {

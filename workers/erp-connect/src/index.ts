@@ -368,9 +368,20 @@ app.post("/internal/connections", async (c) => {
 
   const encrypted = await encryptAesGcm(JSON.stringify(secretsPayload), c.env.ENCRYPTION_KEY);
 
+  const seenLocs = new Set<string>();
+  const normalizedLocations = input.locations
+    .map((l) => l.trim())
+    .filter((l) => {
+      if (!l) return false;
+      const key = l.toUpperCase();
+      if (seenLocs.has(key)) return false;
+      seenLocs.add(key);
+      return true;
+    });
+
   const config: StoredConnectionConfig = {
     soapNamespace: input.soapNamespace.trim(),
-    locations: input.locations.map((l) => l.trim()).filter(Boolean),
+    locations: normalizedLocations,
     stockOperation: input.stockOperation.trim(),
     catalogOperation: input.catalogOperation.trim(),
     priceFieldMapping: input.priceFieldMapping,

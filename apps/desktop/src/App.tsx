@@ -15,6 +15,7 @@ import { ProductsPage } from "./components/ProductsPage";
 import { SettingsPage } from "./components/SettingsPage";
 import { UsersPage } from "./components/UsersPage";
 import { PlatformTenantsPage } from "./components/PlatformTenantsPage";
+import { HrPage } from "./components/HrPage";
 import { LoginView } from "./components/LoginView";
 import { IconLogOut, IconMoon, IconPlus, IconSun } from "./components/Icons";
 import {
@@ -112,6 +113,7 @@ const SECTION_META: Record<NavSection, { readonly title: string; readonly subtit
   products: { title: "Ürün & Stok", subtitle: "Kuruş hassasiyetli fiyat ve merkezi stok kontrolü" },
   warehouse: { title: "Depo Yönetimi", subtitle: "Merkezi SKU, raf, mal kabul ve stok hareketleri" },
   accounting: { title: "Muhasebe & e-Fatura", subtitle: "Otomatik fatura kesimi ve ERP cari senkronizasyonu" },
+  hr: { title: "İnsan Kaynakları", subtitle: "Personel kaydı, özlük ve ücret yönetimi (KVKK korumalı)" },
   users: { title: "Kullanıcılar & Departman Yetkileri", subtitle: "Yalnızca tam yetkili yönetici kullanıcı ekleyebilir" },
   platform_tenants: { title: "Firmalar & Lisans Yönetimi", subtitle: "Platform yöneticisi — yeni firma açma, paket, modül ve kullanıcı limiti" },
   settings: { title: "Ayarlar & Güncelleme", subtitle: "Gateway, çoklu firma profilleri ve GitHub Releases" },
@@ -223,6 +225,7 @@ export function App() {
           "products",
           "warehouse",
           "accounting",
+          "hr",
           "users",
           "settings",
         ],
@@ -1123,6 +1126,12 @@ export function App() {
                 </span>
               </div>
             </section>
+          )}
+          {effectiveSection === "hr" && (
+            <HrPage
+              gatewayUrl={gatewayUrl}
+              sessionToken={sessionToken}
+            />
           )}
           {effectiveSection === "users" && currentUser.role === "super_admin" && (
             <UsersPage
