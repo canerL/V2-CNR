@@ -33,6 +33,10 @@ service = "omni-commerce-orders-hub"
 binding = "HR_HUB"
 service = "omni-commerce-hr-hub"
 
+[[services]]
+binding = "WAREHOUSE_HUB"
+service = "omni-commerce-warehouse-hub"
+
 # [[services]]
 # binding = "CHANNEL_TSOFT"
 # service = "omni-commerce-channel-tsoft"

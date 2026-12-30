@@ -17,6 +17,23 @@ export async function unsealSecret(blob: string, encryptionKey: string): Promise
   return decryptAesGcm(ct, iv, encryptionKey);
 }
 
+export const ENCRYPTED_LABEL_PREFIX = "enc:v1:";
+
+export async function sealLabelPayload(payload: string, encryptionKey: string): Promise<string> {
+  return `${ENCRYPTED_LABEL_PREFIX}${await sealSecret(payload, encryptionKey)}`;
+}
+
+export async function unsealLabelPayload(stored: string, encryptionKey: string): Promise<string | null> {
+  if (!stored) return null;
+  if (!stored.startsWith(ENCRYPTED_LABEL_PREFIX)) return stored;
+  try {
+    const plain = await unsealSecret(stored.slice(ENCRYPTED_LABEL_PREFIX.length), encryptionKey);
+    return plain || null;
+  } catch {
+    return null;
+  }
+}
+
 export function maskSecretValue(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "****";

@@ -1,6 +1,11 @@
 import {
-  tsoftRestLogin,
-  tsoftRestPost,
+  createTsoftRestTokenContext,
+  getTsoftRestToken,
+  type TsoftRestTokenContext,
+  type TsoftRestTokenEntry,
+} from "@omni-commerce/core-security";
+import {
+  tsoftRestPostWithAuth,
   type AdapterOrderRecord,
   type ResolvedChannelConfig,
 } from "./adapters.js";
@@ -167,19 +172,15 @@ async function runWithConcurrency<T>(
 }
 
 async function tsoftPostWithRefresh(
+  tokenCtx: TsoftRestTokenContext,
   baseUrl: string,
   username: string,
   password: string,
-  tokenRef: { token: string },
+  tokenState: { entry: TsoftRestTokenEntry },
   path: string,
   params: Record<string, string>,
 ): Promise<{ ok: boolean; data: unknown[]; message: string; status: number }> {
-  let res = await tsoftRestPost(baseUrl, path, tokenRef.token, params);
-  if (!res.ok && (res.status === 401 || res.message.toLowerCase().includes("token") || res.message.includes("AUI"))) {
-    tokenRef.token = await tsoftRestLogin(baseUrl, username, password, true);
-    res = await tsoftRestPost(baseUrl, path, tokenRef.token, params);
-  }
-  return res;
+  return tsoftRestPostWithAuth(tokenCtx, baseUrl, username, password, path, params, tokenState);
 }
 
 async function tsoftV3GetJson(session: TsoftV3Session, pathAndQuery: string): Promise<Record<string, unknown>> {
@@ -741,7 +742,10 @@ export async function enrichPicklistOrders(
 
     if (baseUrl && username && password) {
       try {
-        const tokenRef = { token: await tsoftRestLogin(baseUrl, username, password) };
+        const tokenCtx = createTsoftRestTokenContext({ db, tenantId, encryptionKey });
+        const tokenState = {
+          entry: await getTsoftRestToken(tokenCtx, { storeDomain: baseUrl, username, password }),
+        };
 
         const barcodesNeedingProduct = Array.from(barcodeSet).filter((bc) => {
           const cur = metaByKey.get(bc);
@@ -805,10 +809,11 @@ export async function enrichPicklistOrders(
 
         for (const chunk of chunkArray(barcodesNeedingProduct, 40)) {
           const res = await tsoftPostWithRefresh(
+            tokenCtx,
             baseUrl,
             username,
             password,
-            tokenRef,
+            tokenState,
             "product/getProductByBarcode",
             { Barcodes: chunk.join("|") },
           ).catch(() => null);
@@ -827,10 +832,11 @@ export async function enrichPicklistOrders(
         if (stillMissingBarcodes.length > 0) {
           for (const chunk of chunkArray(stillMissingBarcodes, 40)) {
             const res = await tsoftPostWithRefresh(
+              tokenCtx,
               baseUrl,
               username,
               password,
-              tokenRef,
+              tokenState,
               "subProduct/getSubProducts",
               { Barcodes: chunk.join("|"), limit: "200" },
             ).catch(() => null);
@@ -876,10 +882,11 @@ export async function enrichPicklistOrders(
 
         for (const chunk of chunkArray(Array.from(codesToFetchByCode), 40)) {
           const res = await tsoftPostWithRefresh(
+            tokenCtx,
             baseUrl,
             username,
             password,
-            tokenRef,
+            tokenState,
             "product/getProductByCode",
             { ProductCodes: chunk.join("|") },
           ).catch(() => null);
@@ -1060,8 +1067,10 @@ function parsePositiveDesi(raw: unknown): number {
 export async function enrichTsoftOrdersDesi(
   db: D1Database,
   tenantId: string,
+  encryptionKey: string,
   channels: readonly ResolvedChannelConfig[],
   orders: readonly AdapterOrderRecord[],
+  tokenCtx?: TsoftRestTokenContext,
 ): Promise<AdapterOrderRecord[]> {
   const tsoftOrders = orders.filter((o) => o.channelProvider === "tsoft_rest" && o.items.length > 0);
   if (tsoftOrders.length === 0) return [...orders];
@@ -1171,14 +1180,18 @@ export async function enrichTsoftOrdersDesi(
 
       if (baseUrl && username && password) {
         try {
-          const tokenRef = { token: await tsoftRestLogin(baseUrl, username, password) };
+          const activeTokenCtx = tokenCtx ?? createTsoftRestTokenContext({ db, tenantId, encryptionKey });
+          const tokenState = {
+            entry: await getTsoftRestToken(activeTokenCtx, { storeDomain: baseUrl, username, password }),
+          };
 
           for (const chunk of chunkArray(missingCodes, 40)) {
             const res = await tsoftPostWithRefresh(
+              activeTokenCtx,
               baseUrl,
               username,
               password,
-              tokenRef,
+              tokenState,
               "product/getProductByCode",
               { ProductCodes: chunk.join("|") },
             ).catch(() => null);
@@ -1197,10 +1210,11 @@ export async function enrichTsoftOrdersDesi(
 
           for (const chunk of chunkArray(missingBarcodes, 40)) {
             const res = await tsoftPostWithRefresh(
+              activeTokenCtx,
               baseUrl,
               username,
               password,
-              tokenRef,
+              tokenState,
               "product/getProductByBarcode",
               { Barcodes: chunk.join("|") },
             ).catch(() => null);

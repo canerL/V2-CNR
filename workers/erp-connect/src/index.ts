@@ -18,7 +18,7 @@ import {
   type MarketplaceToggleActiveResponse,
   type VariantLastMovementInfo,
 } from "@omni-commerce/shared-contracts";
-import { createMaskedLogger, decryptAesGcm, encryptAesGcm } from "@omni-commerce/core-security";
+import { createMaskedLogger, createTsoftRestTokenContext, decryptAesGcm, encryptAesGcm } from "@omni-commerce/core-security";
 import {
   discoverWsdlSchema,
   fetchKorgunLastMovementsByProduct,
@@ -1211,7 +1211,13 @@ app.post("/internal/models/last-movements", async (c) => {
           restV1Password?: string;
         };
         if (creds.restV1Username && creds.restV1Password) {
+          const v1TokenCtx = createTsoftRestTokenContext({
+            db: c.env.DB,
+            tenantId,
+            encryptionKey: c.env.ENCRYPTION_KEY,
+          });
           const sfMoves = await tsoftV1FetchSubProductMovements(
+            v1TokenCtx,
             sfRow.store_domain,
             creds.restV1Username,
             creds.restV1Password,
@@ -1334,7 +1340,7 @@ app.get("/internal/catalog/model", async (c) => {
       desi: row.desi,
       isPublished: row.is_published === 1,
       dealerActive: row.dealer_active === 1,
-      dealerGroupCode: row.dealer_group_code,
+      dealerGroupCode: /^\d+$/.test((row.dealer_group_code ?? "").trim()) ? row.dealer_group_code.trim() : "",
       dealerPriceMinor: row.dealer_price_minor,
       images: JSON.parse(row.images_json || "[]") as CatalogImageItem[],
       categoryIds: JSON.parse(row.category_ids_json || "[]") as string[],
@@ -1484,7 +1490,7 @@ app.put("/internal/catalog/model", async (c) => {
       d.desi,
       d.isPublished ? 1 : 0,
       d.dealerActive ? 1 : 0,
-      d.dealerGroupCode.trim() || "T9",
+      d.dealerGroupCode.trim(),
       d.dealerPriceMinor,
       JSON.stringify(d.images),
       JSON.stringify(d.categoryIds),

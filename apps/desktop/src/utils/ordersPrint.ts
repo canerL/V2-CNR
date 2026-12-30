@@ -81,6 +81,13 @@ function openPrintWindow(html: string, title: string): void {
   }, 1500);
 }
 
+export function isDhlOfficialLabelBlocked(
+  label: Pick<CargoLabelResponse, "official" | "format" | "cargo"> | null | undefined,
+): boolean {
+  if (!label || label.official || label.format !== "fallback") return false;
+  return /\b(dhl|mng)\b/i.test(label.cargo || "");
+}
+
 export async function printCargoLabel100x150(
   label: CargoLabelResponse,
 ): Promise<{
@@ -90,6 +97,14 @@ export async function printCargoLabel100x150(
   readonly error?: string;
   readonly warnings?: readonly string[];
 }> {
+  if (isDhlOfficialLabelBlocked(label)) {
+    return {
+      ok: false,
+      error:
+        label.note ||
+        "Resmi DHL etiketi alınamadığı için basit Code128 referans etiketi resmi barkod gibi yazdırılamaz.",
+    };
+  }
   let { offsetXMm, offsetYMm, scalePct } = label.margin;
   let bodyMarkup = "";
   let renderWarnings: readonly string[] | undefined;

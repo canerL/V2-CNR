@@ -92,7 +92,7 @@ Aşağıdaki iş kuralları kalıcı otomatik testlerle korunur:
 - Renk ve beden eşleştirmeleri, renk kodu boş olan ürünler, yarım bedenler (`37½`, `37.5` vb.)
 - Barkod ve web servis kodları, uzun ürün kodları (30 karakter sınırı + `-COLOR` / `-SIZE` sonek koruması)
 - Aynı bedenin iki defa eklenmesinin engellenmesi, aynı barkodun yanlış ürünle eşleşmesinin engellenmesi
-- Yeni ürünlerin yalnızca `835` (Mağaza Ürünler) kategorisine açılması, pasif taslak ürün oluşturma, mevcut ürüne eksik beden ekleme
+- Yeni ürünlerin yalnızca mağaza ayarında seçilen kategoriye açılması, seçim yoksa açılmaması, pasif taslak ürün oluşturma, mevcut ürüne eksik beden ekleme
 - Tekil ve toplu varyant onarımı, sağlıklı ürünlere dokunulmaması, ürün görselleri ve kategorilerinin korunması, geri alma (rollback) ve drift koruması
 - Mağazalar arası veri izolasyonu (`storefront_product_links`), kuyruk kilidi ve yeniden deneme mekanizması, manuel ve otomatik işlemlerin çakışması (`tsoft_variant_add_locks`)
 - Başarısız aktarımın başarılı gösterilmemesi, ana ürün stok toplamının doğruluğu, önceden doğrulanmış stok/fiyat bilgilerinin korunması ve gecikmeli API yanıtlarında yeni değişikliklerin kaybolmaması

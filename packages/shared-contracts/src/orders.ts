@@ -262,6 +262,8 @@ export interface CargoLabelFallbackData {
 }
 
 export interface CargoLabelResponse {
+  /** Opaque version for checking an open DHL preview immediately before printing. */
+  readonly labelVersion?: string;
   /** DHL/MNG carrier identities for this package, separate from shipment tracking. */
   readonly dhlReference?: string;
   readonly dhlPieceBarcode?: string;
@@ -312,6 +314,12 @@ export interface BayiPicklistGroup {
   readonly items: readonly PicklistItemRow[];
 }
 
+export interface PicklistIncompletePackage {
+  readonly packageKey: string;
+  readonly orderCode: string;
+  readonly channelLabel: string;
+}
+
 export interface PicklistResponse {
   readonly scope: "normal" | "bayi";
   readonly generatedAt: string;
@@ -321,6 +329,11 @@ export interface PicklistResponse {
   readonly packageKeys?: readonly string[] | undefined;
   readonly sections: readonly PicklistSection[];
   readonly bayiGroups: readonly BayiPicklistGroup[];
+  readonly incompletePackages?: readonly PicklistIncompletePackage[] | undefined;
+  readonly totalCount?: number | undefined;
+  readonly remainingCount?: number | undefined;
+  readonly nextCursor?: string | null | undefined;
+  readonly warnings?: readonly string[] | undefined;
 }
 
 export interface CargoQueryStep {

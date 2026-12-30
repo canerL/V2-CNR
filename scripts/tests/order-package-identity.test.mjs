@@ -1636,4 +1636,1027 @@ await SUITE.test("29. N11 otomatik onay ayari yoksa veya gecersizse varsayilan k
   }
 });
 
+await SUITE.test("30. Hepsiburada + DHL eCommerce resmi ZPL etiketi, salt-okunur kontrol, onbellek/tik ve HepsiJet korunumu", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    mod.ordersCache.invalidateOrdersCaches();
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, {
+      id: "hb-dhl-shop",
+      tenantId: tenant,
+      provider: "hepsiburada",
+      label: "HB DHL Shop",
+      credentials: { merchantId: "hb-merch-1", username: "u", password: "p", userAgent: "test-agent" },
+    });
+    await seedChannel(d1, {
+      id: "dhl-carrier-hb",
+      tenantId: tenant,
+      provider: "dhl_mng",
+      label: "DHL eCommerce",
+      credentials: { clientId: "test", clientSecret: "test", customerNumber: "0001", password: "test" },
+    });
+
+    const hbPackages = [
+      {
+        ...makeHepsiburadaRawPackage({
+          packageNumber: "55660001",
+          orderNumber: "4800000001",
+          barcode: "6270000001111",
+        }),
+        cargoCompany: "DHL eCommerce",
+      },
+      {
+        ...makeHepsiburadaRawPackage({
+          packageNumber: "55660002",
+          orderNumber: "4800000002",
+          barcode: "6270000002222",
+        }),
+        cargoCompany: "MNG Kargo",
+      },
+      {
+        ...makeHepsiburadaRawPackage({
+          packageNumber: "",
+          orderNumber: "4800000003",
+          barcode: "",
+        }),
+        id: "4800000003",
+        cargoCompany: "DHL eCommerce",
+      },
+      {
+        ...makeHepsiburadaRawPackage({
+          packageNumber: "55660004",
+          orderNumber: "4800000004",
+          barcode: "HJ4800000004",
+        }),
+        cargoCompany: "HepsiJet",
+      },
+    ];
+
+    const dhlCalls = [];
+    const createOrderBodies = [];
+    let hbMutualLabelCalls = [];
+
+    const tinyPngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    await withOfflineFetch(async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname.includes("/packages/merchantid/") && url.pathname.endsWith("/labels")) {
+        hbMutualLabelCalls.push(`${url.pathname}${url.search}`);
+        if (url.pathname.includes("/packagenumber/55660004/")) {
+          return new Response(Buffer.from(tinyPngB64, "base64"), {
+            status: 200,
+            headers: { "content-type": "image/png" },
+          });
+        }
+        return Response.json({ message: "Cargo company does not provide mutual barcodes." }, { status: 400 });
+      }
+      if (url.pathname.includes("/packages/merchantid/") && !url.pathname.endsWith("/labels")) {
+        if (url.pathname.endsWith("/delivered") || url.pathname.endsWith("/shipped")) {
+          return Response.json([]);
+        }
+        return Response.json(hbPackages);
+      }
+      if (url.pathname.endsWith("/token")) return Response.json({ jwt: "offline" });
+      if (url.pathname.includes("/standardqueryapi/getorder/")) {
+        const ref = url.pathname.split("/").pop();
+        dhlCalls.push(`getorder:${ref}`);
+        if (ref === "6270000001111") {
+          return Response.json({
+            order: {
+              referenceId: "6270000001111",
+              isTransformedToShipment: 0,
+            },
+          });
+        }
+        if (ref === "6270000002222") {
+          return Response.json({
+            order: {
+              referenceId: "6270000002222",
+              isTransformedToShipment: 1,
+              shipmentId: "99002222",
+            },
+          });
+        }
+        return Response.json({}, { status: 404 });
+      }
+      if (url.pathname.includes("/standardqueryapi/getshipment/")) {
+        const ref = url.pathname.split("/").pop();
+        dhlCalls.push(`getshipment:${ref}`);
+        return Response.json({}, { status: 404 });
+      }
+      if (url.pathname.includes("/standardcmdapi/createOrder")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        dhlCalls.push(`createOrder:${body?.order?.referenceId || ""}`);
+        createOrderBodies.push(body);
+        return Response.json({});
+      }
+      if (url.pathname.includes("/barcodecmdapi/createbarcode")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        dhlCalls.push(`createbarcode:${body?.referenceId || ""}`);
+        return Response.json({
+          referenceId: body?.referenceId || "6270000001111",
+          shipmentId: "SHP-HB-1111",
+          barcodes: [{ pieceNumber: 1, value: "^XA^FO30,80^BCN,80^FDHBPIECE1111^FS^XZ", barcode: "HBPIECE1111" }],
+        });
+      }
+      return Response.json({}, { status: 404 });
+    }, async () => {
+      // (1) Hepsiburada + DHL eCommerce -> skips HB mutual API, checks read-only first, fetches official DHL ZPL
+      const r1 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4800000001")}&channelId=hb-dhl-shop&shipmentPackageId=55660001`,
+      });
+      assert.equal(r1.status, 200);
+      assert.equal(r1.json.data.official, true, "HB+DHL resmi ZPL donmeli");
+      assert.equal(r1.json.data.format, "zpl");
+      assert.equal(r1.json.data.dhlReference, "6270000001111");
+      assert.equal(r1.json.data.dhlPieceBarcode, "HBPIECE1111");
+      assert.equal(r1.json.data.trackingNumber, "SHP-HB-1111");
+      assert.equal(String(r1.json.data.zpl || "").includes("HBPIECE1111"), true);
+      assert.equal(hbMutualLabelCalls.length, 0, "HB+DHL icin Hepsiburada ortak barkod API'si cagrilmamali");
+      assert.deepEqual(
+        dhlCalls,
+        [
+          "getorder:6270000001111",
+          "createbarcode:6270000001111",
+        ],
+        "Dogrulanmis mevcut DHL siparisinde mukerrer createOrder cagrilmadan createbarcode calismali"
+      );
+      assert.equal(createOrderBodies.length, 0, "Dogrulanmamis pazaryeri koduyla yeni createOrder acilmamali");
+
+      // (1b) Cache hit on 2nd request (0 extra DHL calls) + green print tick preserved
+      const callCountAfterFirst = dhlCalls.length;
+      const r1Cached = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?packageKey=${encodeURIComponent(r1.json.data.packageKey)}`,
+      });
+      assert.equal(r1Cached.status, 200);
+      assert.equal(r1Cached.json.data.official, true);
+      assert.equal(r1Cached.json.data.dhlPieceBarcode, "HBPIECE1111");
+      assert.equal(dhlCalls.length, callCountAfterFirst, "Ikinci istekte onbellekten donmeli, ek DHL cagrisi olmamali");
+
+      const markPrinted = await callOrdersHub(d1, {
+        method: "POST",
+        pathAndQuery: "/internal/cargo-label/mark-printed",
+        body: {
+          orderCode: "HB-4800000001",
+          packageKey: r1.json.data.packageKey,
+          channelId: "hb-dhl-shop",
+          rawOrderCode: "4800000001",
+          shipmentPackageId: "55660001",
+          trackingNumber: r1.json.data.trackingNumber,
+        },
+      });
+      assert.equal(markPrinted.status, 200);
+      const reportAfterPrint = await callOrdersHub(d1, { pathAndQuery: "/internal/report?tab=pending" });
+      const printedRow = (reportAfterPrint.json?.data?.rows || []).find(
+        (o) => o.packageKey === r1.json.data.packageKey
+      );
+      assert.ok(printedRow, "Yazdirilan HB+DHL paketi raporda bulunmali");
+      assert.equal(printedRow.labelPrinted, true, "Yesil yazdirma tiki (labelPrinted) korunmali");
+
+      // (2) Hepsiburada + MNG already transformed to shipment -> NO duplicate createOrder/createbarcode, clear note
+      const callsBeforeExisting = dhlCalls.length;
+      const r2 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4800000002")}&channelId=hb-dhl-shop&shipmentPackageId=55660002`,
+      });
+      assert.equal(r2.status, 200);
+      assert.equal(r2.json.data.official, false, "Mevcut gonderi varken mukerrer etiket olusturulmamali");
+      assert.equal(String(r2.json.data.note || "").includes("99002222"), true, "Aciklayici not mevcut gonderi numarasini icermeli");
+      assert.deepEqual(
+        dhlCalls.slice(callsBeforeExisting),
+        ["getorder:6270000002222"],
+        "Mevcut gonderi bulundugunda createOrder/createbarcode cagrilmamali"
+      );
+
+      // (3) Hepsiburada + DHL without verified package barcode/packageNumber -> NO createOrder, clear note
+      const callsBeforeMissingRef = dhlCalls.length;
+      const r3 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4800000003")}&channelId=hb-dhl-shop&shipmentPackageId=4800000003`,
+      });
+      assert.equal(r3.status, 200);
+      assert.equal(r3.json.data.official, false, "Dogrulanmis paket referansi yoksa DHL gonderisi olusturulmamali");
+      assert.equal(dhlCalls.length, callsBeforeMissingRef, "Referans yokken hicbir DHL cagrisi yapilmamali");
+      assert.equal(String(r3.json.data.note || "").toLowerCase().includes("referans"), true, "Eksik referans nedeni acikca gosterilmeli");
+
+      // (4) Hepsiburada + HepsiJet -> still uses Hepsiburada mutual barcode API (PNG)
+      const r4 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4800000004")}&channelId=hb-dhl-shop&shipmentPackageId=55660004`,
+      });
+      assert.equal(r4.status, 200);
+      assert.equal(r4.json.data.official, true, "Hepsiburada HepsiJet resmi ortak barkod bozulmamali");
+      assert.equal(r4.json.data.format, "png");
+      assert.equal(hbMutualLabelCalls.some((p) => p.includes("/packagenumber/55660004/labels")), true);
+    });
+  } finally {
+    mod.ordersCache.invalidateOrdersCaches();
+    sqlite.close();
+  }
+});
+
+await SUITE.test("31. Hepsiburada + DHL getorder/getshipment referans uyusmazligi veya dogrulanamayan yanitta createOrder/createbarcode cagrilmaz", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    mod.ordersCache.invalidateOrdersCaches();
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, {
+      id: "hb-dhl-mismatch-shop",
+      tenantId: tenant,
+      provider: "hepsiburada",
+      label: "HB DHL Mismatch",
+      credentials: { merchantId: "hb-merch-m", username: "u", password: "p", userAgent: "test-agent" },
+    });
+    await seedChannel(d1, {
+      id: "dhl-carrier-mismatch",
+      tenantId: tenant,
+      provider: "dhl_mng",
+      label: "DHL eCommerce",
+      credentials: { clientId: "test", clientSecret: "test", customerNumber: "0001", password: "test" },
+    });
+
+    const hbPackages = [
+      {
+        ...makeHepsiburadaRawPackage({ packageNumber: "55770001", orderNumber: "4870000001", barcode: "6270000070001" }),
+        cargoCompany: "DHL eCommerce",
+      },
+      {
+        ...makeHepsiburadaRawPackage({ packageNumber: "55770002", orderNumber: "4870000002", barcode: "6270000070002" }),
+        cargoCompany: "DHL eCommerce",
+      },
+      {
+        ...makeHepsiburadaRawPackage({ packageNumber: "55770003", orderNumber: "4870000003", barcode: "6270000070003" }),
+        cargoCompany: "DHL eCommerce",
+      },
+      {
+        ...makeHepsiburadaRawPackage({ packageNumber: "55770004", orderNumber: "4870000004", barcode: "6270000070004" }),
+        cargoCompany: "DHL eCommerce",
+      },
+      {
+        ...makeHepsiburadaRawPackage({ packageNumber: "55770005", orderNumber: "4870000005", barcode: "6270000070005" }),
+        cargoCompany: "DHL eCommerce",
+      },
+    ];
+
+    const dhlCalls = [];
+
+    await withOfflineFetch(async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname.includes("/packages/merchantid/") && !url.pathname.endsWith("/labels")) {
+        if (url.pathname.endsWith("/delivered") || url.pathname.endsWith("/shipped")) return Response.json([]);
+        return Response.json(hbPackages);
+      }
+      if (url.pathname.endsWith("/token")) return Response.json({ jwt: "offline" });
+      if (url.pathname.includes("/standardqueryapi/getorder/")) {
+        const ref = url.pathname.split("/").pop();
+        dhlCalls.push(`getorder:${ref}`);
+        if (ref === "6270000070001") {
+          return Response.json({ order: { referenceId: "WRONG_REF_999", isTransformedToShipment: 0 } });
+        }
+        if (ref === "6270000070002") {
+          return Response.json({ order: { isTransformedToShipment: 0 } });
+        }
+        if (ref === "6270000070005") {
+          return Response.json({ order: { referenceId: "6270000070005", isTransformedToShipment: 0 } });
+        }
+        return Response.json({}, { status: 404 });
+      }
+      if (url.pathname.includes("/standardqueryapi/getshipment/")) {
+        const ref = url.pathname.split("/").pop();
+        dhlCalls.push(`getshipment:${ref}`);
+        if (ref === "6270000070003") {
+          return Response.json([{ shipment: { referenceId: "OTHER_SHIP_888", shipmentId: "SHP888" } }]);
+        }
+        if (ref === "6270000070004") {
+          return Response.json([{ shipment: { shipmentId: "SHP777" } }]);
+        }
+        return Response.json({}, { status: 404 });
+      }
+      if (url.pathname.includes("/standardcmdapi/createOrder")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        dhlCalls.push(`createOrder:${body?.order?.referenceId || ""}`);
+        return Response.json({});
+      }
+      if (url.pathname.includes("/barcodecmdapi/createbarcode")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        dhlCalls.push(`createbarcode:${body?.referenceId || ""}`);
+        return Response.json({
+          referenceId: body?.referenceId || "",
+          shipmentId: "SHP-OK-70005",
+          barcodes: [{ pieceNumber: 1, value: "^XA^FO30,80^BCN,80^FDHBPIECE70005^FS^XZ", barcode: "HBPIECE70005" }],
+        });
+      }
+      return Response.json({}, { status: 404 });
+    }, async () => {
+      // (1) getorder returns different referenceId -> stop, 0 createOrder/createbarcode
+      let start = dhlCalls.length;
+      const r1 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4870000001")}&channelId=hb-dhl-mismatch-shop&shipmentPackageId=55770001`,
+      });
+      assert.equal(r1.status, 200);
+      assert.equal(r1.json.data.official, false, "Farkli referenceId donen getorder islem durdurmali");
+      assert.equal(String(r1.json.data.note || "").includes("WRONG_REF_999"), true, "Hata mesaji donen yanlis referansi gostermeli");
+      assert.deepEqual(dhlCalls.slice(start), ["getorder:6270000070001"], "createOrder/createbarcode cagrilmamali");
+
+      // (2) getorder returns 200 with missing referenceId -> stop, 0 createOrder/createbarcode
+      start = dhlCalls.length;
+      const r2 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4870000002")}&channelId=hb-dhl-mismatch-shop&shipmentPackageId=55770002`,
+      });
+      assert.equal(r2.status, 200);
+      assert.equal(r2.json.data.official, false, "referenceId olmayan getorder yanitinda islem durdurulmali");
+      assert.equal(String(r2.json.data.note || "").includes("6270000070002"), true, "Aciklayici hata mesaji bekleneni gostermeli");
+      assert.deepEqual(dhlCalls.slice(start), ["getorder:6270000070002"], "createOrder/createbarcode cagrilmamali");
+
+      // (3) getshipment returns 200 with different referenceId -> stop, 0 createOrder/createbarcode
+      start = dhlCalls.length;
+      const r3 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4870000003")}&channelId=hb-dhl-mismatch-shop&shipmentPackageId=55770003`,
+      });
+      assert.equal(r3.status, 200);
+      assert.equal(r3.json.data.official, false, "Farkli referenceId donen getshipment islem durdurmali");
+      assert.equal(String(r3.json.data.note || "").includes("OTHER_SHIP_888"), true, "Hata mesaji donen yanlis referansi gostermeli");
+      assert.deepEqual(
+        dhlCalls.slice(start),
+        ["getorder:6270000070003", "getshipment:6270000070003"],
+        "getshipment referans uyusmazliginda createOrder/createbarcode cagrilmamali"
+      );
+
+      // (4) getshipment returns 200 with missing referenceId -> stop, 0 createOrder/createbarcode
+      start = dhlCalls.length;
+      const r4 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4870000004")}&channelId=hb-dhl-mismatch-shop&shipmentPackageId=55770004`,
+      });
+      assert.equal(r4.status, 200);
+      assert.equal(r4.json.data.official, false, "referenceId olmayan getshipment yanitinda islem durdurulmali");
+      assert.equal(String(r4.json.data.note || "").includes("6270000070004"), true);
+      assert.deepEqual(
+        dhlCalls.slice(start),
+        ["getorder:6270000070004", "getshipment:6270000070004"],
+        "getshipment dogrulanamadiginda createOrder/createbarcode cagrilmamali"
+      );
+
+      // (5) getorder returns 200 with exact matching referenceId & isTransformedToShipment=0 -> skips createOrder, calls createbarcode
+      start = dhlCalls.length;
+      const r5 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4870000005")}&channelId=hb-dhl-mismatch-shop&shipmentPackageId=55770005`,
+      });
+      assert.equal(r5.status, 200);
+      assert.equal(r5.json.data.official, true, "Eslesen ve donusmemis getorder yanitinda yalnizca createbarcode calismali");
+      assert.equal(r5.json.data.dhlPieceBarcode, "HBPIECE70005");
+      assert.deepEqual(
+        dhlCalls.slice(start),
+        ["getorder:6270000070005", "createbarcode:6270000070005"],
+        "Mevcut sipariste mukerrer createOrder cagrilmadan createbarcode calismali"
+      );
+    });
+  } finally {
+    mod.ordersCache.invalidateOrdersCaches();
+    sqlite.close();
+  }
+});
+
+await SUITE.test("32. Hepsiburada + DHL eksik kargo barkodunda paket veya siparis no kullanilmaz, gecerli barkodda resmi ZPL alinir", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    mod.ordersCache.invalidateOrdersCaches();
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, {
+      id: "hb-dhl-ref-shop",
+      tenantId: tenant,
+      provider: "hepsiburada",
+      label: "HB DHL Ref Guard",
+      credentials: { merchantId: "hb-merch-r", username: "u", password: "p", userAgent: "test-agent" },
+    });
+    await seedChannel(d1, {
+      id: "dhl-carrier-ref",
+      tenantId: tenant,
+      provider: "dhl_mng",
+      label: "DHL eCommerce",
+      credentials: { clientId: "test", clientSecret: "test", customerNumber: "0001", password: "test" },
+    });
+
+    const hbPackages = [
+      {
+        ...makeHepsiburadaRawPackage({ packageNumber: "55880001", orderNumber: "4880000001", barcode: "" }),
+        cargoCompany: "DHL eCommerce",
+      },
+      {
+        ...makeHepsiburadaRawPackage({ packageNumber: "55880002", orderNumber: "4880000002", barcode: "55880002" }),
+        cargoCompany: "DHL eCommerce",
+      },
+      {
+        ...makeHepsiburadaRawPackage({ packageNumber: "55880003", orderNumber: "4880000003", barcode: "6270000099998" }),
+        cargoCompany: "DHL eCommerce",
+      },
+      {
+        ...makeHepsiburadaRawPackage({ packageNumber: "55880004", orderNumber: "4880000004", barcode: "6270000099999" }),
+        cargoCompany: "DHL eCommerce",
+      },
+    ];
+
+    const dhlCalls = [];
+
+    await withOfflineFetch(async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname.includes("/packages/merchantid/") && !url.pathname.endsWith("/labels")) {
+        if (url.pathname.endsWith("/delivered") || url.pathname.endsWith("/shipped")) return Response.json([]);
+        return Response.json(hbPackages);
+      }
+      if (url.pathname.endsWith("/token")) return Response.json({ jwt: "offline" });
+      if (url.pathname.includes("/standardqueryapi/getorder/")) {
+        const ref = url.pathname.split("/").pop();
+        dhlCalls.push(`getorder:${ref}`);
+        if (ref === "6270000099999") {
+          return Response.json({ order: { referenceId: "6270000099999", isTransformedToShipment: 0 } });
+        }
+        return Response.json({}, { status: 404 });
+      }
+      if (url.pathname.includes("/standardqueryapi/getshipment/")) {
+        dhlCalls.push(`getshipment:${url.pathname.split("/").pop()}`);
+        return Response.json({}, { status: 404 });
+      }
+      if (url.pathname.includes("/standardcmdapi/createOrder")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        dhlCalls.push(`createOrder:${body?.order?.referenceId || ""}`);
+        return Response.json({});
+      }
+      if (url.pathname.includes("/barcodecmdapi/createbarcode")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        dhlCalls.push(`createbarcode:${body?.referenceId || ""}`);
+        return Response.json({
+          referenceId: body?.referenceId || "",
+          shipmentId: "SHP-HB-99999",
+          barcodes: [{ pieceNumber: 1, value: "^XA^FO30,80^BCN,80^FDHBPIECE99999^FS^XZ", barcode: "HBPIECE99999" }],
+        });
+      }
+      return Response.json({}, { status: 404 });
+    }, async () => {
+      // (1) Missing barcode with present packageNumber -> 0 DHL calls, must NOT fall back to packageNumber or orderNumber
+      const rMissing = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4880000001")}&channelId=hb-dhl-ref-shop&shipmentPackageId=55880001`,
+      });
+      assert.equal(rMissing.status, 200);
+      assert.equal(rMissing.json.data.official, false, "Kargo barkodu eksik pakette DHL gonderisi olusturulmamali");
+      assert.equal(dhlCalls.length, 0, "Eksik kargo barkodunda hicbir DHL API cagrisi yapilmamali");
+      assert.equal(String(rMissing.json.data.note || "").toLowerCase().includes("referans"), true, "Eksik barkod/referans nedeni acikca gosterilmeli");
+
+      // (2) Barcode identical to packageNumber -> rejected, 0 DHL calls
+      const rSameAsPkg = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4880000002")}&channelId=hb-dhl-ref-shop&shipmentPackageId=55880002`,
+      });
+      assert.equal(rSameAsPkg.status, 200);
+      assert.equal(rSameAsPkg.json.data.official, false, "Paket numarasiyla ayni deger dogrulanmis kargo barkodu sayilmamali");
+      assert.equal(dhlCalls.length, 0, "Paket numarasi barkod olarak kullanilip DHL cagrisi yapilmamali");
+
+      // (3) Valid barcode but BOTH getorder=404 and getshipment=404 -> MUST NOT call createOrder/createbarcode without verified marketplace agreement
+      let start = dhlCalls.length;
+      const rDouble404 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4880000003")}&channelId=hb-dhl-ref-shop&shipmentPackageId=55880003`,
+      });
+      assert.equal(rDouble404.status, 200);
+      assert.equal(rDouble404.json.data.official, false, "Iki 404 yanitinda dogrulanmis pazaryeri kodu olmadan yeni gonderi acilmamali");
+      assert.equal(String(rDouble404.json.data.note || "").includes("marketPlaceShortCode"), true, "Neden acikca gosterilmeli");
+      assert.deepEqual(dhlCalls.slice(start), ["getorder:6270000099998", "getshipment:6270000099998"], "createOrder ve createbarcode cagrilmamali");
+
+      // (4) Valid real cargo barcode with verified existing DHL order -> getorder + createbarcode (0 createOrder) -> official ZPL
+      start = dhlCalls.length;
+      const rValid = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4880000004")}&channelId=hb-dhl-ref-shop&shipmentPackageId=55880004`,
+      });
+      assert.equal(rValid.status, 200);
+      assert.equal(rValid.json.data.official, true, "Gecerli kargo barkodu ve dogrulanmis DHL kaydiyla resmi ZPL alinmali");
+      assert.equal(rValid.json.data.dhlReference, "6270000099999");
+      assert.equal(rValid.json.data.dhlPieceBarcode, "HBPIECE99999");
+      assert.deepEqual(dhlCalls.slice(start), [
+        "getorder:6270000099999",
+        "createbarcode:6270000099999",
+      ]);
+    });
+  } finally {
+    mod.ordersCache.invalidateOrdersCaches();
+    sqlite.close();
+  }
+});
+
+await SUITE.test("33. Hepsiburada + DHL yenileme koruma, takip degisimi, coklu paket, kullanicilar arasi tik ve salt-okunur sorgu", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    mod.ordersCache.invalidateOrdersCaches();
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, {
+      id: "hb-dhl-lifecycle-shop",
+      tenantId: tenant,
+      provider: "hepsiburada",
+      label: "HB DHL Lifecycle",
+      credentials: { merchantId: "hb-merch-l", username: "u", password: "p", userAgent: "test-agent" },
+    });
+    await seedChannel(d1, {
+      id: "dhl-carrier-lifecycle",
+      tenantId: tenant,
+      provider: "dhl_mng",
+      label: "DHL eCommerce",
+      credentials: { clientId: "test", clientSecret: "test", customerNumber: "0001", password: "test" },
+    });
+
+    let pkg1Barcode = "6270000011111";
+    let pkg1Transformed = 0;
+    const dhlCalls = [];
+
+    await withOfflineFetch(async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname.includes("/packages/merchantid/") && !url.pathname.endsWith("/labels")) {
+        if (url.pathname.endsWith("/delivered") || url.pathname.endsWith("/shipped")) return Response.json([]);
+        return Response.json([
+          {
+            ...makeHepsiburadaRawPackage({ packageNumber: "55990001", orderNumber: "4890000001", barcode: pkg1Barcode }),
+            cargoCompany: "DHL eCommerce",
+          },
+          {
+            ...makeHepsiburadaRawPackage({ packageNumber: "55990002", orderNumber: "4890000001", barcode: "6270000011112" }),
+            cargoCompany: "DHL eCommerce",
+          },
+        ]);
+      }
+      if (url.pathname.endsWith("/token")) return Response.json({ jwt: "offline" });
+      if (url.pathname.includes("/standardqueryapi/getorder/")) {
+        const ref = url.pathname.split("/").pop();
+        dhlCalls.push(`getorder:${ref}`);
+        if (ref === "6270000011111") {
+          return Response.json({
+            order: {
+              referenceId: "6270000011111",
+              isTransformedToShipment: pkg1Transformed,
+              ...(pkg1Transformed ? { shipmentId: "SHP-LC-11111" } : {}),
+            },
+          });
+        }
+        return Response.json({}, { status: 404 });
+      }
+      if (url.pathname.includes("/standardqueryapi/getshipment/")) {
+        dhlCalls.push(`getshipment:${url.pathname.split("/").pop()}`);
+        return Response.json({}, { status: 404 });
+      }
+      if (url.pathname.includes("/standardcmdapi/createOrder")) {
+        dhlCalls.push("createOrder");
+        return Response.json({});
+      }
+      if (url.pathname.includes("/barcodecmdapi/createbarcode")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        dhlCalls.push(`createbarcode:${body?.referenceId || ""}`);
+        return Response.json({
+          referenceId: body?.referenceId || "",
+          shipmentId: "SHP-LC-11111",
+          barcodes: [{ pieceNumber: 1, value: "^XA^FO30,80^BCN,80^FDHBLCPIECE1^FS^XZ", barcode: "HBLCPIECE1" }],
+        });
+      }
+      return Response.json({}, { status: 404 });
+    }, async () => {
+      // (1) Initial official ZPL fetch & cache for package 1 (multi-package order under same orderNumber)
+      const initialRep = await callOrdersHub(d1, { pathAndQuery: "/internal/report?tab=pending&refresh=1" });
+      const initRow1 = (initialRep.json?.data?.rows || []).find((r) => r.shipmentPackageId === "55990001");
+      assert.ok(initRow1?.packageKey, "Paket 1 raporda bulunmali");
+      const r1 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?packageKey=${encodeURIComponent(initRow1.packageKey)}`,
+      });
+      assert.equal(r1.status, 200, "Paket 1 cargo-label 200 donmeli");
+      assert.equal(r1.json.data.official, true);
+      assert.equal(r1.json.data.dhlPieceBarcode, "HBLCPIECE1");
+      const pkg1Key = r1.json.data.packageKey;
+
+      // (2) Mark printed by user-1, reprint, verify package 2 remains unprinted & user-2 sees shared status
+      await callOrdersHub(d1, {
+        method: "POST",
+        pathAndQuery: "/internal/cargo-label/mark-printed",
+        body: {
+          orderCode: initRow1.orderCode,
+          packageKey: pkg1Key,
+          channelId: "hb-dhl-lifecycle-shop",
+          rawOrderCode: "4890000001",
+          shipmentPackageId: "55990001",
+          trackingNumber: r1.json.data.trackingNumber,
+        },
+      });
+      await callOrdersHub(d1, {
+        method: "POST",
+        pathAndQuery: "/internal/cargo-label/mark-printed",
+        body: {
+          orderCode: initRow1.orderCode,
+          packageKey: pkg1Key,
+          channelId: "hb-dhl-lifecycle-shop",
+          rawOrderCode: "4890000001",
+          shipmentPackageId: "55990001",
+          trackingNumber: r1.json.data.trackingNumber,
+        },
+      });
+      const rep = await callOrdersHub(d1, { pathAndQuery: "/internal/report?tab=pending" });
+      const row1 = (rep.json?.data?.rows || []).find((r) => r.shipmentPackageId === "55990001");
+      const row2 = (rep.json?.data?.rows || []).find((r) => r.shipmentPackageId === "55990002");
+      assert.equal(row1?.labelPrinted, true, "Paket 1 yazdirildi olmali");
+      assert.equal(row1?.labelPrintCount, 2, "Tekrar yazdirmada sayac artmali");
+      assert.equal(row2?.labelPrinted, false, "Ayni siparisteki 2. paket etkilenmemeli");
+
+      const statusByOtherUser = await callOrdersHub(d1, {
+        method: "POST",
+        pathAndQuery: "/internal/cargo-label/print-status",
+        actor: "operator2",
+        body: { packageKeys: [pkg1Key, row2.packageKey] },
+      });
+      assert.equal(statusByOtherUser.status, 200, "print-status 200 donmeli");
+      const statusRows = statusByOtherUser.json.data || [];
+      const st1 = statusRows.find((s) => s.packageKey === pkg1Key);
+      const st2 = statusRows.find((s) => s.packageKey === row2.packageKey);
+      assert.equal(Boolean(st1?.printedAt), true, "Farkli kullanici ortak baski durumunu gormeli");
+      assert.equal(st1?.printCount, 2);
+      assert.equal(st2, undefined, "2. paket yazdirilmadigi icin print-status icinde olmamali");
+
+      // (3) Refresh=1 fails (DHL now reports isTransformedToShipment=1) while tracking unchanged -> verified cached ZPL MUST be preserved
+      pkg1Transformed = 1;
+      const rRefreshPreserved = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?packageKey=${encodeURIComponent(pkg1Key)}&refresh=1`,
+      });
+      assert.equal(rRefreshPreserved.status, 200, "refresh preserved 200 donmeli");
+      assert.equal(rRefreshPreserved.json.data.official, true, "Ayni pakette refresh basarisiz olunca dogrulanmis resmi barkod korunmali");
+      assert.equal(rRefreshPreserved.json.data.format, "zpl");
+      assert.equal(rRefreshPreserved.json.data.dhlPieceBarcode, "HBLCPIECE1");
+      assert.equal(String(rRefreshPreserved.json.data.zpl || "").includes("HBLCPIECE1"), true);
+
+      // (4) Tracking number changes upstream & refresh=1 fails (404/404) -> old cached ZPL MUST NOT be reused
+      pkg1Barcode = "6270000022222";
+      const rRefreshChanged = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?packageKey=${encodeURIComponent(pkg1Key)}&refresh=1`,
+      });
+      assert.equal(rRefreshChanged.status, 200, "refresh changed 200 donmeli");
+      assert.equal(rRefreshChanged.json.data.official, false, "Takip no degistiginde eski onbellek etiketi kullanilmamali");
+      assert.equal(String(rRefreshChanged.json.data.zpl || "").includes("HBLCPIECE1"), false);
+
+      // (5) Read-only /internal/cargo-query NEVER calls createOrder or createbarcode
+      const callsBeforeReadOnly = dhlCalls.length;
+      await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-query?packageKey=${encodeURIComponent(row2.packageKey)}`,
+      });
+      const readOnlyCalls = dhlCalls.slice(callsBeforeReadOnly);
+      assert.equal(readOnlyCalls.some((c) => c.startsWith("createOrder") || c.startsWith("createbarcode")), false, "Salt-okunur sorgu gonderi olusturmamali");
+    });
+  } finally {
+    mod.ordersCache.invalidateOrdersCaches();
+    sqlite.close();
+  }
+});
+
+await SUITE.test("34. API yenilemede gecici hata mevcut resmi barkodu korur, farkli shipmentId veya referenceId eski barkodu engeller", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    mod.ordersCache.invalidateOrdersCaches();
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, {
+      id: "hb-dhl-refresh-guard",
+      tenantId: tenant,
+      provider: "hepsiburada",
+      label: "HB DHL Refresh Guard",
+      credentials: { merchantId: "hb-merch-rg", username: "u", password: "p", userAgent: "test-agent" },
+    });
+    await seedChannel(d1, {
+      id: "dhl-carrier-rg",
+      tenantId: tenant,
+      provider: "dhl_mng",
+      label: "DHL eCommerce",
+      credentials: { clientId: "test", clientSecret: "test", customerNumber: "0001", password: "test" },
+    });
+
+    let mode = "open";
+    let signalStarted, releaseSlow;
+    const started = new Promise(resolve => { signalStarted = resolve; });
+    const slow = new Promise(resolve => { releaseSlow = resolve; });
+
+    await withOfflineFetch(async (input) => {
+      const url = new URL(input);
+      if (url.pathname.includes("/packages/merchantid/") && !url.pathname.endsWith("/labels")) {
+        if (url.pathname.endsWith("/delivered") || url.pathname.endsWith("/shipped")) return Response.json([]);
+        return Response.json([
+          {
+            ...makeHepsiburadaRawPackage({ packageNumber: "55340001", orderNumber: "4834000001", barcode: "6270000034001" }),
+            cargoCompany: "DHL eCommerce",
+          },
+        ]);
+      }
+      if (url.pathname.endsWith("/token")) return Response.json({ jwt: "offline" });
+      if (url.pathname.includes("/standardqueryapi/getorder/")) {
+        if (mode === "open" || mode === "slow" || mode === "recovered") {
+          return Response.json({ order: { referenceId: "6270000034001", isTransformedToShipment: 0 } });
+        }
+        if (mode === "transient_503") {
+          return Response.json({ message: "Service Unavailable" }, { status: 503 });
+        }
+        if (mode === "same_shipment") {
+          return Response.json({ order: { referenceId: "6270000034001", isTransformedToShipment: 1, shipmentId: "SHP-OLD-34001" } });
+        }
+        if (mode === "diff_shipment") {
+          return Response.json({ order: { referenceId: "6270000034001", isTransformedToShipment: 1, shipmentId: "SHP-NEW-99999" } });
+        }
+        if (mode === "diff_ref") {
+          return Response.json({ order: { referenceId: "WRONG-REF-34", isTransformedToShipment: 0 } });
+        }
+        return Response.json({}, { status: 404 });
+      }
+      if (url.pathname.includes("/standardqueryapi/getshipment/")) {
+        return Response.json({}, { status: 404 });
+      }
+      if (url.pathname.includes("/barcodecmdapi/createbarcode")) {
+        if (mode === "slow") { signalStarted(); await slow; }
+        return Response.json({
+          referenceId: "6270000034001",
+          shipmentId: mode === "recovered" ? "SHP-NEW-99999" : "SHP-OLD-34001",
+          barcodes: [{ pieceNumber: 1, value: "^XA^FO30,80^BCN,80^FDHBPIECE34001^FS^XZ", barcode: "HBPIECE34001" }],
+        });
+      }
+      return Response.json({}, { status: 404 });
+    }, async () => {
+      // (1) Initial verified official ZPL cached
+      const rInit = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4834000001")}&channelId=hb-dhl-refresh-guard&shipmentPackageId=55340001`,
+      });
+      assert.equal(rInit.status, 200);
+      assert.equal(rInit.json.data.official, true);
+      assert.equal(rInit.json.data.trackingNumber, "SHP-OLD-34001");
+      const pkgKey = rInit.json.data.packageKey;
+
+      // (2) Transient 503 on refresh=1 -> preserves verified cached official ZPL
+      mode = "transient_503";
+      const r503 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?packageKey=${encodeURIComponent(pkgKey)}&refresh=1`,
+      });
+      assert.equal(r503.status, 200);
+      assert.equal(r503.json.data.official, true, "Gecici 503 hatasinda dogrulanmis resmi barkod korunmali");
+      assert.equal(r503.json.data.dhlPieceBarcode, "HBPIECE34001");
+
+      // (3) Same shipmentId already barcoded on refresh=1 -> preserves verified cached official ZPL
+      mode = "same_shipment";
+      const rSame = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?packageKey=${encodeURIComponent(pkgKey)}&refresh=1`,
+      });
+      assert.equal(rSame.status, 200);
+      assert.equal(rSame.json.data.official, true, "Ayni shipmentId teyit edildiginde resmi barkod korunmali");
+      assert.equal(rSame.json.data.trackingNumber, "SHP-OLD-34001");
+
+      // (4) DIFFERENT shipmentId returned on refresh=1 -> MUST NOT reuse old cached ZPL
+      mode = "diff_shipment";
+      const rDiffShip = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?packageKey=${encodeURIComponent(pkgKey)}&refresh=1`,
+      });
+      assert.equal(rDiffShip.status, 200);
+      assert.equal(rDiffShip.json.data.official, false, "Farkli shipmentId dondugunde eski onbellek etiketi kullanilmamali");
+      assert.equal(rDiffShip.json.data.format, "fallback");
+      assert.equal(String(rDiffShip.json.data.zpl || "").includes("HBPIECE34001"), false);
+      assert.equal(String(rDiffShip.json.data.note || "").includes("SHP-NEW-99999"), true);
+
+      // Revocation must survive a close/reopen, a second operator, and transient errors.
+      const reopen = async (refresh = false) => callOrdersHub(d1, {
+        actor: "operator2",
+        pathAndQuery: `/internal/cargo-label?packageKey=${encodeURIComponent(pkgKey)}&refresh=${refresh ? 1 : 0}`,
+      });
+      const verifyPreview = async version => callOrdersHub(d1, {
+        method: "POST", pathAndQuery: "/internal/cargo-label/check-version",
+        actor: "operator2", body: { packageKey: pkgKey, version },
+      });
+      mode = "transient_503";
+      assert.equal((await reopen()).json.data?.official, false, "Eski etiket yeniden acilinca gelmemeli");
+      assert.equal((await reopen(true)).json.data?.official, false, "503 eski etiketi geri getirmemeli");
+      assert.equal((await verifyPreview(rInit.json.data.labelVersion)).json.data.valid, false);
+
+      mode = "recovered";
+      const recovered = (await reopen(true)).json.data;
+      assert.equal(recovered.official, true);
+      assert.equal(recovered.trackingNumber, "SHP-NEW-99999");
+      assert.equal((await reopen()).json.data.trackingNumber, "SHP-NEW-99999");
+      assert.equal((await callOrdersHub(d1, {
+        method: "POST", pathAndQuery: "/internal/cargo-label/check-version", tenantId: "tenant-b",
+        body: { packageKey: pkgKey, version: recovered.labelVersion },
+      })).status, 400);
+      assert.equal((await verifyPreview(recovered.labelVersion)).json.data.valid, true);
+      assert.equal((await verifyPreview(rInit.json.data.labelVersion)).json.data.valid, false);
+      const mark = await callOrdersHub(d1, {
+        method: "POST", pathAndQuery: "/internal/cargo-label/mark-printed",
+        body: { packageKey: pkgKey, orderCode: recovered.orderCode, channelId: recovered.channelId,
+          shipmentPackageId: recovered.shipmentPackageId, trackingNumber: recovered.trackingNumber },
+      });
+      assert.equal(mark.status, 200);
+      const seedOther = sqlite.prepare(`INSERT INTO orders_label_cache
+        (tenant_id, order_code, package_key, source, format, payload)
+        VALUES (?, ?, ?, 'other-test', 'zpl', 'OTHER')`);
+      seedOther.run("tenant-b", pkgKey, pkgKey);
+      seedOther.run(tenant, pkgKey + "2", pkgKey + "2");
+
+      // Delay an older, otherwise valid createbarcode response across a revocation.
+      mode = "slow";
+      const late = reopen(true);
+      await started;
+      mode = "diff_ref";
+      const mismatch = await reopen(true);
+      releaseSlow();
+      const delayed = await late;
+      assert.equal(mismatch.json.data.official, false);
+      assert.equal(delayed.status, 409, "Gec gelen eski yanit etiketi canlandirmamali");
+      assert.equal(delayed.json.error.code, "STALE_CARGO_LABEL");
+      assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM orders_label_cache WHERE source='other-test'").get().n, 2);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM orders_label_cache WHERE tenant_id=? AND package_key=?").get(tenant, pkgKey).n, 0);
+      mode = "transient_503";
+      const after = (await reopen()).json.data;
+      assert.equal(after.official, false);
+      assert.ok(after.printedAt, "Gecmis baski kaydi korunmali");
+      assert.equal((await verifyPreview(recovered.labelVersion)).json.data.valid, false);
+      mode = "open";
+      assert.equal((await reopen(true)).json.data.official, true);
+
+      // (5) DIFFERENT referenceId returned on refresh=1 -> MUST NOT reuse old cached ZPL
+      mode = "diff_ref";
+      const rDiffRef = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?packageKey=${encodeURIComponent(pkgKey)}&refresh=1`,
+      });
+      assert.equal(rDiffRef.status, 200);
+      assert.equal(rDiffRef.json.data.official, false, "Farkli referenceId dondugunde eski onbellek etiketi kullanilmamali");
+      assert.equal(rDiffRef.json.data.format, "fallback");
+      assert.equal(String(rDiffRef.json.data.zpl || "").includes("HBPIECE34001"), false);
+      assert.equal(String(rDiffRef.json.data.note || "").includes("WRONG-REF-34"), true);
+    });
+  } finally {
+    mod.ordersCache.invalidateOrdersCaches();
+    sqlite.close();
+  }
+});
+
+await SUITE.test("35. Celiskili veya eksik getorder/getshipment/createbarcode yanitlari reddedilir, gecerli farkli formatlar kabul edilir", async () => {
+  const { d1, sqlite } = createRealD1();
+  try {
+    mod.ordersCache.invalidateOrdersCaches();
+    await mod.ensureOrdersHubSchema(d1);
+    await seedChannel(d1, {
+      id: "hb-dhl-strict-val",
+      tenantId: tenant,
+      provider: "hepsiburada",
+      label: "HB DHL Strict Validation",
+      credentials: { merchantId: "hb-merch-sv", username: "u", password: "p", userAgent: "test-agent" },
+    });
+    await seedChannel(d1, {
+      id: "dhl-carrier-sv",
+      tenantId: tenant,
+      provider: "dhl_mng",
+      label: "DHL eCommerce",
+      credentials: { clientId: "test", clientSecret: "test", customerNumber: "0001", password: "test" },
+    });
+
+    const hbPackages = [
+      { ...makeHepsiburadaRawPackage({ packageNumber: "55350001", orderNumber: "4835000001", barcode: "6270000035001" }), cargoCompany: "DHL eCommerce" },
+      { ...makeHepsiburadaRawPackage({ packageNumber: "55350002", orderNumber: "4835000002", barcode: "6270000035002" }), cargoCompany: "DHL eCommerce" },
+      { ...makeHepsiburadaRawPackage({ packageNumber: "55350003", orderNumber: "4835000003", barcode: "6270000035003" }), cargoCompany: "DHL eCommerce" },
+      { ...makeHepsiburadaRawPackage({ packageNumber: "55350004", orderNumber: "4835000004", barcode: "6270000035004" }), cargoCompany: "DHL eCommerce" },
+      { ...makeHepsiburadaRawPackage({ packageNumber: "55350005", orderNumber: "4835000005", barcode: "6270000035005" }), cargoCompany: "DHL eCommerce" },
+      { ...makeHepsiburadaRawPackage({ packageNumber: "55350006", orderNumber: "4835000006", barcode: "6270000035006" }), cargoCompany: "DHL eCommerce" },
+      { ...makeHepsiburadaRawPackage({ packageNumber: "55350007", orderNumber: "4835000007", barcode: "6270000035007" }), cargoCompany: "DHL eCommerce" },
+    ];
+
+    const dhlCalls = [];
+
+    await withOfflineFetch(async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname.includes("/packages/merchantid/") && !url.pathname.endsWith("/labels")) {
+        if (url.pathname.endsWith("/delivered") || url.pathname.endsWith("/shipped")) return Response.json([]);
+        return Response.json(hbPackages);
+      }
+      if (url.pathname.endsWith("/token")) return Response.json({ jwt: "offline" });
+      if (url.pathname.includes("/standardqueryapi/getorder/")) {
+        const ref = url.pathname.split("/").pop();
+        dhlCalls.push(`getorder:${ref}`);
+        if (ref === "6270000035001") {
+          // Conflicting rows in getorder -> must NOT pick first matching row
+          return Response.json([
+            { order: { referenceId: "6270000035001", isTransformedToShipment: 0 } },
+            { order: { referenceId: "OTHER-REF-35", isTransformedToShipment: 0 } },
+          ]);
+        }
+        if (ref === "6270000035002") {
+          // Missing isTransformedToShipment -> ambiguous status -> must NOT call createbarcode
+          return Response.json({ order: { referenceId: "6270000035002" } });
+        }
+        if (ref === "6270000035003") {
+          return Response.json({}, { status: 404 });
+        }
+        return Response.json({ order: { referenceId: ref, isTransformedToShipment: 0 } });
+      }
+      if (url.pathname.includes("/standardqueryapi/getshipment/")) {
+        const ref = url.pathname.split("/").pop();
+        dhlCalls.push(`getshipment:${ref}`);
+        if (ref === "6270000035003") {
+          // Multiple conflicting shipmentIds -> must reject
+          return Response.json([
+            { shipment: { referenceId: "6270000035003", shipmentId: "SHP-A-35" } },
+            { shipment: { referenceId: "6270000035003", shipmentId: "SHP-B-35" } },
+          ]);
+        }
+        return Response.json({}, { status: 404 });
+      }
+      if (url.pathname.includes("/standardcmdapi/createOrder")) {
+        dhlCalls.push("createOrder");
+        return Response.json({});
+      }
+      if (url.pathname.includes("/barcodecmdapi/createbarcode")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        const ref = body?.referenceId || "";
+        dhlCalls.push(`createbarcode:${ref}`);
+        if (ref === "6270000035004") {
+          // Missing referenceId in createbarcode response -> must reject
+          return Response.json({
+            shipmentId: "SHP-35004",
+            barcodes: [{ pieceNumber: 1, value: "^XA^FO30,80^BCN,80^FDSHP-35004^FS^XZ", barcode: "P35004" }],
+          });
+        }
+        if (ref === "6270000035005") {
+          // Multiple conflicting entries in createbarcode -> must reject
+          return Response.json([
+            { referenceId: "6270000035005", shipmentId: "SHP-35005", barcodes: [{ value: "^XA^FD6270000035005^XZ", barcode: "P35005" }] },
+            { referenceId: "OTHER-35005", shipmentId: "SHP-OTHER", barcodes: [{ value: "^XA^FDOTHER-35005^XZ", barcode: "POTHER" }] },
+          ]);
+        }
+        if (ref === "6270000035006") {
+          // Unrelated ZPL content that does not match referenceId/shipmentId/piece -> must reject
+          return Response.json({
+            referenceId: "6270000035006",
+            shipmentId: "SHP-35006",
+            barcodes: [{ pieceNumber: 1, value: "^XA^FO30,80^BCN,80^FDCOMPLETELY-UNRELATED-999^FS^XZ", barcode: "P35006" }],
+          });
+        }
+        if (ref === "6270000035007") {
+          // Valid response with distinct referenceId, shipmentId, and piece barcode formats -> must accept
+          return Response.json({
+            referenceId: "6270000035007",
+            shipmentId: "88990035007",
+            barcodes: [{ pieceNumber: 1, value: "^XA^FO30,80^BCN,80^FDDHL-PC-35007^FS^XZ", barcode: "DHL-PC-35007" }],
+          });
+        }
+        return Response.json({}, { status: 404 });
+      }
+      return Response.json({}, { status: 404 });
+    }, async () => {
+      // (1) Conflicting getorder rows -> 0 createOrder/createbarcode, official=false
+      let start = dhlCalls.length;
+      const r1 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4835000001")}&channelId=hb-dhl-strict-val&shipmentPackageId=55350001`,
+      });
+      assert.equal(r1.json.data.official, false, "Celiskili getorder kayitlarinda ilk kayit secilmemeli");
+      assert.deepEqual(dhlCalls.slice(start), ["getorder:6270000035001"]);
+
+      // (2) Missing isTransformedToShipment -> 0 createOrder/createbarcode, official=false
+      start = dhlCalls.length;
+      const r2 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4835000002")}&channelId=hb-dhl-strict-val&shipmentPackageId=55350002`,
+      });
+      assert.equal(r2.json.data.official, false, "isTransformedToShipment eksikse barkod olusturulmamali");
+      assert.equal(String(r2.json.data.note || "").includes("isTransformedToShipment"), true);
+      assert.deepEqual(dhlCalls.slice(start), ["getorder:6270000035002"]);
+
+      // (3) Conflicting getshipment shipmentIds -> 0 createOrder/createbarcode, official=false
+      start = dhlCalls.length;
+      const r3 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4835000003")}&channelId=hb-dhl-strict-val&shipmentPackageId=55350003`,
+      });
+      assert.equal(r3.json.data.official, false, "Celiskili getshipment kayitlari reddedilmeli");
+      assert.deepEqual(dhlCalls.slice(start), ["getorder:6270000035003", "getshipment:6270000035003"]);
+
+      // (4) createbarcode missing referenceId -> rejected, NOT cached
+      const r4 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4835000004")}&channelId=hb-dhl-strict-val&shipmentPackageId=55350004`,
+      });
+      assert.equal(r4.json.data.official, false, "referenceId olmayan createbarcode yaniti reddedilmali");
+
+      // (5) createbarcode multiple conflicting entries -> rejected, NOT cached
+      const r5 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4835000005")}&channelId=hb-dhl-strict-val&shipmentPackageId=55350005`,
+      });
+      assert.equal(r5.json.data.official, false, "Birden fazla celiskili createbarcode kaydi reddedilmeli");
+
+      // (6) createbarcode unrelated ZPL -> rejected, NOT cached
+      const r6 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4835000006")}&channelId=hb-dhl-strict-val&shipmentPackageId=55350006`,
+      });
+      assert.equal(r6.json.data.official, false, "Paket/gonderi kimligiyle eslesmeyen ZPL reddedilmeli");
+
+      // Verify none of the rejected labels (1..6) were written to orders_label_cache
+      const cachedCount = sqlite.prepare("SELECT COUNT(*) AS cnt FROM orders_label_cache").get().cnt;
+      assert.equal(cachedCount, 0, "Reddedilen veya belirsiz barkodlar onbellege kaydedilmemeli");
+
+      // (7) Valid createbarcode with distinct referenceId, shipmentId & piece barcode -> accepted & cached
+      const r7 = await callOrdersHub(d1, {
+        pathAndQuery: `/internal/cargo-label?order=${encodeURIComponent("HB-4835000007")}&channelId=hb-dhl-strict-val&shipmentPackageId=55350007`,
+      });
+      assert.equal(r7.status, 200);
+      assert.equal(r7.json.data.official, true, "Gecerli farkli formatli referans/gonderi/parca barkodu kabul edilmeli");
+      assert.equal(r7.json.data.dhlReference, "6270000035007");
+      assert.equal(r7.json.data.trackingNumber, "88990035007");
+      assert.equal(r7.json.data.dhlPieceBarcode, "DHL-PC-35007");
+      const cachedAfterValid = sqlite.prepare("SELECT COUNT(*) AS cnt FROM orders_label_cache").get().cnt;
+      assert.equal(cachedAfterValid, 1, "Yalnizca dogrulanmis resmi barkod onbellege kaydedilmeli");
+    });
+  } finally {
+    mod.ordersCache.invalidateOrdersCaches();
+    sqlite.close();
+  }
+});
+
 SUITE.finish();

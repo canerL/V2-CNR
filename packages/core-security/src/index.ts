@@ -221,3 +221,24 @@ export function createMaskedLogger(service: string, correlationId: string): Stru
     error: (message, meta) => emit("error", message, meta),
   };
 }
+
+export {
+  TSOFT_REST_DEFAULT_TTL_MS,
+  TSOFT_REST_MAX_TTL_MS,
+  TSOFT_REST_MIN_RELOGIN_AGE_MS,
+  TSOFT_REST_REFRESH_MARGIN_MS,
+  clearTsoftRestTokenMemoryCache,
+  computeTsoftRestCacheKey,
+  computeTsoftRestCredHash,
+  createTsoftRestTokenContext,
+  getTsoftRestToken,
+  isTsoftTokenInvalidError,
+  normalizeTsoftRestDomain,
+  parseTsoftExpirationMs,
+  refreshTsoftRestToken,
+  type TsoftRestTokenContext,
+  type TsoftRestTokenD1Database,
+  type TsoftRestTokenD1Statement,
+  type TsoftRestTokenEntry,
+  type TsoftRestTokenRefreshResult,
+} from "./tsoft-rest-token.js";

@@ -51,6 +51,15 @@ export async function ensureOrdersHubSchema(db: D1Database): Promise<void> {
        printed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
        PRIMARY KEY (tenant_id, order_code)
      )`,
+    // Separate from cached payloads: a deleted label must still fence older in-flight DHL replies.
+    `CREATE TABLE IF NOT EXISTS orders_dhl_label_state (
+       tenant_id TEXT NOT NULL,
+       package_key TEXT NOT NULL,
+       request_id TEXT NOT NULL,
+       label_version TEXT NOT NULL,
+       updated_at TEXT NOT NULL,
+       PRIMARY KEY (tenant_id, package_key)
+     )`,
     `CREATE TABLE IF NOT EXISTS orders_label_cache (
        tenant_id TEXT NOT NULL,
        order_code TEXT NOT NULL,
@@ -153,6 +162,8 @@ export async function ensureOrdersHubSchema(db: D1Database): Promise<void> {
     `ALTER TABLE orders_packing ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE orders_packing ADD COLUMN shipment_package_id TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE orders_packing ADD COLUMN display_order_code TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE orders_packing ADD COLUMN manual_count INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE orders_packing ADD COLUMN tsoft_sync_status TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE orders_product_meta_cache ADD COLUMN external_product_id TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE orders_product_meta_cache ADD COLUMN size_label TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE orders_product_meta_cache ADD COLUMN desi REAL NOT NULL DEFAULT 0`,

@@ -51,6 +51,16 @@ import type {
   HrEmployeeRevealResponse,
   HrRevealScope,
   UpdateHrEmployeeInput,
+  WarehouseHealthResponse,
+  WarehouseLookupResponse,
+  WarehouseOverviewResponse,
+  WarehousePackCompleteRequestInput,
+  WarehousePackCompleteResponse,
+  WarehouseScanErrorRequestInput,
+  WarehouseScanErrorResponse,
+  WarehouseTsoftRetryResponse,
+  WarehouseTsoftSettingsResponse,
+  WarehouseTsoftStatusUpdateResponse,
 } from "@omni-commerce/shared-contracts";
 import type { ChannelConnectionSummary, ManagedUser } from "../types/ui";
 
@@ -792,6 +802,18 @@ export async function apiConnectSetStorefrontDealerGroup(
   });
 }
 
+export async function apiConnectSetStorefrontDefaultCategory(
+  gatewayUrl: string,
+  token: string,
+  id: string,
+  defaultCategoryId: string,
+): Promise<ApiCallResult<{ readonly storefront: StorefrontConnectionSummary | null }>> {
+  return requestGateway(gatewayUrl, token, `/api/v1/connect/storefronts/${encodeURIComponent(id)}/default-category`, {
+    method: "PATCH",
+    body: JSON.stringify({ defaultCategoryId }),
+  });
+}
+
 export async function apiConnectUpdateStorefrontRestV1(
   gatewayUrl: string,
   token: string,
@@ -1222,6 +1244,13 @@ export async function apiOrdersFetchDetail(
   );
 }
 
+export async function apiOrdersCheckLabelVersion(
+  gatewayUrl: string, token: string, packageKey: string, version: string,
+): Promise<ApiCallResult<{ readonly valid: boolean }>> {
+  return requestGateway(gatewayUrl, token, "/api/v1/orders/cargo-label/check-version",
+    { method: "POST", body: JSON.stringify({ packageKey, version }) }, 10000);
+}
+
 export async function apiOrdersFetchCargoLabel(
   gatewayUrl: string,
   token: string,
@@ -1327,11 +1356,13 @@ export async function apiOrdersFetchPicklist(
   token: string,
   scope: "normal" | "bayi",
   includeAll = false,
+  cursor?: string,
 ): Promise<ApiCallResult<PicklistResponse>> {
+  const cursorQuery = cursor ? `&cursor=${encodeURIComponent(cursor)}` : "";
   return requestGateway<PicklistResponse>(
     gatewayUrl,
     token,
-    `/api/v1/orders/picklist?scope=${scope}&all=${includeAll ? "1" : "0"}`,
+    `/api/v1/orders/picklist?scope=${scope}&all=${includeAll ? "1" : "0"}${cursorQuery}`,
     { method: "GET" },
     30000,
   );
@@ -1490,4 +1521,317 @@ export async function apiHrRevealEmployee(
     { method: "GET" },
     15000,
   );
+}
+
+export async function apiWarehouseHealth(
+  gatewayUrl: string,
+  token: string,
+): Promise<ApiCallResult<WarehouseHealthResponse>> {
+  return requestGateway<WarehouseHealthResponse>(
+    gatewayUrl,
+    token,
+    "/api/v1/warehouse/health",
+    { method: "GET" },
+    15000,
+  );
+}
+
+export async function apiWarehouseOverview(
+  gatewayUrl: string,
+  token: string,
+  forceRefresh = false,
+): Promise<ApiCallResult<WarehouseOverviewResponse>> {
+  const qs = forceRefresh ? "?refresh=1" : "";
+  return requestGateway<WarehouseOverviewResponse>(
+    gatewayUrl,
+    token,
+    `/api/v1/warehouse/overview${qs}`,
+    { method: "GET" },
+    25000,
+  );
+}
+
+export interface WarehouseLookupCallResult {
+  readonly ok: boolean;
+  readonly httpStatus?: number | undefined;
+  readonly isNetworkError?: boolean | undefined;
+  readonly errorCode?: string | undefined;
+  readonly errorMessage?: string | undefined;
+  readonly data?: WarehouseLookupResponse | undefined;
+}
+
+export async function apiWarehouseLookup(
+  gatewayUrl: string,
+  token: string,
+  input: {
+    readonly code: string;
+    readonly channelId?: string | undefined;
+    readonly forceRefresh?: boolean | undefined;
+  },
+): Promise<WarehouseLookupCallResult> {
+  const base = gatewayUrl.trim().replace(/\/$/, "");
+  if (!base) {
+    return { ok: false, isNetworkError: true, errorMessage: "Cloudflare Gateway adresi tanımlı değil." };
+  }
+  const params = new URLSearchParams({ code: input.code });
+  if (input.channelId) params.set("channelId", input.channelId);
+  if (input.forceRefresh) params.set("refresh", "1");
+
+  try {
+    const res = await fetch(`${base}/api/v1/warehouse/lookup?${params.toString()}`, {
+      method: "GET",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: AbortSignal.timeout(25000),
+    });
+    const json = (await res.json().catch(() => null)) as ApiEnvelope<WarehouseLookupResponse> | null;
+    if (!res.ok || !json?.ok) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        errorCode: json?.error?.code,
+        errorMessage: json?.error?.message ?? `Sunucu hatası (HTTP ${res.status}).`,
+        data: json?.data,
+      };
+    }
+    return { ok: true, httpStatus: res.status, data: json.data };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "TimeoutError") {
+      return { ok: false, isNetworkError: true, errorMessage: "Depo sorgusu zaman aşımına uğradı." };
+    }
+    return { ok: false, isNetworkError: true, errorMessage: "Cloudflare Gateway sunucusuna ulaşılamadı." };
+  }
+}
+
+export interface WarehousePackCompleteCallResult {
+  readonly ok: boolean;
+  readonly httpStatus?: number | undefined;
+  readonly isNetworkError?: boolean | undefined;
+  readonly errorCode?: string | undefined;
+  readonly errorMessage?: string | undefined;
+  readonly data?: WarehousePackCompleteResponse | undefined;
+}
+
+export async function apiWarehousePackComplete(
+  gatewayUrl: string,
+  token: string,
+  payload: WarehousePackCompleteRequestInput,
+): Promise<WarehousePackCompleteCallResult> {
+  const base = gatewayUrl.trim().replace(/\/$/, "");
+  if (!base) {
+    return { ok: false, isNetworkError: true, errorMessage: "Cloudflare Gateway adresi tanımlı değil." };
+  }
+  try {
+    const res = await fetch(`${base}/api/v1/warehouse/pack-complete`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(30000),
+    });
+    const json = (await res.json().catch(() => null)) as ApiEnvelope<WarehousePackCompleteResponse> | null;
+    if (!res.ok || !json?.ok) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        errorCode: json?.error?.code,
+        errorMessage: json?.error?.message ?? `Sunucu hatası (HTTP ${res.status}).`,
+        data: json?.data,
+      };
+    }
+    return { ok: true, httpStatus: res.status, data: json.data };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "TimeoutError") {
+      return {
+        ok: false,
+        isNetworkError: true,
+        errorMessage: "Paketleme isteği zaman aşımına uğradı. Sunucu durumu kontrol ediliyor.",
+      };
+    }
+    return {
+      ok: false,
+      isNetworkError: true,
+      errorMessage: "Bağlantı koptu veya sunucuya ulaşılamadı. Sunucu durumu kontrol ediliyor.",
+    };
+  }
+}
+
+export interface WarehouseScanErrorCallResult {
+  readonly ok: boolean;
+  readonly httpStatus?: number | undefined;
+  readonly errorCode?: string | undefined;
+  readonly errorMessage?: string | undefined;
+  readonly data?: WarehouseScanErrorResponse | undefined;
+}
+
+export async function apiWarehouseScanError(
+  gatewayUrl: string,
+  token: string,
+  payload: WarehouseScanErrorRequestInput,
+): Promise<WarehouseScanErrorCallResult> {
+  const base = gatewayUrl.trim().replace(/\/$/, "");
+  if (!base) {
+    return { ok: false, errorMessage: "Cloudflare Gateway adresi tanımlı değil." };
+  }
+  try {
+    const res = await fetch(`${base}/api/v1/warehouse/scan-error`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000),
+    });
+    const json = (await res.json().catch(() => null)) as ApiEnvelope<WarehouseScanErrorResponse> | null;
+    if (!res.ok || !json?.ok) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        errorCode: json?.error?.code,
+        errorMessage: json?.error?.message ?? `Sunucu hatası (HTTP ${res.status}).`,
+      };
+    }
+    return { ok: true, httpStatus: res.status, data: json.data };
+  } catch {
+    return { ok: false, errorMessage: "Hatalı okutma kaydı sunucuya iletilemedi." };
+  }
+}
+
+export interface WarehouseTsoftRetryCallResult {
+  readonly ok: boolean;
+  readonly httpStatus?: number | undefined;
+  readonly errorCode?: string | undefined;
+  readonly errorMessage?: string | undefined;
+  readonly data?: WarehouseTsoftRetryResponse | undefined;
+}
+
+export async function apiWarehouseTsoftRetry(
+  gatewayUrl: string,
+  token: string,
+  packageKey: string,
+): Promise<WarehouseTsoftRetryCallResult> {
+  const base = gatewayUrl.trim().replace(/\/$/, "");
+  if (!base) {
+    return { ok: false, errorMessage: "Cloudflare Gateway adresi tanımlı değil." };
+  }
+  try {
+    const res = await fetch(`${base}/api/v1/warehouse/tsoft-retry`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ packageKey }),
+      signal: AbortSignal.timeout(25000),
+    });
+    const json = (await res.json().catch(() => null)) as ApiEnvelope<WarehouseTsoftRetryResponse> | null;
+    if (!res.ok || !json?.ok) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        errorCode: json?.error?.code,
+        errorMessage: json?.error?.message ?? `Sunucu hatası (HTTP ${res.status}).`,
+      };
+    }
+    return { ok: true, httpStatus: res.status, data: json.data };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "TimeoutError") {
+      return { ok: false, errorMessage: "T-Soft tekrar gönderim isteği zaman aşımına uğradı." };
+    }
+    return { ok: false, errorMessage: "Cloudflare Gateway sunucusuna ulaşılamadı." };
+  }
+}
+
+export interface WarehouseTsoftSettingsCallResult {
+  readonly ok: boolean;
+  readonly httpStatus?: number | undefined;
+  readonly errorCode?: string | undefined;
+  readonly errorMessage?: string | undefined;
+  readonly data?: WarehouseTsoftSettingsResponse | undefined;
+}
+
+export async function apiOrdersGetWarehouseTsoftStatus(
+  gatewayUrl: string,
+  token: string,
+): Promise<WarehouseTsoftSettingsCallResult> {
+  const base = gatewayUrl.trim().replace(/\/$/, "");
+  if (!base) {
+    return { ok: false, errorMessage: "Cloudflare Gateway adresi tanımlı değil." };
+  }
+  try {
+    const res = await fetch(`${base}/api/v1/orders/settings/warehouse-tsoft-status`, {
+      method: "GET",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: AbortSignal.timeout(20000),
+    });
+    const json = (await res.json().catch(() => null)) as ApiEnvelope<WarehouseTsoftSettingsResponse> | null;
+    if (!res.ok || !json?.ok) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        errorCode: json?.error?.code,
+        errorMessage: json?.error?.message ?? `Sunucu hatası (HTTP ${res.status}).`,
+      };
+    }
+    return { ok: true, httpStatus: res.status, data: json.data };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "TimeoutError") {
+      return { ok: false, errorMessage: "T-Soft durum ayarları zaman aşımına uğradı." };
+    }
+    return { ok: false, errorMessage: "Cloudflare Gateway sunucusuna ulaşılamadı." };
+  }
+}
+
+export interface WarehouseTsoftStatusUpdateCallResult {
+  readonly ok: boolean;
+  readonly httpStatus?: number | undefined;
+  readonly errorCode?: string | undefined;
+  readonly errorMessage?: string | undefined;
+  readonly data?: WarehouseTsoftStatusUpdateResponse | undefined;
+}
+
+export async function apiOrdersSetWarehouseTsoftStatus(
+  gatewayUrl: string,
+  token: string,
+  channelId: string,
+  targetStatusId: string | null,
+): Promise<WarehouseTsoftStatusUpdateCallResult> {
+  const base = gatewayUrl.trim().replace(/\/$/, "");
+  if (!base) {
+    return { ok: false, errorMessage: "Cloudflare Gateway adresi tanımlı değil." };
+  }
+  try {
+    const res = await fetch(`${base}/api/v1/orders/settings/warehouse-tsoft-status`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ channelId, targetStatusId }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const json = (await res.json().catch(() => null)) as ApiEnvelope<WarehouseTsoftStatusUpdateResponse> | null;
+    if (!res.ok || !json?.ok) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        errorCode: json?.error?.code,
+        errorMessage: json?.error?.message ?? `Sunucu hatası (HTTP ${res.status}).`,
+      };
+    }
+    return { ok: true, httpStatus: res.status, data: json.data };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "TimeoutError") {
+      return { ok: false, errorMessage: "T-Soft durum ayarı kaydedilirken zaman aşımı oluştu." };
+    }
+    return { ok: false, errorMessage: "Cloudflare Gateway sunucusuna ulaşılamadı." };
+  }
 }

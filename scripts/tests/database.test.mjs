@@ -23,10 +23,10 @@ export { ensureOrdersHubSchema } from ${JSON.stringify(path.join(repoRoot, "work
 
 const suite = createSuite("VERITABANI & MIGRATION TESTLERI (DATABASE)");
 
-// 1. Fresh install: all 11 migrations apply cleanly
-await suite.test("Yeni kurulum: 0001..0011 tum migration dosyalari gercek SQLite uzerinde hatasiz uygulanir", () => {
+// 1. Fresh install: all 13 migrations apply cleanly
+await suite.test("Yeni kurulum: 0001..0013 tum migration dosyalari gercek SQLite uzerinde hatasiz uygulanir", () => {
   const { sqlite, migrationCount } = createRealD1();
-  assert.equal(migrationCount, 11, `11 migration bekleniyordu, ${migrationCount} uygulandi`);
+  assert.equal(migrationCount, 13, `13 migration bekleniyordu, ${migrationCount} uygulandi`);
 
   const tables = new Set(
     sqlite.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name),
@@ -43,17 +43,18 @@ await suite.test("Yeni kurulum: 0001..0011 tum migration dosyalari gercek SQLite
     "tsoft_variant_add_locks",
     "variant_repair_snapshots",
     "hr_employees",
+    "tsoft_rest_tokens",
   ]) {
     assert.ok(tables.has(required), `Zorunlu tablo eksik: ${required}`);
   }
 });
 
-// 2. Legacy upgrade path (0001..0004 -> seed data -> apply 0005..0010) with ZERO data loss
-await suite.test("Eski surumden guncelleme: 0001..0004 uzerine 0005..0010 uygulaninca mevcut veriler korunur", async () => {
+// 2. Legacy upgrade path (0001..0004 -> seed data -> apply 0005..0013) with ZERO data loss
+await suite.test("Eski surumden guncelleme: 0001..0004 uzerine 0005..0013 uygulaninca mevcut veriler korunur", async () => {
   const db = createRealD1({ maxMigration: 4 });
   assert.equal(db.migrationCount, 4);
 
-  // Seed legacy data before migrations 0005..0010
+  // Seed legacy data before migrations 0005..0013
   await db.d1
     .prepare(
       `INSERT INTO erp_connections (id, tenant_id, label, account_code, provider_code, encrypted_secrets, encryption_iv, config_json, is_enabled)
@@ -67,9 +68,9 @@ await suite.test("Eski surumden guncelleme: 0001..0004 uzerine 0005..0010 uygula
     )
     .run();
 
-  // Apply remaining migrations 0005..0011
+  // Apply remaining migrations 0005..0013
   const upgraded = db.applyMigrationsFrom(5);
-  assert.equal(upgraded.length, 7, "0005..0011 arasi 7 migration uygulanmali");
+  assert.equal(upgraded.length, 9, "0005..0013 arasi 9 migration uygulanmali");
 
   // Verify legacy row is 100% preserved and new column last_movement_at exists
   const row = await db.d1

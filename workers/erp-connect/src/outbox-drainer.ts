@@ -1,4 +1,4 @@
-import { decryptAesGcm, encryptAesGcm } from "@omni-commerce/core-security";
+import { createTsoftRestTokenContext, decryptAesGcm, encryptAesGcm } from "@omni-commerce/core-security";
 import type { OutboxClearResult, OutboxDrainResult } from "@omni-commerce/shared-contracts";
 import {
   buildUniqueVariantMatches,
@@ -61,6 +61,7 @@ interface StorefrontDbRow {
   readonly encrypted_credentials_json: string;
   readonly cached_token_encrypted: string | null;
   readonly token_expires_at: string | null;
+  readonly default_category_id?: string | null;
 }
 
 interface StorefrontCredentials {
@@ -2571,7 +2572,7 @@ export async function autoCreateMissingDraftProducts(
   const storefrontsRes = await db
     .prepare(
       `SELECT id, tenant_id, erp_connection_id, label, store_domain, api_version,
-              encrypted_credentials_json, cached_token_encrypted, token_expires_at
+              encrypted_credentials_json, cached_token_encrypted, token_expires_at, default_category_id
        FROM storefront_connections
        WHERE tenant_id = ? AND erp_connection_id = ? AND is_enabled = 1`,
     )
@@ -2695,9 +2696,6 @@ export async function autoCreateMissingDraftProducts(
     };
   }
 
-  // Standard category for all newly created T-Soft draft products (ID: 835 - Mağaza Ürünler)
-  const defaultCategoryId = "835";
-
   let checked = 0;
   let created = 0;
   let linked = 0;
@@ -2705,8 +2703,13 @@ export async function autoCreateMissingDraftProducts(
   let partialVariantDrafts = 0;
   const createdCodes: string[] = [];
   const errorNotes: string[] = [];
+  const noCategoryNotes: string[] = [];
+
+  const v1TokenCtx = createTsoftRestTokenContext({ db, tenantId, encryptionKey });
 
   for (const sf of storefronts) {
+    const defaultCategoryId = (sf.default_category_id ?? "").trim();
+    let skippedNoCategoryForSf = 0;
     let creds: StorefrontCredentials;
     try {
       creds = JSON.parse(await unsealSecret(sf.encrypted_credentials_json, encryptionKey)) as StorefrontCredentials;
@@ -2812,6 +2815,11 @@ export async function autoCreateMissingDraftProducts(
         continue;
       }
 
+      if (!defaultCategoryId) {
+        skippedNoCategoryForSf += 1;
+        continue;
+      }
+
       const displayTitle = cand.color_name?.trim()
         ? `${cand.product_name.trim()} - ${cand.color_name.trim()}`
         : cand.product_name.trim();
@@ -2860,6 +2868,7 @@ export async function autoCreateMissingDraftProducts(
       });
 
       const draftRes = await tsoftV1CreatePassiveDraftProduct({
+        tokenCtx: v1TokenCtx,
         storeDomain: sf.store_domain,
         username: v1User,
         password: v1Pass,
@@ -3047,6 +3056,12 @@ export async function autoCreateMissingDraftProducts(
         errorNotes.push(`${productCode}: ${draftRes.errorMsg ?? "oluşturulamadı"}`);
       }
     }
+    if (skippedNoCategoryForSf > 0) {
+      const sfDisplayName = sf.label?.trim() || sf.store_domain;
+      noCategoryNotes.push(
+        `${skippedNoCategoryForSf} yeni ürün açılmadı: ${sfDisplayName} için yeni ürün kategorisi seçilmemiş.`,
+      );
+    }
   }
 
   const detailMsg =
@@ -3056,11 +3071,14 @@ export async function autoCreateMissingDraftProducts(
           partialVariantDrafts > 0 ? `${partialVariantDrafts} üründe eksik/hatalı varyant` : "",
           linked > 0 ? `${linked} mevcut ürün eşleştirildi` : "",
           failed > 0 ? `${failed} hata (${errorNotes.slice(0, 2).join("; ")})` : "",
+          ...noCategoryNotes,
           createdCodes.length > 0 ? `[${createdCodes.join(", ")}]` : "",
         ]
           .filter(Boolean)
           .join(" · ")
-      : "T-Soft'ta eksik yeni ürün bulunamadı (veya REST v1 bilgisi eksik).";
+      : noCategoryNotes.length > 0
+        ? noCategoryNotes.join(" · ")
+        : "T-Soft'ta eksik yeni ürün bulunamadı (veya REST v1 bilgisi eksik).";
 
   if (created > 0 || linked > 0 || failed > 0) {
     const durationMs = Date.now() - startedAt;

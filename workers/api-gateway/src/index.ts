@@ -44,6 +44,7 @@ export interface GatewayBindings extends NotificationBindings {
   readonly ERP_CONNECT?: Fetcher;
   readonly ORDERS_HUB?: Fetcher;
   readonly HR_HUB?: Fetcher;
+  readonly WAREHOUSE_HUB?: Fetcher;
 }
 
 interface GatewayVariables {
@@ -1519,6 +1520,14 @@ app.post("/api/v1/events", requireAuth, async (c) => {
  * Connect Department Proxy -> Dedicated workers/erp-connect Service Binding.
  * Enforces JWT authentication, 'connect' department RBAC, and tenant isolation.
  */
+function decodeSubPathOnce(subPath: string): string | null {
+  try {
+    return decodeURI(subPath);
+  } catch {
+    return null;
+  }
+}
+
 app.all("/api/v1/connect/*", requireAuth, requireDepartment("connect"), async (c) => {
   if (!c.env.ERP_CONNECT) {
     return c.json(
@@ -1537,17 +1546,31 @@ app.all("/api/v1/connect/*", requireAuth, requireDepartment("connect"), async (c
   const session = c.get("session");
   const incomingUrl = new URL(c.req.url);
   const subPath = incomingUrl.pathname.replace(/^\/api\/v1\/connect/, "") || "/health";
+  const decodedSubPath = decodeSubPathOnce(subPath);
+  if (decodedSubPath === null) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "BAD_REQUEST",
+          message: "Geçersiz adres.",
+          retryable: false,
+        },
+      },
+      400,
+    );
+  }
   const method = c.req.method.toUpperCase();
 
   const isAdminOnlyConnectAction =
-    (method === "POST" && /^\/connections\/?$/.test(subPath)) ||
-    (method === "DELETE" && /^\/connections\/[^/]+\/?$/.test(subPath)) ||
-    (method === "POST" && /^\/connections\/[^/]+\/(auto-sync|test)\/?$/.test(subPath)) ||
-    (method === "POST" && /^\/outbox\/clear\/?$/.test(subPath)) ||
-    (method === "POST" && /^\/storefronts\/?$/.test(subPath)) ||
-    (method === "DELETE" && /^\/storefronts\/[^/]+\/?$/.test(subPath)) ||
-    (method === "PUT" && /^\/storefronts\/[^/]+\/(rest-v1|dealer-group)\/?$/.test(subPath)) ||
-    (method === "POST" && /^\/storefronts\/[^/]+\/test\/?$/.test(subPath));
+    (method === "POST" && /^\/connections\/?$/.test(decodedSubPath)) ||
+    (method === "DELETE" && /^\/connections\/[^/]+\/?$/.test(decodedSubPath)) ||
+    (method === "POST" && /^\/connections\/[^/]+\/(auto-sync|test)\/?$/.test(decodedSubPath)) ||
+    (method === "POST" && /^\/outbox\/clear\/?$/.test(decodedSubPath)) ||
+    (method === "POST" && /^\/storefronts\/?$/.test(decodedSubPath)) ||
+    (method === "DELETE" && /^\/storefronts\/[^/]+\/?$/.test(decodedSubPath)) ||
+    ((method === "PATCH" || method === "PUT") && /^\/storefronts\/[^/]+\/(rest-v1|dealer-group|default-category)\/?$/.test(decodedSubPath)) ||
+    (method === "POST" && /^\/storefronts\/[^/]+\/test\/?$/.test(decodedSubPath));
 
   if (isAdminOnlyConnectAction && session.role !== "super_admin") {
     return c.json(
@@ -1617,12 +1640,47 @@ app.all(
   const session = c.get("session");
   const incomingUrl = new URL(c.req.url);
   const subPath = incomingUrl.pathname.replace(/^\/api\/v1\/orders/, "") || "/health";
+  const decodedSubPath = decodeSubPathOnce(subPath);
+  if (decodedSubPath === null) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "BAD_REQUEST",
+          message: "Geçersiz adres.",
+          retryable: false,
+        },
+      },
+      400,
+    );
+  }
   const method = c.req.method.toUpperCase();
 
+  // Defense in depth: warehouse-only endpoints can NEVER be bypassed via /api/v1/orders/*
+  if (/^\/warehouse(?:[-/]|$)/i.test(decodedSubPath)) {
+    if (session.role !== "super_admin" && !session.departments.includes("warehouse")) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: "FORBIDDEN",
+            message: "Depo sorguları için depo departman yetkisi gereklidir.",
+            retryable: false,
+          },
+        },
+        403,
+      );
+    }
+  }
+
+  const normalizedSubPath = decodedSubPath.length > 1 ? decodedSubPath.replace(/\/+$/, "") : decodedSubPath;
+
   const isAdminOnlyOrdersAction =
-    (method === "POST" && /^\/channels\/?$/.test(subPath)) ||
-    (method === "DELETE" && /^\/channels\/[^/]+\/?$/.test(subPath)) ||
-    (method === "POST" && /^\/cancellations\/delete\/?$/.test(subPath));
+    (method === "POST" && normalizedSubPath === "/channels") ||
+    (method === "DELETE" && /^\/channels\/[^/]+$/.test(normalizedSubPath)) ||
+    (method === "POST" && normalizedSubPath === "/cancellations/delete") ||
+    normalizedSubPath === "/settings/warehouse-tsoft-status" ||
+    (method !== "GET" && normalizedSubPath === "/settings/n11-auto-approve");
 
   if (isAdminOnlyOrdersAction && session.role !== "super_admin") {
     return c.json(
@@ -1636,6 +1694,37 @@ app.all(
       },
       403,
     );
+  }
+
+  const isSuperAdmin = session.role === "super_admin";
+  const hasOrdersOrWarehouse =
+    session.departments.includes("orders") || session.departments.includes("warehouse");
+  if (!isSuperAdmin && !hasOrdersOrWarehouse) {
+    const hasOverviewOrChannels =
+      session.departments.includes("overview") || session.departments.includes("channels");
+    const hasChannels = session.departments.includes("channels");
+    const isAllowedReadRoute =
+      method === "GET" &&
+      (normalizedSubPath === "/health" ||
+        normalizedSubPath === "/channels" ||
+        normalizedSubPath === "/all-orders" ||
+        normalizedSubPath === "/report");
+    const isAllowedChannelTest =
+      method === "POST" && /^\/channels\/[^/]+\/test$/.test(normalizedSubPath);
+    const allowed = (hasOverviewOrChannels && isAllowedReadRoute) || (hasChannels && isAllowedChannelTest);
+    if (!allowed) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: "FORBIDDEN",
+            message: "Bu sipariş işlemi için yetkiniz bulunmuyor.",
+            retryable: false,
+          },
+        },
+        403,
+      );
+    }
   }
 
   const queryPackageKey = incomingUrl.searchParams.get("packageKey");
@@ -1656,7 +1745,12 @@ app.all(
     }
   }
 
-  const targetUrl = `https://orders-hub.internal/internal${subPath}${incomingUrl.search}`;
+  const forwardParams = new URLSearchParams(incomingUrl.search);
+  if (!isSuperAdmin && !hasOrdersOrWarehouse && method === "GET" && normalizedSubPath === "/report") {
+    forwardParams.set("readOnly", "1");
+  }
+  const forwardQuery = forwardParams.toString();
+  const targetUrl = `https://orders-hub.internal/internal${subPath}${forwardQuery ? `?${forwardQuery}` : ""}`;
 
   const headers = new Headers();
   const contentType = c.req.header("content-type");
@@ -1732,6 +1826,64 @@ app.all(
     }
 
     const upstream = await c.env.HR_HUB.fetch(targetUrl, init);
+    const responseBody = await upstream.text();
+    return new Response(responseBody, {
+      status: upstream.status,
+      headers: {
+        "content-type": upstream.headers.get("content-type") ?? "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+  },
+);
+
+/**
+ * Proxy all Warehouse (Depo) routes to the isolated warehouse-hub Worker via Service Binding.
+ * Strictly enforces JWT authentication, 'warehouse' department RBAC, and tenant isolation.
+ */
+app.all(
+  "/api/v1/warehouse/*",
+  requireAuth,
+  requireDepartment("warehouse"),
+  async (c) => {
+    if (!c.env.WAREHOUSE_HUB) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: "WAREHOUSE_HUB_UNBOUND",
+            message: "Depo servisi henüz bağlı değil (omni-commerce-warehouse-hub dağıtılmalı).",
+            retryable: true,
+          },
+        },
+        503,
+      );
+    }
+
+    const session = c.get("session");
+    const incomingUrl = new URL(c.req.url);
+    const subPath = incomingUrl.pathname.replace(/^\/api\/v1\/warehouse/, "") || "/health";
+    const method = c.req.method.toUpperCase();
+    const targetUrl = `https://warehouse-hub.internal/internal${subPath}${incomingUrl.search}`;
+
+    const headers = new Headers();
+    const contentType = c.req.header("content-type");
+    if (contentType) headers.set("content-type", contentType);
+    headers.set("x-internal-gateway", "omni-api-gateway");
+    headers.set("x-internal-tenant-id", session.tenantId);
+    headers.set("x-internal-actor", session.username);
+    headers.set("x-internal-role", session.role);
+    headers.set("x-correlation-id", c.get("correlationId"));
+
+    const init: RequestInit = {
+      method,
+      headers,
+    };
+    if (method !== "GET" && method !== "HEAD") {
+      init.body = await c.req.text();
+    }
+
+    const upstream = await c.env.WAREHOUSE_HUB.fetch(targetUrl, init);
     const responseBody = await upstream.text();
     return new Response(responseBody, {
       status: upstream.status,

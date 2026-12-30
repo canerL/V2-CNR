@@ -289,7 +289,7 @@ export const SaveCatalogModelInputSchema = z.object({
   desi: z.number().min(0).max(100000).default(0),
   isPublished: z.boolean().default(true),
   dealerActive: z.boolean().default(false),
-  dealerGroupCode: z.string().max(32).default("T9"),
+  dealerGroupCode: z.string().max(32).default(""),
   dealerPriceMinor: z.number().int().min(0).default(0),
   images: z.array(CatalogImageItemSchema).max(15).default([]),
   categoryIds: z.array(z.string().min(1).max(64)).max(50).default([]),
@@ -362,6 +362,7 @@ export interface StorefrontConnectionSummary {
   readonly restV1UsernameMasked?: string;
   readonly customerGroups: readonly StorefrontCustomerGroup[];
   readonly defaultDealerGroupId?: string;
+  readonly defaultCategoryId?: string;
   readonly isEnabled: boolean;
   readonly lastSyncAt?: string;
   readonly lastSyncStatus?: string;

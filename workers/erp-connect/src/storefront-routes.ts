@@ -17,7 +17,7 @@ import {
   type VariantRepairChangeItem,
   type VariantRepairCheckType,
 } from "@omni-commerce/shared-contracts";
-import { decryptAesGcm, encryptAesGcm } from "@omni-commerce/core-security";
+import { createTsoftRestTokenContext, decryptAesGcm, encryptAesGcm } from "@omni-commerce/core-security";
 import {
   buildUniqueVariantMatches,
   findUniqueVariantInList,
@@ -147,6 +147,7 @@ interface StorefrontDbRow {
   readonly cached_token_encrypted: string | null;
   readonly token_expires_at: string | null;
   readonly customer_groups_json: string;
+  readonly default_category_id?: string | null;
   readonly is_enabled: number;
   readonly last_sync_at: string | null;
   readonly last_sync_status: string | null;
@@ -252,6 +253,7 @@ async function toStorefrontSummary(
     ...(restV1UsernameMasked ? { restV1UsernameMasked } : {}),
     customerGroups: groups,
     ...(defaultDealerGroupId ? { defaultDealerGroupId } : {}),
+    ...(row.default_category_id?.trim() ? { defaultCategoryId: row.default_category_id.trim() } : {}),
     isEnabled: row.is_enabled === 1,
     ...(row.last_sync_at ? { lastSyncAt: row.last_sync_at } : {}),
     ...(row.last_sync_status ? { lastSyncStatus: row.last_sync_status } : {}),
@@ -437,6 +439,59 @@ storefrontRoutes.patch("/:id/dealer-group", async (c) => {
   return c.json({ ok: true, data: { storefront: summary } });
 });
 
+storefrontRoutes.patch("/:id/default-category", async (c) => {
+  if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
+    return c.json({ ok: false, error: { code: "CONFIG_ERROR", message: "DB veya anahtar eksik.", retryable: false } }, 503);
+  }
+  const tenantId = c.get("tenantId");
+  const id = c.req.param("id");
+  const body = (await c.req.json().catch(() => null)) as { defaultCategoryId?: unknown } | null;
+  if (!body || typeof body.defaultCategoryId !== "string") {
+    return c.json({ ok: false, error: { code: "INVALID_INPUT", message: "defaultCategoryId metin olmalıdır.", retryable: false } }, 422);
+  }
+  const nextCategoryId = body.defaultCategoryId.trim();
+  if (nextCategoryId.length > 64) {
+    return c.json({ ok: false, error: { code: "INVALID_INPUT", message: "Kategori kimliği en fazla 64 karakter olabilir.", retryable: false } }, 422);
+  }
+  const row = await c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
+    .bind(tenantId, id)
+    .first<StorefrontDbRow>();
+  if (!row) {
+    return c.json({ ok: false, error: { code: "NOT_FOUND", message: "Mağaza bağlantısı bulunamadı.", retryable: false } }, 404);
+  }
+  if (nextCategoryId) {
+    const cat = await c.env.DB.prepare(
+      `SELECT category_id FROM catalog_categories WHERE tenant_id = ? AND connection_id = ? AND category_id = ? AND is_active = 1 LIMIT 1`,
+    )
+      .bind(tenantId, row.erp_connection_id, nextCategoryId)
+      .first<{ category_id: string }>();
+    if (!cat) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: "CATEGORY_NOT_FOUND",
+            message: "Kategori bulunamadı. Önce kategorileri çekin.",
+            retryable: false,
+          },
+        },
+        422,
+      );
+    }
+  }
+  const nowIso = new Date().toISOString();
+  await c.env.DB.prepare(
+    `UPDATE storefront_connections SET default_category_id = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+  )
+    .bind(nextCategoryId, nowIso, tenantId, id)
+    .run();
+  const updated = await c.env.DB.prepare(`SELECT * FROM storefront_connections WHERE tenant_id = ? AND id = ? LIMIT 1`)
+    .bind(tenantId, id)
+    .first<StorefrontDbRow>();
+  const summary = updated ? await toStorefrontSummary(updated, c.env.ENCRYPTION_KEY) : null;
+  return c.json({ ok: true, data: { storefront: summary } });
+});
+
 storefrontRoutes.patch("/:id/rest-v1", async (c) => {
   if (!c.env.DB || !c.env.ENCRYPTION_KEY) {
     return c.json({ ok: false, error: { code: "CONFIG_ERROR", message: "DB veya anahtar eksik.", retryable: false } }, 503);
@@ -467,7 +522,12 @@ storefrontRoutes.patch("/:id/rest-v1", async (c) => {
 
   if (user && pass) {
     try {
-      await tsoftV1TestConnection(row.store_domain, user, pass);
+      const v1TokenCtx = createTsoftRestTokenContext({
+        db: c.env.DB,
+        tenantId,
+        encryptionKey: c.env.ENCRYPTION_KEY,
+      });
+      await tsoftV1TestConnection(v1TokenCtx, row.store_domain, user, pass);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "REST v1 girişi doğrulanamadı.";
       return c.json({ ok: false, error: { code: "TSOFT_V1_AUTH_FAILED", message: msg, retryable: true } }, 502);
@@ -537,7 +597,12 @@ storefrontRoutes.post("/:id/test", async (c) => {
       const creds = JSON.parse(await unsealSecret(row.encrypted_credentials_json, c.env.ENCRYPTION_KEY)) as StorefrontCredentials;
       if (creds.restV1Username?.trim() && creds.restV1Password?.trim()) {
         try {
-          await tsoftV1TestConnection(row.store_domain, creds.restV1Username, creds.restV1Password);
+          const v1TokenCtx = createTsoftRestTokenContext({
+            db: c.env.DB,
+            tenantId,
+            encryptionKey: c.env.ENCRYPTION_KEY,
+          });
+          await tsoftV1TestConnection(v1TokenCtx, row.store_domain, creds.restV1Username, creds.restV1Password);
           restV1Suffix = " · REST v1: Bağlı";
         } catch (v1Err) {
           const v1Msg = v1Err instanceof Error ? v1Err.message : "hatalı";
@@ -752,6 +817,7 @@ storefrontRoutes.get("/:id/live-product/:externalProductId", async (c) => {
       tsoftResolveReachableImageUrls(row.store_domain, rawMergedImages, singleProduct?.slug, singleProduct?.name),
       restV1User && restV1Pass
         ? tsoftV1FetchProductExtras(
+            createTsoftRestTokenContext({ db: c.env.DB, tenantId, encryptionKey: c.env.ENCRYPTION_KEY }),
             row.store_domain,
             restV1User,
             restV1Pass,
@@ -1163,6 +1229,7 @@ storefrontRoutes.post("/:id/pull-products", async (c) => {
       restV1User && restV1Pass && batchProductIds.length > 0
         ? await withTimeout(
             tsoftV1FetchProductsDealerBatch(
+              createTsoftRestTokenContext({ db: c.env.DB, tenantId, encryptionKey: c.env.ENCRYPTION_KEY }),
               row.store_domain,
               restV1User,
               restV1Pass,
@@ -1463,7 +1530,9 @@ async function resolveOrDiscoverExternalProductId(
       const v1User = parsedCreds.restV1Username?.trim() ?? "";
       const v1Pass = parsedCreds.restV1Password?.trim() ?? "";
       if (v1User && v1Pass) {
+        const v1TokenCtx = createTsoftRestTokenContext({ db, tenantId, encryptionKey });
         const byCodeV1 = await tsoftV1FindProductByCode(
+          v1TokenCtx,
           sfRow.store_domain,
           v1User,
           v1Pass,
@@ -2370,6 +2439,12 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
       }
     }
 
+    const pushV1TokenCtx = createTsoftRestTokenContext({
+      db: c.env.DB,
+      tenantId,
+      encryptionKey: c.env.ENCRYPTION_KEY,
+    });
+
     // 2. T-Soft REST v1 product/updateProducts (description HTML, desi, manual SEO SeoSettingsId=2)
     const hasDescription = typeof catRow.description_html === "string";
     const hasDesi = Number.isFinite(catRow.desi) && catRow.desi > 0;
@@ -2378,6 +2453,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
       try {
         if (restV1User && restV1Pass) {
           const detailRes = await tsoftV1UpdateProductDetails({
+            tokenCtx: pushV1TokenCtx,
             storeDomain: sfRow.store_domain,
             username: restV1User,
             password: restV1Pass,
@@ -2420,6 +2496,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
       try {
         if (restV1User && restV1Pass) {
           const catSync = await tsoftV1SyncProductCategories({
+            tokenCtx: pushV1TokenCtx,
             storeDomain: sfRow.store_domain,
             username: restV1User,
             password: restV1Pass,
@@ -2558,6 +2635,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         }
 
         const v1Rel = await tsoftV1UpdateRelatedProducts({
+          tokenCtx: pushV1TokenCtx,
           storeDomain: sfRow.store_domain,
           username: restV1User,
           password: restV1Pass,
@@ -2666,6 +2744,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
       try {
         if (restV1User && restV1Pass) {
           const filterSync = await tsoftV1SyncProductFilters({
+            tokenCtx: pushV1TokenCtx,
             storeDomain: sfRow.store_domain,
             username: restV1User,
             password: restV1Pass,
@@ -2735,6 +2814,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         let priceNote = "";
         if (restV1User && restV1Pass) {
           const v1Res = await tsoftV1UpdateDealerVisibilityAndPrice({
+            tokenCtx: pushV1TokenCtx,
             storeDomain: sfRow.store_domain,
             username: restV1User,
             password: restV1Pass,
@@ -2939,6 +3019,7 @@ storefrontRoutes.post("/:id/push-model", async (c) => {
         // Always prefer REST v1 working CDN URLs merged with v3 numeric IDs (same as live-product)
         if (restV1User && restV1Pass) {
           const v1After = await tsoftV1FetchProductExtras(
+            pushV1TokenCtx,
             sfRow.store_domain,
             restV1User,
             restV1Pass,
@@ -3150,7 +3231,14 @@ storefrontRoutes.post("/:id/toggle-dealer", async (c) => {
   }
 
   const sfGroupsMeta = parseCustomerGroupsBlob(sfRow.customer_groups_json);
-  const groupCode = (body.dealerGroupId || catRow?.dealer_group_code || sfGroupsMeta.defaultDealerGroupId || "").replace(/\D/g, "");
+  const pickNumericGroupId = (raw: string | null | undefined): string => {
+    const trimmed = (raw ?? "").trim();
+    return /^\d+$/.test(trimmed) ? trimmed : "";
+  };
+  const groupCode =
+    pickNumericGroupId(body.dealerGroupId) ||
+    pickNumericGroupId(catRow?.dealer_group_code) ||
+    pickNumericGroupId(sfGroupsMeta.defaultDealerGroupId);
   if (!groupCode) {
     return c.json(
       {
@@ -3206,7 +3294,13 @@ storefrontRoutes.post("/:id/toggle-dealer", async (c) => {
     let verifiedDisplay = "";
     let priceNote = "";
     if (restV1User && restV1Pass) {
+      const toggleV1TokenCtx = createTsoftRestTokenContext({
+        db: c.env.DB,
+        tenantId,
+        encryptionKey: c.env.ENCRYPTION_KEY,
+      });
       const v1Res = await tsoftV1UpdateDealerVisibilityAndPrice({
+        tokenCtx: toggleV1TokenCtx,
         storeDomain: sfRow.store_domain,
         username: restV1User,
         password: restV1Pass,

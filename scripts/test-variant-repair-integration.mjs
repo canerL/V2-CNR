@@ -25,7 +25,7 @@ fs.writeFileSync(
   entryFile,
   `
 export { Hono } from ${JSON.stringify(path.join(repoRoot, "workers/erp-connect/node_modules/hono/dist/index.js"))};
-export { encryptAesGcm } from ${JSON.stringify(path.join(repoRoot, "packages/core-security/src/index.ts"))};
+export { encryptAesGcm, createTsoftRestTokenContext } from ${JSON.stringify(path.join(repoRoot, "packages/core-security/src/index.ts"))};
 export { storefrontRoutes } from ${JSON.stringify(path.join(repoRoot, "workers/erp-connect/src/storefront-routes.ts"))};
 export {
   drainOutboxToStorefronts,
@@ -59,6 +59,7 @@ const mod = await import(pathToFileURL(outFile).href);
 const {
   Hono,
   encryptAesGcm,
+  createTsoftRestTokenContext,
   storefrontRoutes,
   drainOutboxToStorefronts,
   autoCreateMissingDraftProducts,
@@ -562,8 +563,8 @@ async function seedBase(d1, storeDomain, sfId, erpConnId, includeV1 = true) {
     .prepare(
       `INSERT OR REPLACE INTO storefront_connections (
          id, tenant_id, erp_connection_id, label, provider_code, store_domain, api_version,
-         encrypted_credentials_json, cached_token_encrypted, token_expires_at, is_enabled, created_at, updated_at
-       ) VALUES (?, 'tenant-1', ?, ?, 'tsoft_v3', ?, '2026-01', ?, ?, ?, 1, ?, ?)`,
+         encrypted_credentials_json, cached_token_encrypted, token_expires_at, default_category_id, is_enabled, created_at, updated_at
+       ) VALUES (?, 'tenant-1', ?, ?, 'tsoft_v3', ?, '2026-01', ?, ?, ?, '835', 1, ?, ?)`,
     )
     .bind(sfId, erpConnId, `Mock ${sfId}`, storeDomain, encCreds, encToken, futureExp, now, now)
     .run();
@@ -574,7 +575,7 @@ console.log("\n=== GERCEK SQLITE MIGRATION + MOCK T-SOFT ENTEGRASYON TESTLERI ==
 // TEST 1: A1 — Real schema has NO erp_sku_state.group_key; migration schema check tolerates extra harmless migrations and fails on missing required migration
 await runTest("A1: Gercek migration semasi, ekstra zararsiz migration toleransi, eksik zorunlu migration reddi ve ::/__/bos color_code", async () => {
   const { d1, sqlite, migrationCount, appliedFiles } = createRealD1FromMigrations();
-  assert.ok(migrationCount >= 11, `En az 11 migration bekleniyordu, ${migrationCount} yuklendi`);
+  assert.ok(migrationCount >= 12, `En az 12 migration bekleniyordu, ${migrationCount} yuklendi`);
   assertRequiredVariantRepairSchema(sqlite, appliedFiles);
 
   // Extra harmless migration MUST pass
@@ -1166,6 +1167,7 @@ await runTest("B3: 30 karakterde renk+beden soneki korunur ve 422 fallback sonra
   const store = world.ensureStore("mock-b3.test");
   // 1) tsoftV1CreatePassiveDraftProduct 30-char wsCode preserves -SIYAH
   const v1Res = await tsoftV1CreatePassiveDraftProduct({
+    tokenCtx: createTsoftRestTokenContext({ db: null, tenantId: "test-tenant", encryptionKey: "" }),
     storeDomain: "mock-b3.test",
     username: "u1",
     password: "p1",

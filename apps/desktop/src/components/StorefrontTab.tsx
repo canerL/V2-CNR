@@ -1,11 +1,17 @@
-import { Fragment, useState, type FormEvent } from "react";
-import type { ErpConnectionSummary, StorefrontConnectionSummary } from "@omni-commerce/shared-contracts";
+import { Fragment, useCallback, useEffect, useState, type FormEvent } from "react";
+import type {
+  CatalogCategoryNode,
+  ErpConnectionSummary,
+  StorefrontConnectionSummary,
+} from "@omni-commerce/shared-contracts";
 import {
   apiConnectDeleteStorefront,
+  apiConnectListCategories,
   apiConnectPullStorefrontCategories,
   apiConnectPullStorefrontProducts,
   apiConnectSaveStorefront,
   apiConnectSetStorefrontDealerGroup,
+  apiConnectSetStorefrontDefaultCategory,
   apiConnectTestStorefront,
   apiConnectUpdateStorefrontRestV1,
 } from "../utils/api";
@@ -47,6 +53,30 @@ export function StorefrontTab({
 
   const [busyId, setBusyId] = useState<string | null>(null);
   const [pullProgress, setPullProgress] = useState<string | null>(null);
+  const [categoriesByConn, setCategoriesByConn] = useState<Record<string, readonly CatalogCategoryNode[]>>({});
+
+  const loadCategoriesForConn = useCallback(
+    async (connectionId: string): Promise<void> => {
+      if (!connectionId) return;
+      const res = await apiConnectListCategories(gatewayUrl, sessionToken, connectionId);
+      if (!res.ok || !res.data) return;
+      const activeSorted = res.data
+        .filter((c) => c.isActive)
+        .slice()
+        .sort((a, b) => (a.fullPath || a.name).localeCompare(b.fullPath || b.name, "tr"));
+      setCategoriesByConn((prev) => ({ ...prev, [connectionId]: activeSorted }));
+    },
+    [gatewayUrl, sessionToken],
+  );
+
+  const uniqueErpConnKey = Array.from(new Set(storefronts.map((s) => s.erpConnectionId).filter(Boolean))).sort().join(",");
+  useEffect(() => {
+    if (!uniqueErpConnKey) return;
+    const connIds = uniqueErpConnKey.split(",");
+    for (const connId of connIds) {
+      void loadCategoriesForConn(connId);
+    }
+  }, [uniqueErpConnKey, loadCategoriesForConn]);
 
   async function handleSave(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -123,6 +153,7 @@ export function StorefrontTab({
         return;
       }
       await onRefreshStorefronts();
+      await loadCategoriesForConn(sf.erpConnectionId);
       onNotice(res.data.message);
     } finally {
       setBusyId(null);
@@ -436,6 +467,80 @@ export function StorefrontTab({
                               ))}
                             </select>
                           )}
+                          {(() => {
+                            const activeCategories = categoriesByConn[sf.erpConnectionId] ?? [];
+                            const savedCatId = (sf.defaultCategoryId ?? "").trim();
+                            const savedMissing = Boolean(
+                              savedCatId && !activeCategories.some((c) => c.categoryId === savedCatId),
+                            );
+                            return (
+                              <div style={{ display: "flex", flexDirection: "column", gap: "4px", marginTop: "4px" }}>
+                                <label
+                                  htmlFor={`default-cat-${sf.id}`}
+                                  style={{ fontSize: "11px", opacity: 0.75, fontWeight: 600 }}
+                                >
+                                  Yeni ürün kategorisi
+                                </label>
+                                {activeCategories.length === 0 && !savedCatId ? (
+                                  <span style={{ fontSize: "11px", opacity: 0.75 }}>Önce kategorileri çekin</span>
+                                ) : (
+                                  <select
+                                    id={`default-cat-${sf.id}`}
+                                    className="input"
+                                    style={{ padding: "5px 8px", fontSize: "12px" }}
+                                    aria-label="Yeni ürün kategorisi"
+                                    disabled={isBusy}
+                                    value={savedCatId}
+                                    onChange={async (e) => {
+                                      const val = e.target.value;
+                                      setBusyId(sf.id);
+                                      onError(null);
+                                      try {
+                                        const res = await apiConnectSetStorefrontDefaultCategory(
+                                          gatewayUrl,
+                                          sessionToken,
+                                          sf.id,
+                                          val,
+                                        );
+                                        if (!res.ok) {
+                                          onError(res.errorMessage ?? "Yeni ürün kategorisi kaydedilemedi.");
+                                          return;
+                                        }
+                                        await onRefreshStorefronts();
+                                        const picked = activeCategories.find((c) => c.categoryId === val);
+                                        onNotice(
+                                          picked
+                                            ? `Yeni ürün kategorisi "${picked.fullPath || picked.name}" olarak kaydedildi.`
+                                            : val
+                                              ? `Yeni ürün kategorisi "${val}" olarak kaydedildi.`
+                                              : "Yeni ürün kategorisi seçimi temizlendi.",
+                                        );
+                                      } finally {
+                                        setBusyId(null);
+                                      }
+                                    }}
+                                  >
+                                    <option value="">
+                                      {activeCategories.length === 0 ? "Önce kategorileri çekin" : "Kategori Seç..."}
+                                    </option>
+                                    {savedMissing && (
+                                      <option value={savedCatId}>{savedCatId} (listede yok)</option>
+                                    )}
+                                    {activeCategories.map((c) => (
+                                      <option key={c.categoryId} value={c.categoryId}>
+                                        {c.fullPath || c.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+                                {!savedCatId && (
+                                  <span style={{ fontSize: "11px", color: "#b45309", fontWeight: 500 }}>
+                                    Seçilene kadar yeni ürün açılmaz
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       </td>
                       <td style={{ maxWidth: "240px" }}>

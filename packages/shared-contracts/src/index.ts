@@ -6,3 +6,4 @@ export * from "./auth.js";
 export * from "./connect.js";
 export * from "./orders.js";
 export * from "./hr.js";
+export * from "./warehouse.js";

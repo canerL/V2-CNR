@@ -41,12 +41,19 @@ function discoverWorkers() {
     const name = nameMatch ? nameMatch[1].trim() : `omni-commerce-${entry.name}`;
     const needsEncryptionKey = /ENCRYPTION_KEY/.test(raw);
     const needsJwtSecret = /JWT_SECRET/.test(raw);
-    list.push({ key: entry.name, dir, name, needsEncryptionKey, needsJwtSecret });
+    const serviceDeps = Array.from(raw.matchAll(/^\s*service\s*=\s*"([^"]+)"/gm), (m) => m[1].trim());
+    list.push({ key: entry.name, dir, name, needsEncryptionKey, needsJwtSecret, serviceDeps });
   }
-  // Sub-workers deploy first; api-gateway ALWAYS deploys last (Service Bindings depend on sub-workers)
+  // Topological deploy order:
+  // 1) Base workers with no service bindings (e.g. erp-connect, hr-hub, orders-hub)
+  // 2) Dependent sub-workers (e.g. warehouse-hub -> orders-hub)
+  // 3) api-gateway ALWAYS deploys last (Service Bindings depend on all sub-workers)
   list.sort((a, b) => {
     if (a.key === "api-gateway" && b.key !== "api-gateway") return 1;
     if (b.key === "api-gateway" && a.key !== "api-gateway") return -1;
+    if (a.serviceDeps.includes(b.name) && !b.serviceDeps.includes(a.name)) return 1;
+    if (b.serviceDeps.includes(a.name) && !a.serviceDeps.includes(b.name)) return -1;
+    if (a.serviceDeps.length !== b.serviceDeps.length) return a.serviceDeps.length - b.serviceDeps.length;
     return a.key.localeCompare(b.key);
   });
   return list;

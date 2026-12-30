@@ -1,5 +1,13 @@
 import type { CargoQueryStep } from "@omni-commerce/shared-contracts";
 import type { AdapterOrderRecord, ResolvedChannelConfig } from "./adapters.js";
+import { summarizeCarrierResponse } from "./cargoQueryTrace.js";
+
+export type OfficialCarrierFailureKind =
+  | "transient"
+  | "identity_mismatch"
+  | "already_barcoded"
+  | "not_found"
+  | "validation";
 
 export interface OfficialCarrierLabelResult {
   readonly ok: boolean;
@@ -11,6 +19,7 @@ export interface OfficialCarrierLabelResult {
   readonly zplSize: string;
   readonly zplRotation: number;
   readonly pendingBranch?: boolean;
+  readonly failureKind?: OfficialCarrierFailureKind;
   readonly error?: string;
 }
 
@@ -236,7 +245,7 @@ async function dhlGetJwt(
         status: 200,
         ok: true,
         durationMs: 0,
-        requestPreview: `customerNumber=${creds.customerNumber}, identityType=1`,
+        requestPreview: "identityType=1",
         responsePreview: "Önbellekten geçerli JWT token kullanıldı",
       });
       return { jwt: cached.jwt };
@@ -289,8 +298,8 @@ async function dhlGetJwt(
     status: res.status,
     ok: res.status === 200 && Boolean(jwt),
     durationMs: res.durationMs,
-    requestPreview: `customerNumber=${creds.customerNumber}, identityType=1`,
-    responsePreview: jwt ? "JWT token alındı" : errText,
+    requestPreview: "identityType=1",
+    responsePreview: jwt ? "JWT token alındı" : summarizeCarrierResponse(res.rawText, res.status),
   });
   if (res.status !== 200 || !jwt) {
     return { error: `DHL / MNG oturum açılamadı: ${errText}` };
@@ -489,7 +498,225 @@ export async function lookupN11DhlShipment(
   return null;
 }
 
+function isTransientDhlStatus(status: number): boolean {
+  return status === 0 || status === 408 || status === 429 || status >= 500;
+}
+
+function parseDhlTransformedFlag(value: unknown): 0 | 1 | null {
+  if (value === 0 || value === false) return 0;
+  if (value === 1 || value === true) return 1;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed === "0") return 0;
+    if (trimmed === "1") return 1;
+  }
+  return null;
+}
+
+type DhlOrderValidation =
+  | { readonly kind: "open" }
+  | { readonly kind: "already_transformed"; readonly shipmentId: string }
+  | { readonly kind: "invalid"; readonly error: string };
+
+function validateDhlOrderQueryResponse(data: unknown, expectedRef: string): DhlOrderValidation {
+  const rawRows = (Array.isArray(data) ? data : [data]).filter(
+    (r): r is Record<string, unknown> => Boolean(r && typeof r === "object"),
+  );
+  if (rawRows.length === 0) {
+    return {
+      kind: "invalid",
+      error: `DHL mevcut sipariş sorgusu boş yanıt döndürdü; beklenen referans (${expectedRef}) doğrulanamadı.`,
+    };
+  }
+  const uniqueShipmentIds = new Set<string>();
+  const uniqueFlags = new Set<0 | 1 | null>();
+  for (const row of rawRows) {
+    const ord = (row.order && typeof row.order === "object" ? row.order : row) as Record<string, unknown>;
+    const retRef = String(ord.referenceId ?? "").trim().toUpperCase();
+    if (!retRef) {
+      return {
+        kind: "invalid",
+        error: `DHL mevcut sipariş sorgusu beklenen referansı (${expectedRef}) doğrulayamadı; mükerrer veya yanlış gönderi riskine karşı işlem durduruldu.`,
+      };
+    }
+    if (retRef !== expectedRef) {
+      return {
+        kind: "invalid",
+        error: `DHL mevcut sipariş sorgusu beklenen referans (${expectedRef}) yerine farklı referans (${retRef}) döndürdü; mükerrer veya yanlış gönderi riskine karşı işlem durduruldu.`,
+      };
+    }
+    const shId = String(ord.shipmentId ?? "").trim();
+    if (shId) uniqueShipmentIds.add(shId);
+    uniqueFlags.add(parseDhlTransformedFlag(ord.isTransformedToShipment));
+  }
+  if (rawRows.length > 1 && (uniqueShipmentIds.size > 1 || uniqueFlags.size > 1)) {
+    return {
+      kind: "invalid",
+      error: `DHL mevcut sipariş sorgusu (${expectedRef}) için birden fazla çelişkili kayıt döndürdü; yanlış gönderi riskine karşı işlem durduruldu.`,
+    };
+  }
+  const shipmentId = [...uniqueShipmentIds][0] || "";
+  const flag = [...uniqueFlags][0] ?? null;
+  if (flag === 1 || Boolean(shipmentId)) {
+    return { kind: "already_transformed", shipmentId };
+  }
+  if (flag === null) {
+    return {
+      kind: "invalid",
+      error: `DHL sipariş yanıtında gönderi dönüşüm durumu (isTransformedToShipment) eksik veya belirsiz (${expectedRef}); mükerrer gönderi riskine karşı barkod oluşturulmadı.`,
+    };
+  }
+  return { kind: "open" };
+}
+
+type DhlShipmentValidation =
+  | { readonly kind: "matched"; readonly shipmentId: string }
+  | { readonly kind: "invalid"; readonly error: string };
+
+function validateDhlShipmentQueryResponse(data: unknown, expectedRef: string): DhlShipmentValidation {
+  const rawRows = (Array.isArray(data) ? data : [data]).filter(
+    (r): r is Record<string, unknown> => Boolean(r && typeof r === "object"),
+  );
+  if (rawRows.length === 0) {
+    return {
+      kind: "invalid",
+      error: `DHL mevcut gönderi sorgusu boş yanıt döndürdü; beklenen referans (${expectedRef}) doğrulanamadı.`,
+    };
+  }
+  const uniqueShipmentIds = new Set<string>();
+  for (const row of rawRows) {
+    const sh = (row.shipment && typeof row.shipment === "object" ? row.shipment : row) as Record<string, unknown>;
+    const retRef = String(sh.referenceId ?? "").trim().toUpperCase();
+    if (!retRef) {
+      return {
+        kind: "invalid",
+        error: `DHL mevcut gönderi sorgusu beklenen referansı (${expectedRef}) doğrulayamadı; mükerrer veya yanlış gönderi riskine karşı işlem durduruldu.`,
+      };
+    }
+    if (retRef !== expectedRef) {
+      return {
+        kind: "invalid",
+        error: `DHL mevcut gönderi sorgusu beklenen referans (${expectedRef}) yerine farklı referans (${retRef}) döndürdü; mükerrer veya yanlış gönderi riskine karşı işlem durduruldu.`,
+      };
+    }
+    const shId = String(sh.shipmentId ?? "").trim();
+    if (shId) uniqueShipmentIds.add(shId);
+  }
+  if (uniqueShipmentIds.size > 1) {
+    return {
+      kind: "invalid",
+      error: `DHL mevcut gönderi sorgusu (${expectedRef}) için birden fazla çelişkili gönderi numarası döndürdü; işlem durduruldu.`,
+    };
+  }
+  return { kind: "matched", shipmentId: [...uniqueShipmentIds][0] || "" };
+}
+
+type DhlCreateBarcodeValidation =
+  | { readonly ok: true; readonly zpl: string; readonly barcode: string; readonly shipmentId: string }
+  | { readonly ok: false; readonly error: string; readonly failureKind: "identity_mismatch" | "validation"; readonly shipmentId: string; readonly barcode: string };
+
+function parseAndValidateDhlCreateBarcodeResponse(data: unknown, expectedRef: string): DhlCreateBarcodeValidation {
+  const entries = (Array.isArray(data) ? data : [data]).filter(
+    (entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"),
+  );
+  if (entries.length === 0) {
+    return {
+      ok: false,
+      error: `DHL barkod yanıtı boş veya geçersiz (${expectedRef}).`,
+      failureKind: "validation",
+      shipmentId: "",
+      barcode: expectedRef,
+    };
+  }
+  if (entries.length > 1) {
+    return {
+      ok: false,
+      error: `DHL barkod yanıtı (${expectedRef}) için birden fazla çelişkili kayıt döndürdü; etiket reddedildi.`,
+      failureKind: "identity_mismatch",
+      shipmentId: "",
+      barcode: expectedRef,
+    };
+  }
+  const it = entries[0]!;
+  const returnedRef = String(it.referenceId ?? "").trim().toUpperCase();
+  if (!returnedRef) {
+    return {
+      ok: false,
+      error: `DHL barkod yanıtında referenceId eksik; paket ve gönderi ilişkisi (${expectedRef}) doğrulanamadı.`,
+      failureKind: "identity_mismatch",
+      shipmentId: String(it.shipmentId || it.invoiceId || "").trim(),
+      barcode: expectedRef,
+    };
+  }
+  if (returnedRef !== expectedRef) {
+    return {
+      ok: false,
+      error: `DHL barkod yanıtı beklenen referans (${expectedRef}) yerine farklı referans (${returnedRef}) döndürdü; etiket reddedildi.`,
+      failureKind: "identity_mismatch",
+      shipmentId: String(it.shipmentId || it.invoiceId || "").trim(),
+      barcode: expectedRef,
+    };
+  }
+  const shipmentId = String(it.shipmentId || it.invoiceId || "").trim();
+  const bcs = Array.isArray(it.barcodes) ? (it.barcodes as Array<Record<string, unknown>>) : [];
+  const zplParts = bcs
+    .map((b) => (typeof b?.value === "string" ? b.value.trim() : ""))
+    .filter(Boolean);
+  const zpl = zplParts.join("\n");
+  const pieceBarcodes = bcs
+    .map((b) => String(b?.barcode ?? "").trim())
+    .filter(Boolean);
+  // Never promote an arbitrary first piece to the identity of a multi-piece response.
+  const barcode = bcs.length === 1 ? (pieceBarcodes[0] || expectedRef) : expectedRef;
+  if (!zpl || !/\^XA/i.test(zpl) || !/\^XZ/i.test(zpl)) {
+    return {
+      ok: false,
+      error: `DHL barkod yanıtında geçerli ZPL verisi bulunamadı (${expectedRef}).`,
+      failureKind: "validation",
+      shipmentId,
+      barcode,
+    };
+  }
+  if (!shipmentId && pieceBarcodes.length === 0) {
+    return {
+      ok: false,
+      error: `DHL barkod yanıtında gönderi numarası (shipmentId) veya parça barkodu doğrulanamadı (${expectedRef}); etiket kabul edilmedi.`,
+      failureKind: "identity_mismatch",
+      shipmentId: "",
+      barcode: expectedRef,
+    };
+  }
+  const zplUpper = zpl.toUpperCase();
+  const expectedTokens = [expectedRef, shipmentId, ...pieceBarcodes]
+    .map((t) => t.trim().toUpperCase())
+    .filter((t) => t.length >= 4);
+  if (!expectedTokens.some((tok) => zplUpper.includes(tok))) {
+    return {
+      ok: false,
+      error: `DHL barkod yanıtındaki ZPL içeriği beklenen paket/gönderi kimliğiyle (${expectedRef}) eşleşmedi; etiket reddedildi.`,
+      failureKind: "identity_mismatch",
+      shipmentId,
+      barcode,
+    };
+  }
+  return { ok: true, zpl, barcode, shipmentId };
+}
+
 export function dhlOrderIdentity(order: AdapterOrderRecord) {
+  if (order.channelProvider === "hepsiburada") {
+    const rawOrderUpper = (order.rawOrderCode || "").trim().toUpperCase();
+    const pkgUpper = (order.shipmentPackageId || "").trim().toUpperCase();
+    const trimmed = (order.trackingNumber || "").trim();
+    const upper = trimmed.toUpperCase();
+    const isVerifiedCargoBarcode =
+      Boolean(trimmed) &&
+      /^[A-Za-z0-9_-]{4,20}$/.test(trimmed) &&
+      (!rawOrderUpper || upper !== rawOrderUpper) &&
+      (!pkgUpper || upper !== pkgUpper);
+    // DHL/MNG official API does not publish a verified marketPlaceShortCode for Hepsiburada.
+    // Never fall back to shipmentPackageId or rawOrderCode when real cargo barcode is missing.
+    return { mpShort: "", mpSale: "", reference: isVerifiedCargoBarcode ? upper : "" };
+  }
   const mpShort =
     order.channelProvider === "trendyol"
       ? "TRND"
@@ -535,7 +762,10 @@ export async function fetchDhlMngOfficialLabel(
       barcode: "",
       zplSize: "4x4",
       zplRotation: 270,
-      error: "Geçerli sipariş referans kodu oluşturulamadı.",
+      error:
+        order.channelProvider === "hepsiburada"
+          ? "Hepsiburada paketi için doğrulanmış DHL referans/barkod kodu bulunamadı; resmi DHL etiketi oluşturulmadı."
+          : "Geçerli sipariş referans kodu oluşturulamadı.",
     };
   }
 
@@ -561,6 +791,7 @@ export async function fetchDhlMngOfficialLabel(
       barcode: reference,
       zplSize: "4x4",
       zplRotation: 270,
+      failureKind: "transient",
       error: auth.error || "DHL oturum açılamadı.",
     };
   }
@@ -592,12 +823,39 @@ export async function fetchDhlMngOfficialLabel(
       status: getOrderRes.status,
       ok: getOrderRes.status === 200,
       durationMs: getOrderRes.durationMs,
-      requestPreview: `referenceId=${reference}, cityCode=${cityCode}, districtCode=${districtCode}${mpShort ? `, mp=${mpShort}` : ""}`,
-      responsePreview: getOrderRes.rawText.slice(0, 1200) || extractDhlError(getOrderRes.data, getOrderRes.status),
+      requestPreview: `referenceId=${reference}${mpShort ? `, mp=${mpShort}` : ""}`,
+      responsePreview: summarizeCarrierResponse(getOrderRes.rawText, getOrderRes.status),
     });
     const shipment = getOrderRes.status === 404 && mpShort === "N11"
       ? await lookupN11DhlShipment(channel, reference, steps, jwt, order.secondaryTrackingNumber) : null;
-    const found = getOrderRes.status === 200 || Boolean(shipment);
+    let hbOrderVerified = getOrderRes.status === 200;
+    let hbMismatchError = "";
+    if (order.channelProvider === "hepsiburada" && getOrderRes.status === 200) {
+      const ordCheck = validateDhlOrderQueryResponse(getOrderRes.data, reference);
+      hbOrderVerified = ordCheck.kind !== "invalid";
+      if (ordCheck.kind === "invalid") hbMismatchError = ordCheck.error;
+    }
+    let hbShipFound = false;
+    if (getOrderRes.status === 404 && order.channelProvider === "hepsiburada") {
+      const hbShipPath = `/standardqueryapi/getshipment/${encodeURIComponent(reference)}`;
+      const hbShipRes = await dhlRequest(creds, hbShipPath, "GET", jwt);
+      if (hbShipRes.status === 200) {
+        const shipCheck = validateDhlShipmentQueryResponse(hbShipRes.data, reference);
+        hbShipFound = shipCheck.kind === "matched";
+        if (shipCheck.kind === "invalid") hbMismatchError = shipCheck.error;
+      }
+      steps?.push({
+        title: "DHL Salt-Okunur Gönderi Sorgusu (GET /standardqueryapi/getshipment)",
+        method: "GET",
+        url: `${DHL_API_BASE}${hbShipPath}`,
+        status: hbShipRes.status,
+        ok: hbShipFound,
+        durationMs: hbShipRes.durationMs,
+        requestPreview: `referenceId=${reference}`,
+        responsePreview: summarizeCarrierResponse(hbShipRes.rawText, hbShipRes.status),
+      });
+    }
+    const found = (order.channelProvider === "hepsiburada" ? hbOrderVerified : getOrderRes.status === 200) || Boolean(shipment) || hbShipFound;
     return {
       ok: found,
       carrier: "dhl",
@@ -605,7 +863,7 @@ export async function fetchDhlMngOfficialLabel(
       barcode: shipment?.piece || shipment?.reference || reference,
       zplSize: "4x4",
       zplRotation: 270,
-      ...(found ? {} : { error: "Salt-okunur sorguda mevcut DHL kaydı bulunamadı (yeni gönderi açılmadı)." }),
+      ...(found ? {} : { error: hbMismatchError || "Salt-okunur sorguda mevcut DHL kaydı bulunamadı (yeni gönderi açılmadı)." }),
     };
   }
 
@@ -658,38 +916,187 @@ export async function fetchDhlMngOfficialLabel(
     },
   };
 
-  const createRes = await dhlRequest(creds, "/standardcmdapi/createOrder", "POST", jwt, orderPayload);
-  if (createRes.status === 401) {
-    dhlJwtCache.delete(dhlJwtCacheKey(creds));
-  }
-  const createErrText = extractDhlError(createRes.data, createRes.status, createRes.rawText);
-  const alreadyExists = /\b3002\b|zaten\s+var|zaten\s+mevcut|duplicate|already\s+exists|daha\s+[oö]nce\s+kay[iı]tl[iı]/i.test(
-    createErrText,
-  );
-  steps?.push({
-    title: "DHL Sipariş Kaydı (POST /standardcmdapi/createOrder)",
-    method: "POST",
-    url: `${DHL_API_BASE}/standardcmdapi/createOrder`,
-    status: createRes.status,
-    ok: createRes.status === 200 || createRes.status === 201 || alreadyExists,
-    durationMs: createRes.durationMs,
-    requestPreview: `referenceId=${reference}, city=${cityCode || cityName}, packagingType=${packagingType}, desi=${desi}, kg=${kg}`,
-    responsePreview: createRes.rawText.slice(0, 600),
-  });
+  let skipCreateOrder = false;
+  if (order.channelProvider === "hepsiburada") {
+    const preOrderPath = `/standardqueryapi/getorder/${encodeURIComponent(reference)}`;
+    const preOrderRes = await dhlRequest(creds, preOrderPath, "GET", jwt);
+    if (preOrderRes.status === 401) {
+      dhlJwtCache.delete(dhlJwtCacheKey(creds));
+    }
+    steps?.push({
+      title: "Hepsiburada DHL Mevcut Kayıt Kontrolü (GET /standardqueryapi/getorder)",
+      method: "GET",
+      url: `${DHL_API_BASE}${preOrderPath}`,
+      status: preOrderRes.status,
+      ok: preOrderRes.status === 200 || preOrderRes.status === 404,
+      durationMs: preOrderRes.durationMs,
+      requestPreview: `referenceId=${reference}`,
+      responsePreview: summarizeCarrierResponse(preOrderRes.rawText, preOrderRes.status),
+    });
 
-  if (createRes.status !== 200 && createRes.status !== 201 && !alreadyExists) {
-    return {
-      ok: false,
-      carrier: "dhl",
-      reference,
-      barcode: reference,
-      zplSize: "4x4",
-      zplRotation: 270,
-      error: `DHL sipariş kaydı açılamadı: ${createErrText}`,
-    };
+    if (preOrderRes.status === 200) {
+      const ordCheck = validateDhlOrderQueryResponse(preOrderRes.data, reference);
+      if (ordCheck.kind === "invalid") {
+        return {
+          ok: false,
+          carrier: "dhl",
+          reference,
+          barcode: reference,
+          zplSize: "4x4",
+          zplRotation: 270,
+          pendingBranch: false,
+          failureKind: "identity_mismatch",
+          error: ordCheck.error,
+        };
+      }
+      if (ordCheck.kind === "already_transformed") {
+        const existingSh = ordCheck.shipmentId;
+        return {
+          ok: false,
+          carrier: "dhl",
+          reference,
+          barcode: reference,
+          ...(existingSh ? { shipmentId: existingSh } : {}),
+          zplSize: "4x4",
+          zplRotation: 270,
+          pendingBranch: false,
+          failureKind: "already_barcoded",
+          error: existingSh
+            ? `Bu Hepsiburada DHL gönderisi DHL sisteminde zaten barkodlanmış (Gönderi No: ${existingSh}). Mükerrer gönderi oluşturulmadı; etiketi DHL Online Şube'den yazdırabilirsiniz.`
+            : "Bu Hepsiburada DHL gönderisi DHL sisteminde zaten gönderiye dönüştürülmüş. Mükerrer gönderi oluşturulmadı; etiketi DHL Online Şube'den yazdırabilirsiniz.",
+        };
+      }
+      skipCreateOrder = true;
+    } else if (preOrderRes.status === 404) {
+      const preShipPath = `/standardqueryapi/getshipment/${encodeURIComponent(reference)}`;
+      const preShipRes = await dhlRequest(creds, preShipPath, "GET", jwt);
+      steps?.push({
+        title: "Hepsiburada DHL Mevcut Gönderi Kontrolü (GET /standardqueryapi/getshipment)",
+        method: "GET",
+        url: `${DHL_API_BASE}${preShipPath}`,
+        status: preShipRes.status,
+        ok: preShipRes.status === 200 || preShipRes.status === 404,
+        durationMs: preShipRes.durationMs,
+        requestPreview: `referenceId=${reference}`,
+        responsePreview: summarizeCarrierResponse(preShipRes.rawText, preShipRes.status),
+      });
+      if (preShipRes.status === 200) {
+        const shipCheck = validateDhlShipmentQueryResponse(preShipRes.data, reference);
+        if (shipCheck.kind === "invalid") {
+          return {
+            ok: false,
+            carrier: "dhl",
+            reference,
+            barcode: reference,
+            zplSize: "4x4",
+            zplRotation: 270,
+            pendingBranch: false,
+            failureKind: "identity_mismatch",
+            error: shipCheck.error,
+          };
+        }
+        const existingSh = shipCheck.shipmentId;
+        return {
+          ok: false,
+          carrier: "dhl",
+          reference,
+          barcode: reference,
+          ...(existingSh ? { shipmentId: existingSh } : {}),
+          zplSize: "4x4",
+          zplRotation: 270,
+          pendingBranch: false,
+          failureKind: "already_barcoded",
+          error: existingSh
+            ? `Bu Hepsiburada DHL gönderisi DHL sisteminde zaten mevcut (Gönderi No: ${existingSh}). Mükerrer gönderi oluşturulmadı; etiketi DHL Online Şube'den yazdırabilirsiniz.`
+            : "Bu Hepsiburada DHL gönderisi DHL sisteminde zaten mevcut. Mükerrer gönderi oluşturulmadı; etiketi DHL Online Şube'den yazdırabilirsiniz.",
+        };
+      } else if (preShipRes.status === 404) {
+        return {
+          ok: false,
+          carrier: "dhl",
+          reference,
+          barcode: reference,
+          zplSize: "4x4",
+          zplRotation: 270,
+          pendingBranch: false,
+          failureKind: "not_found",
+          error: `DHL sisteminde bu Hepsiburada kargo barkodu (${reference}) için mevcut sipariş veya gönderi kaydı bulunamadı (404). Resmi DHL eCommerce / MNG API dokümanlarında Hepsiburada için doğrulanmış pazaryeri kodu (marketPlaceShortCode) ve anlaşma eşleştirmesi bulunmadığından yeni gönderi açılmadı; etiketi Hepsiburada Satıcı Paneli veya DHL Online Şube üzerinden alabilirsiniz.`,
+        };
+      } else {
+        return {
+          ok: false,
+          carrier: "dhl",
+          reference,
+          barcode: reference,
+          zplSize: "4x4",
+          zplRotation: 270,
+          pendingBranch: false,
+          failureKind: isTransientDhlStatus(preShipRes.status) ? "transient" : "validation",
+          error: `DHL mevcut gönderi kontrolü başarısız (${extractDhlError(preShipRes.data, preShipRes.status, preShipRes.rawText)}); mükerrer gönderi riskine karşı yeni kayıt oluşturulmadı.`,
+        };
+      }
+    } else {
+      return {
+        ok: false,
+        carrier: "dhl",
+        reference,
+        barcode: reference,
+        zplSize: "4x4",
+        zplRotation: 270,
+        pendingBranch: false,
+        failureKind: isTransientDhlStatus(preOrderRes.status) ? "transient" : "validation",
+        error: `DHL mevcut sipariş kontrolü başarısız (${extractDhlError(preOrderRes.data, preOrderRes.status, preOrderRes.rawText)}); mükerrer gönderi riskine karşı yeni kayıt oluşturulmadı.`,
+      };
+    }
   }
 
-  if (options?.preRegisterOnly) {
+  if (!skipCreateOrder) {
+    const createRes = await dhlRequest(creds, "/standardcmdapi/createOrder", "POST", jwt, orderPayload);
+    if (createRes.status === 401) {
+      dhlJwtCache.delete(dhlJwtCacheKey(creds));
+    }
+    const createErrText = extractDhlError(createRes.data, createRes.status, createRes.rawText);
+    const alreadyExists = /\b3002\b|zaten\s+var|zaten\s+mevcut|duplicate|already\s+exists|daha\s+[oö]nce\s+kay[iı]tl[iı]/i.test(
+      createErrText,
+    );
+    steps?.push({
+      title: "DHL Sipariş Kaydı (POST /standardcmdapi/createOrder)",
+      method: "POST",
+      url: `${DHL_API_BASE}/standardcmdapi/createOrder`,
+      status: createRes.status,
+      ok: createRes.status === 200 || createRes.status === 201 || alreadyExists,
+      durationMs: createRes.durationMs,
+      requestPreview: `referenceId=${reference}, packagingType=${packagingType}, desi=${desi}, kg=${kg}`,
+      responsePreview: summarizeCarrierResponse(createRes.rawText, createRes.status),
+    });
+
+    if (createRes.status !== 200 && createRes.status !== 201 && !alreadyExists) {
+      return {
+        ok: false,
+        carrier: "dhl",
+        reference,
+        barcode: reference,
+        zplSize: "4x4",
+        zplRotation: 270,
+        error: `DHL sipariş kaydı açılamadı: ${createErrText}`,
+      };
+    }
+
+    if (options?.preRegisterOnly) {
+      return {
+        ok: true,
+        carrier: "dhl",
+        reference,
+        barcode: reference,
+        zplSize: "4x4",
+        zplRotation: 270,
+      };
+    }
+
+    if (!alreadyExists && (createRes.status === 200 || createRes.status === 201)) {
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  } else if (options?.preRegisterOnly) {
     return {
       ok: true,
       carrier: "dhl",
@@ -698,10 +1105,6 @@ export async function fetchDhlMngOfficialLabel(
       zplSize: "4x4",
       zplRotation: 270,
     };
-  }
-
-  if (!alreadyExists && (createRes.status === 200 || createRes.status === 201)) {
-    await new Promise((r) => setTimeout(r, 1500));
   }
 
   const barcodePayload = {
@@ -719,23 +1122,7 @@ export async function fetchDhlMngOfficialLabel(
     orderPieceList: [{ barcode: reference, desi, kg, content }],
   };
 
-  const parseBc = (res: { data: unknown }) => {
-    const entries = (Array.isArray(res.data) ? res.data : [res.data]) as (Record<string, unknown> | null)[];
-    const matching = entries.filter(entry => {
-      const returnedRef = String(entry?.referenceId ?? "").trim().toUpperCase();
-      return returnedRef ? returnedRef === reference : entries.length === 1;
-    });
-    const it = matching.length === 1 ? matching[0] : null;
-    const bcs = Array.isArray(it?.barcodes) ? (it.barcodes as Array<Record<string, unknown>>) : [];
-    const zpl = bcs
-      .map((b) => (typeof b?.value === "string" ? b.value : ""))
-      .filter(Boolean)
-      .join("\n");
-    // Never promote an arbitrary first piece to the identity of a multi-piece response.
-    const barcode = bcs.length === 1 ? String(bcs[0]?.barcode || reference).trim() : reference;
-    const shipmentId = String(it?.shipmentId || it?.invoiceId || "").trim();
-    return { zpl, barcode, shipmentId };
-  };
+  const parseBc = (res: { data: unknown }) => parseAndValidateDhlCreateBarcodeResponse(res.data, reference);
 
   let bcRes = await dhlRequest(creds, "/barcodecmdapi/createbarcode", "POST", jwt, barcodePayload);
   steps?.push({
@@ -746,7 +1133,7 @@ export async function fetchDhlMngOfficialLabel(
     ok: bcRes.status === 200 || bcRes.status === 201,
     durationMs: bcRes.durationMs,
     requestPreview: `referenceId=${reference}, packagingType=${packagingType}, desi=${desi}, kg=${kg}`,
-    responsePreview: bcRes.rawText.slice(0, 600),
+    responsePreview: summarizeCarrierResponse(bcRes.rawText, bcRes.status),
   });
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -762,7 +1149,7 @@ export async function fetchDhlMngOfficialLabel(
       ok: bcRes.status === 200 || bcRes.status === 201,
       durationMs: bcRes.durationMs,
       requestPreview: `referenceId=${reference}`,
-      responsePreview: bcRes.rawText.slice(0, 600),
+      responsePreview: summarizeCarrierResponse(bcRes.rawText, bcRes.status),
     });
   }
 
@@ -770,14 +1157,15 @@ export async function fetchDhlMngOfficialLabel(
 
   // Marketplace (N11/TRND) order stuck with isVerifiedOnMarketPlace=-1 -> cancel and re-create once
   if (
-    ((bcRes.status !== 200 && bcRes.status !== 201) || !parsed.zpl) &&
+    ((bcRes.status !== 200 && bcRes.status !== 201) || !parsed.ok) &&
     (mpShort === "N11" || mpShort === "TRND") &&
     /20001|PLATFORM\s+SATI[SŞ]\s+KODU|UYGUN\s+STATUDE\s+DEGIL/i.test(extractDhlError(bcRes.data, bcRes.status))
   ) {
     const qRes = await dhlRequest(creds, `/standardqueryapi/getorder/${encodeURIComponent(reference)}`, "GET", jwt);
+    const qCheck = qRes.status === 200 ? validateDhlOrderQueryResponse(qRes.data, reference) : null;
     const qObj = (Array.isArray(qRes.data) ? qRes.data[0] : qRes.data) as Record<string, unknown> | null;
     const ord = ((qObj?.order as Record<string, unknown>) || qObj) as Record<string, unknown> | null;
-    if (ord && Number(ord.isTransformedToShipment) === 0 && Number(ord.isVerifiedOnMarketPlace) === -1 && !ord.shipmentId) {
+    if (qCheck?.kind === "open" && ord && Number(ord.isVerifiedOnMarketPlace) === -1) {
       const cancelRes = await dhlRequest(creds, `/standardcmdapi/cancelorder/${encodeURIComponent(reference)}`, "PUT", jwt);
       if (cancelRes.status === 200 || cancelRes.status === 201 || cancelRes.status === 204) {
         await new Promise((r) => setTimeout(r, 1200));
@@ -791,40 +1179,89 @@ export async function fetchDhlMngOfficialLabel(
     }
   }
 
-  if ((bcRes.status !== 200 && bcRes.status !== 201) || !parsed.zpl) {
-    const bcErr = extractDhlError(bcRes.data, bcRes.status);
+  if ((bcRes.status === 200 || bcRes.status === 201) && !parsed.ok) {
+    return {
+      ok: false,
+      carrier: "dhl",
+      reference,
+      barcode: parsed.barcode || reference,
+      ...(parsed.shipmentId ? { shipmentId: parsed.shipmentId } : {}),
+      zplSize: "4x4",
+      zplRotation: 270,
+      pendingBranch: false,
+      failureKind: parsed.failureKind,
+      error: parsed.error,
+    };
+  }
+
+  if (bcRes.status !== 200 && bcRes.status !== 201) {
+    const bcErr = extractDhlError(bcRes.data, bcRes.status, bcRes.rawText);
     const pendingBranch = isRetryableDhlError(bcErr);
     const qRes = await dhlRequest(creds, `/standardqueryapi/getorder/${encodeURIComponent(reference)}`, "GET", jwt);
-    const qObj = (Array.isArray(qRes.data) ? qRes.data[0] : qRes.data) as Record<string, unknown> | null;
-    const ord = ((qObj?.order as Record<string, unknown>) || qObj) as Record<string, unknown> | null;
-    const existingSh = String(ord?.shipmentId || "").trim();
-    const alreadyShipped = Boolean(ord && Number(ord.isTransformedToShipment) === 1 && existingSh);
+    const qCheck = qRes.status === 200 ? validateDhlOrderQueryResponse(qRes.data, reference) : null;
 
     steps?.push({
       title: "DHL Sipariş Durum Sorgu (GET /standardqueryapi/getorder)",
       method: "GET",
       url: `${DHL_API_BASE}/standardqueryapi/getorder/${encodeURIComponent(reference)}`,
       status: qRes.status,
-      ok: qRes.status === 200,
+      ok: qRes.status === 200 && qCheck?.kind !== "invalid",
       durationMs: qRes.durationMs,
       requestPreview: `referenceId=${reference}`,
-      responsePreview: qRes.rawText.slice(0, 600),
+      responsePreview: summarizeCarrierResponse(qRes.rawText, qRes.status),
     });
 
+    if (qCheck?.kind === "invalid") {
+      return {
+        ok: false,
+        carrier: "dhl",
+        reference,
+        barcode: reference,
+        zplSize: "4x4",
+        zplRotation: 270,
+        pendingBranch: false,
+        failureKind: "identity_mismatch",
+        error: qCheck.error,
+      };
+    }
+
+    const existingSh = qCheck?.kind === "already_transformed" ? qCheck.shipmentId : "";
+    const alreadyShipped = qCheck?.kind === "already_transformed";
     const errText = alreadyShipped
-      ? `Bu gönderi DHL sisteminde zaten barkodlanmış (Gönderi No: ${existingSh}). DHL aynı gönderi için ikinci kez ZPL döndürmediğinden etiketi DHL Online Şube'den yazdırabilirsiniz.`
+      ? existingSh
+        ? `Bu gönderi DHL sisteminde zaten barkodlanmış (Gönderi No: ${existingSh}). DHL aynı gönderi için ikinci kez ZPL döndürmediğinden etiketi DHL Online Şube'den yazdırabilirsiniz.`
+        : "Bu gönderi DHL sisteminde zaten barkodlanmış. Etiketi DHL Online Şube'den yazdırabilirsiniz."
       : `DHL resmi barkod alınamadı: ${bcErr}`;
 
     return {
       ok: false,
       carrier: "dhl",
       reference,
-      barcode: parsed.barcode || reference,
-      shipmentId: existingSh || parsed.shipmentId,
+      barcode: reference,
+      ...(existingSh ? { shipmentId: existingSh } : {}),
       zplSize: "4x4",
       zplRotation: 270,
       pendingBranch: alreadyShipped ? false : pendingBranch,
+      failureKind: alreadyShipped
+        ? "already_barcoded"
+        : isTransientDhlStatus(bcRes.status)
+          ? "transient"
+          : "validation",
       error: errText,
+    };
+  }
+
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      carrier: "dhl",
+      reference,
+      barcode: reference,
+      zplSize: "4x4",
+      zplRotation: 270,
+      pendingBranch: false,
+      failureKind: parsed.failureKind,
+      error: parsed.error,
     };
   }
 
@@ -915,8 +1352,8 @@ async function hepsijetGetToken(
       status: res.status,
       ok,
       durationMs: Date.now() - t0,
-      requestPreview: `user=${creds.username}`,
-      responsePreview: ok ? "X-Auth-Token alındı" : text.slice(0, 400),
+      requestPreview: "auth=getToken",
+      responsePreview: ok ? "X-Auth-Token alındı" : summarizeCarrierResponse(text, res.status),
     });
     if (!ok) {
       return { error: `HepsiJet oturum açılamadı (HTTP ${res.status}).` };
@@ -931,8 +1368,8 @@ async function hepsijetGetToken(
       status: 0,
       ok: false,
       durationMs: Date.now() - t0,
-      requestPreview: `user=${creds.username}`,
-      responsePreview: msg,
+      requestPreview: "auth=getToken",
+      responsePreview: summarizeCarrierResponse(msg, 0),
     });
     return { error: `HepsiJet bağlantı hatası: ${msg}` };
   }
@@ -991,7 +1428,7 @@ async function hepsijetFetchZpl(
       ok: Boolean(zpl),
       durationMs: Date.now() - t0,
       requestPreview: `deliveryNo=${deliveryNo}`,
-      responsePreview: zpl ? `ZPL alındı (${zpl.length} karakter)` : text.slice(0, 500),
+      responsePreview: zpl ? `ZPL alındı (${zpl.length} karakter)` : summarizeCarrierResponse(text, res.status),
     });
     return { ok: Boolean(zpl), zpl, status: res.status };
   } catch (err) {
@@ -1003,7 +1440,7 @@ async function hepsijetFetchZpl(
       ok: false,
       durationMs: Date.now() - t0,
       requestPreview: `deliveryNo=${deliveryNo}`,
-      responsePreview: err instanceof Error ? err.message : String(err),
+      responsePreview: summarizeCarrierResponse(err instanceof Error ? err.message : String(err), 0),
     });
     return { ok: false, zpl: "", status: 0 };
   }
@@ -1243,8 +1680,8 @@ export async function fetchHepsijetOfficialLabel(
         status: r.status,
         ok,
         durationMs: Date.now() - t0,
-        requestPreview: `deliveryNo=${primaryRef}, district=${dName}`,
-        responsePreview: text.slice(0, 500),
+        requestPreview: `deliveryNo=${primaryRef}`,
+        responsePreview: summarizeCarrierResponse(text, r.status),
       });
       if (ok) break;
       lastErr = String(data?.message || data?.detail || `HTTP ${r.status}`).slice(0, 180);

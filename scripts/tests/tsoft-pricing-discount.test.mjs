@@ -26,7 +26,7 @@ fs.writeFileSync(
   entryFile,
   `
 export { Hono } from ${JSON.stringify(path.join(repoRoot, "workers/erp-connect/node_modules/hono/dist/index.js"))};
-export { encryptAesGcm } from ${JSON.stringify(path.join(repoRoot, "packages/core-security/src/index.ts"))};
+export { encryptAesGcm, createTsoftRestTokenContext } from ${JSON.stringify(path.join(repoRoot, "packages/core-security/src/index.ts"))};
 export { storefrontRoutes } from ${JSON.stringify(path.join(repoRoot, "workers/erp-connect/src/storefront-routes.ts"))};
 export {
   drainOutboxToStorefronts,
@@ -60,6 +60,7 @@ const mod = await import(pathToFileURL(outFile).href);
 const {
   Hono,
   encryptAesGcm,
+  createTsoftRestTokenContext,
   storefrontRoutes,
   drainOutboxToStorefronts,
   autoCreateMissingDraftProducts,
@@ -507,8 +508,8 @@ async function seedBaseDb(d1, { domain = "test-shop.tsoft.local", tenantId = "te
     .prepare(
       `INSERT OR REPLACE INTO storefront_connections (
          id, tenant_id, erp_connection_id, label, provider_code, store_domain, api_version,
-         encrypted_credentials_json, cached_token_encrypted, token_expires_at, is_enabled, created_at, updated_at
-       ) VALUES (?, ?, ?, 'Test Shop', 'tsoft_v3', ?, '2026-01', ?, ?, ?, 1, ?, ?)`,
+         encrypted_credentials_json, cached_token_encrypted, token_expires_at, default_category_id, is_enabled, created_at, updated_at
+       ) VALUES (?, ?, ?, 'Test Shop', 'tsoft_v3', ?, '2026-01', ?, ?, ?, '835', 1, ?, ?)`,
     )
     .bind(sfId, tenantId, connId, domain, sealedCreds, sealedToken, expiresAt, now, now)
     .run();
@@ -1335,7 +1336,9 @@ test("P17: tsoft-v1.ts indirimsiz varyanta ana ürünün indirimini kopyalamaz, 
   const prevFetch = globalThis.fetch;
   globalThis.fetch = world.mockFetch;
   try {
+    const tokenCtx = createTsoftRestTokenContext({ db: null, tenantId: "test-tenant", encryptionKey: "" });
     const draftRes = await tsoftV1CreatePassiveDraftProduct({
+      tokenCtx,
       storeDomain: domain,
       username: "testuser",
       password: "testpass",
@@ -1369,6 +1372,7 @@ test("P17: tsoft-v1.ts indirimsiz varyanta ana ürünün indirimini kopyalamaz, 
     // Also verify tsoftV1AddMissingSubProducts
     store.v1AddedSubProducts = [];
     const addRes = await tsoftV1AddMissingSubProducts({
+      tokenCtx,
       storeDomain: domain,
       username: "testuser",
       password: "testpass",

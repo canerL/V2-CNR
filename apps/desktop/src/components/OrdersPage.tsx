@@ -17,6 +17,7 @@ import {
   apiOrdersCargoQuery,
   apiOrdersDeleteCancellation,
   apiOrdersDeleteChannel,
+  apiOrdersCheckLabelVersion,
   apiOrdersFetchCargoLabel,
   apiOrdersFetchDetail,
   apiOrdersFetchPicklist,
@@ -42,9 +43,11 @@ import {
   ORDERS_CACHE_FRESH_MS,
   setCachedWarehouseReport,
 } from "../utils/ordersCache";
+import { retryPicklistMark, runPicklistPrint } from "../utils/picklistPrintFlow";
 import {
   formatPicklistSectionTitle,
   groupPicklistSectionItems,
+  isDhlOfficialLabelBlocked,
   printCargoLabel100x150,
   printPicklistA5,
 } from "../utils/ordersPrint";
@@ -198,7 +201,7 @@ const PROVIDER_META: ReadonlyArray<{
       {
         key: "dealerGroupCodes",
         label: "Bayi Üye Grubu Kodu (Opsiyonel)",
-        placeholder: "T9 (birden fazla ise T9,T12)",
+        placeholder: "Örn. T1 (birden fazla ise T1,T2)",
       },
     ],
   },
@@ -247,10 +250,18 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   const picklistReqSeqRef = useRef(0);
   const [picklistModalScope, setPicklistModalScope] = useState<"normal" | "bayi" | null>(null);
   const [picklistIncludeAll, setPicklistIncludeAll] = useState<boolean>(false);
+  const [picklistCursor, setPicklistCursor] = useState<string | undefined>(undefined);
   const [picklistLoading, setPicklistLoading] = useState<boolean>(false);
   const [picklistData, setPicklistData] = useState<PicklistResponse | null>(null);
   const [picklistPrinting, setPicklistPrinting] = useState<boolean>(false);
+  const [picklistRetryingMark, setPicklistRetryingMark] = useState<boolean>(false);
   const [picklistPrintedDone, setPicklistPrintedDone] = useState<boolean>(false);
+  const [picklistPendingMark, setPicklistPendingMark] = useState<{
+    readonly orderCodes: readonly string[];
+    readonly packageKeys?: readonly string[] | undefined;
+    readonly scope: "normal" | "bayi";
+    readonly printer?: string | undefined;
+  } | null>(null);
   const [picklistFeedback, setPicklistFeedback] = useState<{
     readonly type: "success" | "error";
     readonly message: string;
@@ -499,6 +510,13 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
 
   const handlePrintCurrentLabel = async () => {
     if (!labelData || !labelModalTarget || !sessionToken || labelPrinting || labelLoading) return;
+    if (isDhlOfficialLabelBlocked(labelData)) {
+      setLabelPrintFeedback({
+        type: "error",
+        message: labelData.note || "Resmi DHL etiketi alınamadığı için basit Code128 referans etiketi yazdırılamaz.",
+      });
+      return;
+    }
     const expectedKey = labelModalTarget.packageKey || labelModalTarget.orderCode;
     const actualKey = labelData.packageKey || labelData.orderCode;
     if (labelData.orderCode !== labelModalTarget.orderCode || (labelModalTarget.packageKey && labelData.packageKey && actualKey !== expectedKey)) {
@@ -512,6 +530,25 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     setLabelPrintFeedback(null);
     let sent = false;
     try {
+      // A second operator may have invalidated this preview since the modal opened.
+      if (labelData.labelVersion) {
+        const seq = labelReqSeqRef.current;
+        const check = await apiOrdersCheckLabelVersion(gatewayUrl, sessionToken, expectedKey, labelData.labelVersion);
+        if (seq !== labelReqSeqRef.current) return;
+        if (!check.ok || !check.data?.valid) {
+          if (check.ok && check.data?.valid === false) {
+            setLabelData({
+              ...labelData, official: false, format: "fallback", zpl: undefined,
+              note: "Bu etiket artık geçerli değil. API'den Yenile ile güncel etiketi alın.",
+            });
+          }
+          setLabelPrintFeedback({
+            type: "error",
+            message: "Etiketin güncelliği doğrulanamadı. Yazdırma durduruldu. API'den Yenile ile tekrar kontrol edin.",
+          });
+          return;
+        }
+      }
       const printRes = await printCargoLabel100x150({
         ...labelData, margin: { offsetXMm: marginX, offsetYMm: marginY, scalePct: marginScale },
       });
@@ -569,26 +606,65 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   };
 
   const closePicklistModal = useCallback(() => {
+    if (picklistPendingMark) {
+      const confirmed = window.confirm(
+        "Yazdırıldı kaydı yapılamadı. Kapatırsanız bu siparişler yeniden listelenir. Kapatılsın mı?",
+      );
+      if (!confirmed) return;
+    }
     picklistReqSeqRef.current += 1;
     setPicklistModalScope(null);
     setPicklistData(null);
+    setPicklistCursor(undefined);
     setPicklistLoading(false);
     setPicklistPrinting(false);
+    setPicklistRetryingMark(false);
     setPicklistPrintedDone(false);
+    setPicklistPendingMark(null);
     setPicklistFeedback(null);
-  }, []);
+  }, [picklistPendingMark]);
 
-  const handlePrintPicklist = async (scope: "normal" | "bayi", includeAll = false) => {
-    if (!sessionToken) return;
+  const applyPicklistMarkedToReport = useCallback(
+    (orderCodes: readonly string[], packageKeys: readonly string[] | undefined) => {
+      const nowIso = new Date().toISOString();
+      const actorLabel = currentUserName || "Kullanıcı";
+      invalidateOrdersCaches();
+      setReport((prev) => {
+        if (!prev) return prev;
+        const pkgSet = new Set(packageKeys ?? []);
+        const codeSet = new Set(orderCodes);
+        const nextRows = prev.rows.map((r) => {
+          const matched = pkgSet.size > 0 ? pkgSet.has(getOrderRowIdentity(r)) : codeSet.has(r.orderCode);
+          return matched
+            ? { ...r, picklistPrinted: true, picklistPrintedAt: nowIso, picklistPrintedBy: actorLabel }
+            : r;
+        });
+        const nextCounts = recalcPrintCounts(prev, nextRows, Boolean(appliedSearch));
+        const nextReport: OrdersReportResponse = { ...prev, rows: nextRows, counts: nextCounts };
+        const targetTab: OrderBoardTab = viewMode === "cargo_query" ? "pending" : viewMode;
+        setCachedWarehouseReport(targetTab, appliedSearch, nextReport);
+        return nextReport;
+      });
+      void loadReport(undefined, undefined, true, true);
+    },
+    [appliedSearch, currentUserName, loadReport, viewMode],
+  );
+
+  const handlePrintPicklist = async (scope: "normal" | "bayi", includeAll = false, cursor?: string) => {
+    if (!sessionToken || picklistPendingMark) return;
     const reqSeq = ++picklistReqSeqRef.current;
     setPicklistModalScope(scope);
     setPicklistIncludeAll(includeAll);
+    setPicklistCursor(cursor);
     setPicklistLoading(true);
     setPicklistData(null);
+    setPicklistPrinting(false);
     setPicklistPrintedDone(false);
+    setPicklistPendingMark(null);
+    setPicklistRetryingMark(false);
     setPicklistFeedback(null);
     setBannerError(null);
-    const res = await apiOrdersFetchPicklist(gatewayUrl, sessionToken, scope, includeAll);
+    const res = await apiOrdersFetchPicklist(gatewayUrl, sessionToken, scope, includeAll, cursor);
     if (reqSeq !== picklistReqSeqRef.current) return;
     setPicklistLoading(false);
     if (!res.ok || !res.data) {
@@ -602,66 +678,124 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
   };
 
   const handleExecutePicklistPrint = async () => {
-    if (!sessionToken || !picklistData || !picklistModalScope || picklistPrinting) return;
+    if (!sessionToken || !picklistData || !picklistModalScope || picklistPrinting || picklistPendingMark) return;
     if (picklistData.orderCount === 0) return;
+    const reqSeq = picklistReqSeqRef.current;
+    const snapshotData = picklistData;
+    const snapshotScope = picklistModalScope;
     setPicklistPrinting(true);
     setPicklistFeedback(null);
     try {
-      const printRes = await printPicklistA5(picklistData);
-      if (!printRes.ok) {
-        if (!printRes.cancelled) {
+      const flowResult = await runPicklistPrint({
+        print: () => printPicklistA5(snapshotData),
+        mark: async () => {
+          const markRes = await apiOrdersMarkPicklistPrinted(
+            gatewayUrl,
+            sessionToken,
+            snapshotData.orderCodes,
+            snapshotScope,
+            snapshotData.packageKeys,
+          );
+          return { ok: markRes.ok, error: markRes.errorMessage };
+        },
+      });
+      const isStale = reqSeq !== picklistReqSeqRef.current;
+      if (flowResult.status === "cancelled") {
+        return;
+      }
+      if (flowResult.status === "print_failed") {
+        if (!isStale) {
           setPicklistFeedback({
             type: "error",
-            message: printRes.error || "A5 toplama listesi yazdırılamadı.",
+            message: flowResult.error || "A5 toplama listesi yazdırılamadı.",
           });
         }
         return;
       }
-
-      const nowIso = new Date().toISOString();
-      const actorLabel = currentUserName || "Kullanıcı";
-      const markRes = await apiOrdersMarkPicklistPrinted(
-        gatewayUrl,
-        sessionToken,
-        picklistData.orderCodes,
-        picklistModalScope,
-        picklistData.packageKeys,
-      );
-
-      invalidateOrdersCaches();
-      setReport((prev) => {
-        if (!prev) return prev;
-        const pkgSet = new Set(picklistData.packageKeys ?? []);
-        const codeSet = new Set(picklistData.orderCodes);
-        const nextRows = prev.rows.map((r) => {
-          const matched = pkgSet.size > 0 ? pkgSet.has(getOrderRowIdentity(r)) : codeSet.has(r.orderCode);
-          return matched
-            ? { ...r, picklistPrinted: true, picklistPrintedAt: nowIso, picklistPrintedBy: actorLabel }
-            : r;
+      if (flowResult.status === "marked") {
+        applyPicklistMarkedToReport(snapshotData.orderCodes, snapshotData.packageKeys);
+        if (!isStale) {
+          setPicklistPendingMark(null);
+          setPicklistPrintedDone(true);
+          setPicklistFeedback({
+            type: "success",
+            message: "Yazdırıldı olarak kaydedildi (A5)",
+            ...(flowResult.printer ? { detail: `Yazıcı: ${flowResult.printer}` } : {}),
+          });
+        }
+        return;
+      }
+      const markFailedMessage =
+        "Liste yazıcıya gönderildi ama yazdırıldı kaydı yapılamadı. Tekrar yazdırmayın, kaydı yeniden deneyin.";
+      if (isStale) {
+        setBannerError(markFailedMessage);
+      } else {
+        setPicklistPendingMark({
+          orderCodes: snapshotData.orderCodes,
+          packageKeys: snapshotData.packageKeys,
+          scope: snapshotScope,
+          printer: flowResult.printer,
         });
-        const nextCounts = recalcPrintCounts(prev, nextRows, Boolean(appliedSearch));
-        const nextReport: OrdersReportResponse = { ...prev, rows: nextRows, counts: nextCounts };
-        const targetTab: OrderBoardTab = viewMode === "cargo_query" ? "pending" : viewMode;
-        setCachedWarehouseReport(targetTab, appliedSearch, nextReport);
-        return nextReport;
-      });
-
-      setPicklistPrintedDone(true);
-      setPicklistFeedback({
-        type: "success",
-        message: markRes.ok
-          ? "Yazdırıldı olarak kaydedildi (A5)"
-          : "Yazıcıya gönderildi (kayıt yenileniyor)",
-        ...(printRes.printer ? { detail: `Yazıcı: ${printRes.printer}` } : {}),
-      });
-      void loadReport(undefined, undefined, true, true);
-    } catch (err) {
-      setPicklistFeedback({
-        type: "error",
-        message: err instanceof Error ? err.message : "A5 yazdırma sırasında hata oluştu.",
-      });
+        setPicklistFeedback({
+          type: "error",
+          message: markFailedMessage,
+          ...(flowResult.printer ? { detail: `Yazıcı: ${flowResult.printer}` } : {}),
+        });
+      }
     } finally {
-      setPicklistPrinting(false);
+      if (reqSeq === picklistReqSeqRef.current) {
+        setPicklistPrinting(false);
+      }
+    }
+  };
+
+  const handleRetryPicklistMark = async () => {
+    if (!sessionToken || !picklistPendingMark || picklistRetryingMark) return;
+    const reqSeq = picklistReqSeqRef.current;
+    const pending = picklistPendingMark;
+    setPicklistRetryingMark(true);
+    try {
+      const retryResult = await retryPicklistMark({
+        mark: async () => {
+          const markRes = await apiOrdersMarkPicklistPrinted(
+            gatewayUrl,
+            sessionToken,
+            pending.orderCodes,
+            pending.scope,
+            pending.packageKeys,
+          );
+          return { ok: markRes.ok, error: markRes.errorMessage };
+        },
+      });
+      const isStale = reqSeq !== picklistReqSeqRef.current;
+      if (retryResult.status === "marked") {
+        applyPicklistMarkedToReport(pending.orderCodes, pending.packageKeys);
+        if (!isStale) {
+          setPicklistPendingMark(null);
+          setPicklistPrintedDone(true);
+          setPicklistFeedback({
+            type: "success",
+            message: "Yazdırıldı olarak kaydedildi (A5)",
+            ...(pending.printer ? { detail: `Yazıcı: ${pending.printer}` } : {}),
+          });
+        }
+        return;
+      }
+      const markFailedMessage =
+        "Liste yazıcıya gönderildi ama yazdırıldı kaydı yapılamadı. Tekrar yazdırmayın, kaydı yeniden deneyin.";
+      if (isStale) {
+        setBannerError(markFailedMessage);
+      } else {
+        setPicklistFeedback({
+          type: "error",
+          message: markFailedMessage,
+          ...(pending.printer ? { detail: `Yazıcı: ${pending.printer}` } : {}),
+        });
+      }
+    } finally {
+      if (reqSeq === picklistReqSeqRef.current) {
+        setPicklistRetryingMark(false);
+      }
     }
   };
 
@@ -690,9 +824,10 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
     const nowIso = new Date().toISOString();
     const actorLabel = (currentUserName || "").trim() || "-";
     const rowId = getOrderRowIdentity(row);
-    updateRowPicklistPrintState(rowId, true, nowIso, actorLabel);
     const res = await apiOrdersMarkPicklistPrinted(gatewayUrl, sessionToken, [row.orderCode], "bayi", [rowId]);
-    if (!res.ok) {
+    if (res.ok) {
+      updateRowPicklistPrintState(rowId, true, nowIso, actorLabel);
+    } else {
       setBannerError(res.errorMessage || "Yazdırıldı bilgisi kaydedilemedi.");
     }
     void loadReport(undefined, undefined, true, true);
@@ -1318,6 +1453,12 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
             </div>
           )}
 
+          {viewMode === "cancelled" && report?.hasMore && (
+            <div className="orders-alert orders-alert-warn" style={{ display: "block" }}>
+              İlk 500 iptal gösteriliyor. Diğerleri için sipariş numarasıyla arayın.
+            </div>
+          )}
+
           {filteredRows.length === 0 ? (
             <div className="empty-state">
               {loading
@@ -1692,6 +1833,22 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                     </div>
                   ) : labelData.format === "zpl" && zplPreviewUrl ? (
                     <img src={zplPreviewUrl} alt="ZPL Kargo Barkodu" className="orders-label-img" />
+                  ) : isDhlOfficialLabelBlocked(labelData) ? (
+                    <div
+                      role="alert"
+                      style={{
+                        padding: "14px",
+                        borderRadius: "8px",
+                        background: "rgba(239, 68, 68, 0.14)",
+                        border: "1px solid rgba(239, 68, 68, 0.45)",
+                        color: "#fecaca",
+                        fontSize: "13px",
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      <strong>Resmi DHL Barkodu Alınamadı:</strong>{" "}
+                      {labelData.note || "Basit Code128 referans etiketi resmi DHL barkodu yerine yazdırılamaz."}
+                    </div>
                   ) : labelData.fallbackData ? (
                     <div className="orders-fb-preview">
                       <div className="orders-fb-head">
@@ -1776,18 +1933,24 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                     </div>
                   )}
                   <div className="orders-label-btn-row">
-                    <button
-                      type="button"
-                      className={`btn ${labelPrintFeedback?.type === "success" ? "btn-success" : "btn-primary"}`}
-                      disabled={labelPrinting || Boolean(labelData.format === "zpl" && zplEffectiveError)}
-                      onClick={() => void handlePrintCurrentLabel()}
-                    >
-                      {labelPrinting
-                        ? "Yazdırılıyor..."
-                        : labelData.printedAt
-                          ? "✓ Tekrar Yazdır (100x150mm)"
-                          : "Yazdır (100x150mm)"}
-                    </button>
+                    {isDhlOfficialLabelBlocked(labelData) ? (
+                      <button type="button" className="btn btn-primary" disabled>
+                        Resmi DHL Etiketi Gerekli
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className={`btn ${labelPrintFeedback?.type === "success" ? "btn-success" : "btn-primary"}`}
+                        disabled={labelPrinting || Boolean(labelData.format === "zpl" && zplEffectiveError)}
+                        onClick={() => void handlePrintCurrentLabel()}
+                      >
+                        {labelPrinting
+                          ? "Yazdırılıyor..."
+                          : labelData.printedAt
+                            ? "✓ Tekrar Yazdır (100x150mm)"
+                            : "Yazdır (100x150mm)"}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-secondary"
@@ -1845,93 +2008,175 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
             </div>
 
             <div className="modal-body orders-picklist-body">
-              <div className="orders-picklist-toolbar">
-                <div className="orders-picklist-toolbar-row">
-                  {picklistData && picklistData.orderCount > 0 && (
-                    <button
-                      type="button"
-                      className={`orders-picklist-print-btn ${picklistPrintedDone ? "is-printed" : ""}`}
-                      disabled={picklistPrinting || picklistLoading}
-                      onClick={() => void handleExecutePicklistPrint()}
-                    >
-                      {picklistPrinting
-                        ? "Yazdırılıyor..."
-                        : picklistPrintedDone
-                          ? `✓ Tekrar Yazdır (A5 · ${picklistData.orderCount} sipariş / ${picklistData.totalQty} adet)`
-                          : `🖨️ Yazdır (A5 · ${picklistData.orderCount} sipariş / ${picklistData.totalQty} adet)`}
-                    </button>
-                  )}
-                  {picklistFeedback ? (
-                    <span
-                      className={`orders-picklist-status ${
-                        picklistFeedback.type === "success" ? "is-ok" : "is-err"
-                      }`}
-                    >
-                      {picklistFeedback.type === "success" ? "✓ " : "! "}
-                      {picklistFeedback.message}
-                      {picklistFeedback.detail ? ` · ${picklistFeedback.detail}` : ""}
-                    </span>
-                  ) : (
-                    <span className="orders-picklist-info">
-                      {picklistIncludeAll
-                        ? "Tüm bekleyen siparişler gösteriliyor."
-                        : picklistModalScope === "bayi"
-                          ? "Henüz yazdırılmamış yeni bayi siparişleri."
-                          : "Kargo barkodu ve listesi henüz yazdırılmamış yeni siparişler."}
-                    </span>
-                  )}
-                </div>
-                <div className="orders-picklist-toolbar-row">
-                  {!picklistIncludeAll ? (
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      disabled={picklistLoading}
-                      onClick={() => void handlePrintPicklist(picklistModalScope, true)}
-                    >
-                      Önceki yazdırılanları da göster
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      disabled={picklistLoading}
-                      onClick={() => void handlePrintPicklist(picklistModalScope, false)}
-                    >
-                      Sadece yeni siparişleri göster
-                    </button>
-                  )}
-                  <button type="button" className="btn btn-secondary" onClick={closePicklistModal}>
-                    Kapat
-                  </button>
-                </div>
-              </div>
+              {(() => {
+                const incompleteList = picklistData?.incompletePackages ?? [];
+                const batchCount = picklistData ? picklistData.orderCount + incompleteList.length : 0;
+                const hasNextGroup = Boolean(picklistData?.nextCursor);
+                const hasIncomplete = incompleteList.length > 0;
+                const hasPendingMark = Boolean(picklistPendingMark);
+                const actionLocked = picklistLoading || picklistPrinting || hasPendingMark || picklistRetryingMark;
+                return (
+                  <>
+                    <div className="orders-picklist-toolbar">
+                      <div className="orders-picklist-toolbar-row">
+                        {picklistData && picklistData.orderCount > 0 && (
+                          <button
+                            type="button"
+                            className={`orders-picklist-print-btn ${picklistPrintedDone ? "is-printed" : ""}`}
+                            disabled={actionLocked}
+                            onClick={() => void handleExecutePicklistPrint()}
+                          >
+                            {picklistPrinting
+                              ? "Yazdırılıyor..."
+                              : picklistPrintedDone
+                                ? `✓ Tekrar Yazdır (A5 · ${picklistData.orderCount} sipariş / ${picklistData.totalQty} adet)`
+                                : `🖨️ Yazdır (A5 · ${picklistData.orderCount} sipariş / ${picklistData.totalQty} adet)`}
+                          </button>
+                        )}
+                        {hasPendingMark && (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={picklistRetryingMark}
+                            onClick={() => void handleRetryPicklistMark()}
+                          >
+                            {picklistRetryingMark ? "Kaydediliyor..." : "Kaydı yeniden dene"}
+                          </button>
+                        )}
+                        {picklistFeedback ? (
+                          <span
+                            className={`orders-picklist-status ${
+                              picklistFeedback.type === "success" ? "is-ok" : "is-err"
+                            }`}
+                          >
+                            {picklistFeedback.type === "success" ? "✓ " : "! "}
+                            {picklistFeedback.message}
+                            {picklistFeedback.detail ? ` · ${picklistFeedback.detail}` : ""}
+                          </span>
+                        ) : (
+                          <span className="orders-picklist-info">
+                            {picklistIncludeAll
+                              ? "Tüm bekleyen siparişler gösteriliyor."
+                              : picklistModalScope === "bayi"
+                                ? "Henüz yazdırılmamış yeni bayi siparişleri."
+                                : "Kargo barkodu ve listesi henüz yazdırılmamış yeni siparişler."}
+                          </span>
+                        )}
+                      </div>
+                      <div className="orders-picklist-toolbar-row">
+                        {!picklistIncludeAll ? (
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            disabled={actionLocked}
+                            onClick={() => void handlePrintPicklist(picklistModalScope, true)}
+                          >
+                            Önceki yazdırılanları da göster
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            disabled={actionLocked}
+                            onClick={() => void handlePrintPicklist(picklistModalScope, false)}
+                          >
+                            Sadece yeni siparişleri göster
+                          </button>
+                        )}
+                        <button type="button" className="btn btn-secondary" onClick={closePicklistModal}>
+                          Kapat
+                        </button>
+                      </div>
+                    </div>
 
-              {picklistLoading ? (
-                <div className="orders-picklist-empty">
-                  <h4>Toplama listesi hazırlanıyor...</h4>
-                  <p>Bekleyen sipariş kalemleri toplanıyor.</p>
-                </div>
-              ) : !picklistData || picklistData.orderCount === 0 ? (
-                <div className="orders-picklist-empty">
-                  <h4>Yeni yazdırılacak sipariş yok</h4>
-                  <p>
-                    {picklistIncludeAll
-                      ? "Şu anda bekleyen sipariş bulunmuyor."
-                      : "Bekleyen siparişlerin toplama listesi daha önce yazdırılmış. Yeni sipariş geldiğinde yalnızca yeni ürünler burada çıkacaktır."}
-                  </p>
-                  {!picklistIncludeAll && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => void handlePrintPicklist(picklistModalScope, true)}
-                    >
-                      Tüm bekleyenleri tekrar göster
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <div className="orders-picklist-paper">
+                    {!picklistLoading && (picklistData?.warnings ?? []).length > 0 && (
+                      <div className="orders-alert orders-alert-warn" style={{ display: "block" }}>
+                        <strong>Dikkat:</strong>
+                        <ul style={{ margin: "4px 0 0 18px", padding: 0 }}>
+                          {(picklistData?.warnings ?? []).map((w, idx) => (
+                            <li key={idx}>{w}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {!picklistLoading && picklistData && hasNextGroup && (
+                      <div className="orders-picklist-banner orders-picklist-banner-info">
+                        <span>
+                          Toplam {picklistData.totalCount ?? batchCount} paket. Bu grupta {batchCount} paket var,{" "}
+                          {picklistData.remainingCount ?? 0} paket kaldı.
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={actionLocked}
+                          onClick={() =>
+                            void handlePrintPicklist(
+                              picklistModalScope,
+                              picklistIncludeAll,
+                              picklistData.nextCursor || undefined,
+                            )
+                          }
+                        >
+                          Sonraki grup
+                        </button>
+                      </div>
+                    )}
+
+                    {!picklistLoading && picklistData && hasIncomplete && (
+                      <div className="orders-picklist-banner orders-picklist-banner-warn">
+                        <div className="orders-picklist-banner-head">
+                          <span>
+                            {incompleteList.length} siparişin ürün bilgisi alınamadı. Bu siparişler listeye ve
+                            yazdırıldı kaydına eklenmedi.
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            disabled={actionLocked}
+                            onClick={() =>
+                              void handlePrintPicklist(picklistModalScope, picklistIncludeAll, picklistCursor)
+                            }
+                          >
+                            Yeniden dene
+                          </button>
+                        </div>
+                        <ul className="orders-picklist-incomplete-list">
+                          {incompleteList.map((pkg) => (
+                            <li key={pkg.packageKey}>
+                              <strong>{pkg.orderCode}</strong> ({pkg.channelLabel})
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {picklistLoading ? (
+                      <div className="orders-picklist-empty">
+                        <h4>Toplama listesi hazırlanıyor...</h4>
+                        <p>Bekleyen sipariş kalemleri toplanıyor.</p>
+                      </div>
+                    ) : !picklistData || (picklistData.orderCount === 0 && !hasIncomplete && !hasNextGroup) ? (
+                      <div className="orders-picklist-empty">
+                        <h4>Yeni yazdırılacak sipariş yok</h4>
+                        <p>
+                          {picklistIncludeAll
+                            ? "Şu anda bekleyen sipariş bulunmuyor."
+                            : "Bekleyen siparişlerin toplama listesi daha önce yazdırılmış. Yeni sipariş geldiğinde yalnızca yeni ürünler burada çıkacaktır."}
+                        </p>
+                        {!picklistIncludeAll && (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={actionLocked}
+                            onClick={() => void handlePrintPicklist(picklistModalScope, true)}
+                          >
+                            Tüm bekleyenleri tekrar göster
+                          </button>
+                        )}
+                      </div>
+                    ) : picklistData.orderCount === 0 ? null : (
+                      <div className="orders-picklist-paper">
                   {picklistData.scope === "bayi"
                     ? picklistData.bayiGroups.map((grp) => (
                         <section key={grp.dealerName} className="orders-picklist-sheet">
@@ -2001,8 +2246,11 @@ export function OrdersPage({ gatewayUrl, sessionToken, isLiveMode, isSuperAdmin,
                           </section>
                         );
                       })}
-                </div>
-              )}
+                    </div>
+                  )}
+                  </>
+                );
+              })()}
             </div>
           </div>
         </div>

@@ -1,12 +1,17 @@
 import type { CatalogImageItem } from "@omni-commerce/shared-contracts";
+import {
+  getTsoftRestToken,
+  isTsoftTokenInvalidError,
+  refreshTsoftRestToken,
+  type TsoftRestTokenContext,
+  type TsoftRestTokenEntry,
+} from "@omni-commerce/core-security";
 import { normalizeStoreDomain } from "./tsoft-v3.js";
 
-interface CachedV1Token {
-  readonly token: string;
-  readonly expiresAtMs: number;
+interface TsoftV1TokenState {
+  entry: TsoftRestTokenEntry;
 }
 
-const v1TokenCache = new Map<string, CachedV1Token>();
 const v1GroupCodeCache = new Map<string, { readonly code: string; readonly expiresAtMs: number }>();
 
 export interface TSoftV1ProductExtras {
@@ -50,98 +55,53 @@ function extractTsoftV1Message(payload: Record<string, unknown>): string {
   return parts.join(" ").trim();
 }
 
-function parseV1ExpirationMs(rawExp: unknown): number {
-  const fallback = Date.now() + 10 * 60_000;
-  if (typeof rawExp === "number" && Number.isFinite(rawExp)) {
-    const ms = rawExp > 1e12 ? rawExp : rawExp * 1000;
-    return ms > Date.now() + 30_000 ? ms - 30_000 : fallback;
+function extractTsoftV1ErrorCodes(payload: Record<string, unknown>): string[] {
+  const rawMsg = payload.message;
+  const items = Array.isArray(rawMsg) ? rawMsg : rawMsg ? [rawMsg] : [];
+  const codes: string[] = [];
+  for (const item of items) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const code = String(rec.code ?? "").trim();
+    if (code) codes.push(code);
   }
-  if (typeof rawExp === "string" && rawExp.trim()) {
-    const trimmed = rawExp.trim();
-    if (/^\d+$/.test(trimmed)) {
-      const n = Number(trimmed);
-      const ms = n > 1e12 ? n : n * 1000;
-      return ms > Date.now() + 30_000 ? ms - 30_000 : fallback;
-    }
-    const parsed = Date.parse(trimmed.replace(" ", "T"));
-    if (Number.isFinite(parsed) && parsed > Date.now() + 30_000) {
-      return parsed - 30_000;
-    }
-  }
-  return fallback;
+  return codes;
 }
 
 export async function tsoftV1Login(
+  tokenCtx: TsoftRestTokenContext,
   storeDomain: string,
   username: string,
   password: string,
   forceRefresh = false,
 ): Promise<string> {
-  const domain = normalizeStoreDomain(storeDomain);
-  const user = username.trim();
-  const pass = password.trim();
-  if (!user || !pass) {
-    throw new Error("REST v1 kullanıcı adı ve şifre boş olamaz.");
-  }
-
-  const cacheKey = `${domain}::${user}`;
-  if (!forceRefresh) {
-    const cached = v1TokenCache.get(cacheKey);
-    if (cached && cached.expiresAtMs > Date.now()) {
-      return cached.token;
-    }
-  }
-
-  const url = `https://${domain}/rest1/auth/login/${encodeURIComponent(user)}`;
-  const body = new URLSearchParams({ pass });
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      Accept: "application/json",
-    },
-    body: body.toString(),
+  const entry = await getTsoftRestToken(tokenCtx, {
+    storeDomain,
+    username,
+    password,
+    forceLogin: forceRefresh,
   });
-
-  const text = await res.text();
-  let json: Record<string, unknown> = {};
-  try {
-    json = JSON.parse(text) as Record<string, unknown>;
-  } catch {
-    throw new Error(`REST v1 giriş yanıtı JSON değil (HTTP ${res.status}).`);
-  }
-
-  const dataArr = Array.isArray(json.data) ? json.data : json.data ? [json.data] : [];
-  const first = asRecord(dataArr[0]);
-  const token = typeof first?.token === "string" ? first.token.trim() : "";
-
-  if (!res.ok || json.success === false || !token) {
-    const detail = extractTsoftV1Message(json) || `REST v1 girişi başarısız (HTTP ${res.status}).`;
-    throw new Error(detail);
-  }
-
-  const expiresAtMs = parseV1ExpirationMs(first?.expirationTime);
-  v1TokenCache.set(cacheKey, { token, expiresAtMs });
-  return token;
+  return entry.token;
 }
 
 export async function tsoftV1TestConnection(
+  tokenCtx: TsoftRestTokenContext,
   storeDomain: string,
   username: string,
   password: string,
 ): Promise<{ readonly ok: true; readonly message: string }> {
-  await tsoftV1Login(storeDomain, username, password, true);
+  await tsoftV1Login(tokenCtx, storeDomain, username, password, true);
   return {
     ok: true,
     message: "T-Soft REST v1 oturumu başarıyla doğrulandı.",
   };
 }
 
-async function tsoftV1Post(
+async function tsoftV1PostRaw(
   storeDomain: string,
   path: string,
   params: Record<string, string>,
-): Promise<Record<string, unknown> | null> {
+): Promise<{ readonly status: number; readonly ok: boolean; readonly json: Record<string, unknown> | null } | null> {
   const domain = normalizeStoreDomain(storeDomain);
   const url = `https://${domain}/rest1/${path.replace(/^\/+/, "")}`;
   const body = new URLSearchParams(params);
@@ -153,13 +113,55 @@ async function tsoftV1Post(
         Accept: "application/json",
       },
       body: body.toString(),
+      signal: AbortSignal.timeout(15000),
     });
-    if (!res.ok) return null;
-    const json = (await res.json()) as Record<string, unknown>;
-    return json;
+    const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    return { status: res.status, ok: res.ok, json };
   } catch {
     return null;
   }
+}
+
+function isRawResponseTokenInvalid(
+  raw: { readonly status: number; readonly ok: boolean; readonly json: Record<string, unknown> | null } | null,
+): boolean {
+  if (!raw) return false;
+  if (raw.ok && raw.json?.success !== false) return false;
+  const message = raw.json ? extractTsoftV1Message(raw.json) : "";
+  const errorCodes = raw.json ? extractTsoftV1ErrorCodes(raw.json) : [];
+  return isTsoftTokenInvalidError({ status: raw.status, message, errorCodes });
+}
+
+async function tsoftV1PostWithAuth(
+  tokenCtx: TsoftRestTokenContext,
+  storeDomain: string,
+  username: string,
+  password: string,
+  tokenState: TsoftV1TokenState,
+  path: string,
+  params: Record<string, string>,
+): Promise<Record<string, unknown> | null> {
+  let raw = await tsoftV1PostRaw(storeDomain, path, { ...params, token: tokenState.entry.token });
+  if (isRawResponseTokenInvalid(raw)) {
+    const refreshed = await refreshTsoftRestToken(tokenCtx, {
+      storeDomain,
+      username,
+      password,
+      rejectedToken: tokenState.entry.token,
+      rejectedObtainedAtMs: tokenState.entry.obtainedAtMs,
+    });
+    if (refreshed.refreshed) {
+      tokenState.entry = refreshed.entry;
+      raw = await tsoftV1PostRaw(storeDomain, path, { ...params, token: tokenState.entry.token });
+    }
+  }
+  if (!raw) return null;
+  if (raw.ok) return raw.json;
+  if (raw.json && raw.json.success === false) return raw.json;
+  if (raw.status === 401) {
+    return { success: false, message: [{ text: "HTTP 401" }] };
+  }
+  return null;
 }
 
 function normalizeNumericId(val: unknown): string {
@@ -227,8 +229,11 @@ function parseBooleanFlag(val: unknown): boolean | undefined {
 }
 
 async function resolveV1CustomerGroupCode(
+  tokenCtx: TsoftRestTokenContext,
   storeDomain: string,
-  token: string,
+  user: string,
+  pass: string,
+  tokenState: TsoftV1TokenState,
   dealerGroupId: string,
   dealerGroupName?: string,
 ): Promise<string> {
@@ -242,10 +247,13 @@ async function resolveV1CustomerGroupCode(
   const fallback = `T${digits}`;
   const nameNeedle = (dealerGroupName ?? "").trim().toLocaleLowerCase("tr");
   const endpoints = ["customer/getCustomerGroups", "customer/getCustomerGroup", "customer/getGroups"];
+  let anySucceeded = false;
   for (const ep of endpoints) {
     try {
-      const res = await tsoftV1Post(storeDomain, ep, { token, limit: "200" });
-      const items = Array.isArray(res?.data) ? res.data : [];
+      const res = await tsoftV1PostWithAuth(tokenCtx, storeDomain, user, pass, tokenState, ep, { limit: "200" });
+      if (!res || res.success === false) continue;
+      anySucceeded = true;
+      const items = Array.isArray(res.data) ? res.data : [];
       if (items.length === 0) continue;
       for (const item of items) {
         const rec = asRecord(item);
@@ -263,7 +271,9 @@ async function resolveV1CustomerGroupCode(
       // try next
     }
   }
-  v1GroupCodeCache.set(cacheKey, { code: fallback, expiresAtMs: Date.now() + 5 * 60_000 });
+  if (anySucceeded) {
+    v1GroupCodeCache.set(cacheKey, { code: fallback, expiresAtMs: Date.now() + 5 * 60_000 });
+  }
   return fallback;
 }
 
@@ -386,7 +396,7 @@ function extractDealerExtrasFromProduct(
   }
 
   // 3. Official REST v1 field: CustomerGroupDisplay.
-  // T-Soft stores dash-wrapped numeric IDs like "-0--2--9-" (or delimited codes like "T9|T28").
+  // T-Soft stores dash-wrapped numeric IDs like "-0--2--1-" (or delimited codes like "T1|T2").
   if (typeof product.CustomerGroupDisplay === "string" && product.CustomerGroupDisplay.trim()) {
     const disp = product.CustomerGroupDisplay.trim();
     const numericTokens: readonly string[] = disp.match(/\d+/g) ?? [];
@@ -452,6 +462,7 @@ function extractDealerExtrasFromProduct(
 }
 
 export async function tsoftV1FetchProductExtras(
+  tokenCtx: TsoftRestTokenContext,
   storeDomain: string,
   username: string,
   password: string,
@@ -467,89 +478,77 @@ export async function tsoftV1FetchProductExtras(
   }
 
   try {
-    let token = await tsoftV1Login(storeDomain, user, pass);
+    const tokenState: TsoftV1TokenState = {
+      entry: await getTsoftRestToken(tokenCtx, { storeDomain, username: user, password: pass }),
+    };
     const prodId = externalProductId.trim();
     const resolvedGroupCode = dealerGroupId
-      ? await resolveV1CustomerGroupCode(storeDomain, token, dealerGroupId, dealerGroupName)
+      ? await resolveV1CustomerGroupCode(tokenCtx, storeDomain, user, pass, tokenState, dealerGroupId, dealerGroupName)
       : "";
     const dealerDigits = dealerGroupId?.replace(/\D/g, "") ?? "";
     const customerGroupParam = Array.from(
       new Set([resolvedGroupCode, dealerDigits ? `T${dealerDigits}` : ""].filter(Boolean)),
     ).join("|");
 
-    const tryFetchProduct = async (authToken: string): Promise<Record<string, unknown> | null> => {
-      const commonParams: Record<string, string> = {
-        token: authToken,
-        limit: "5",
-        FetchAllCategories: "true",
-        FetchRelatedProducts: "true",
-        FetchDiscountedPrice: "true",
-        FetchDiscountedPriceDetail: "true",
-        FetchImageUrls: "true",
-        ...(customerGroupParam ? { CustomerGroupCode: customerGroupParam } : {}),
-      };
-
-      const queries: Array<{ path: string; params: Record<string, string> }> = [];
-      if (productCode?.trim()) {
-        queries.push({
-          path: "product/get",
-          params: { ...commonParams, f: `ProductCode|${productCode.trim()}|equal` },
-        });
-      }
-      queries.push(
-        {
-          path: "product/get",
-          params: { ...commonParams, f: `ProductId|${prodId}|equal` },
-        },
-        {
-          path: "product/getProducts",
-          params: { ...commonParams, ProductId: prodId },
-        },
-        {
-          path: "product/getProducts",
-          params: { ...commonParams, f: `ProductId|${prodId}|equal` },
-        },
-      );
-      if (productCode?.trim()) {
-        queries.push({
-          path: "product/getProducts",
-          params: { ...commonParams, ProductCode: productCode.trim() },
-        });
-      }
-
-      for (const q of queries) {
-        const res = await tsoftV1Post(storeDomain, q.path, q.params);
-        if (!res) continue;
-        if (res.success === false) {
-          const msg = extractTsoftV1Message(res);
-          if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
-            return { __tokenExpired: true };
-          }
-          continue;
-        }
-        const items = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
-        for (const item of items) {
-          const rec = asRecord(item);
-          if (!rec) continue;
-          const recId = normalizeNumericId(rec.ProductId ?? rec.Id ?? rec.id);
-          if (!recId || recId === prodId) {
-            return rec;
-          }
-        }
-      }
-      return null;
+    const commonParams: Record<string, string> = {
+      limit: "5",
+      FetchAllCategories: "true",
+      FetchRelatedProducts: "true",
+      FetchDiscountedPrice: "true",
+      FetchDiscountedPriceDetail: "true",
+      FetchImageUrls: "true",
+      ...(customerGroupParam ? { CustomerGroupCode: customerGroupParam } : {}),
     };
 
-    let product = await tryFetchProduct(token);
-    if (product?.__tokenExpired) {
-      token = await tsoftV1Login(storeDomain, user, pass, true);
-      product = await tryFetchProduct(token);
+    const queries: Array<{ path: string; params: Record<string, string> }> = [];
+    if (productCode?.trim()) {
+      queries.push({
+        path: "product/get",
+        params: { ...commonParams, f: `ProductCode|${productCode.trim()}|equal` },
+      });
+    }
+    queries.push(
+      {
+        path: "product/get",
+        params: { ...commonParams, f: `ProductId|${prodId}|equal` },
+      },
+      {
+        path: "product/getProducts",
+        params: { ...commonParams, ProductId: prodId },
+      },
+      {
+        path: "product/getProducts",
+        params: { ...commonParams, f: `ProductId|${prodId}|equal` },
+      },
+    );
+    if (productCode?.trim()) {
+      queries.push({
+        path: "product/getProducts",
+        params: { ...commonParams, ProductCode: productCode.trim() },
+      });
+    }
+
+    let product: Record<string, unknown> | null = null;
+    for (const q of queries) {
+      const res = await tsoftV1PostWithAuth(tokenCtx, storeDomain, user, pass, tokenState, q.path, q.params);
+      if (!res || res.success === false) continue;
+      const items = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
+      for (const item of items) {
+        const rec = asRecord(item);
+        if (!rec) continue;
+        const recId = normalizeNumericId(rec.ProductId ?? rec.Id ?? rec.id);
+        if (!recId || recId === prodId) {
+          product = rec;
+          break;
+        }
+      }
+      if (product) break;
     }
 
     const catSet = new Set<string>();
     let primaryCategoryId: string | undefined;
 
-    if (product && !product.__tokenExpired) {
+    if (product) {
       const defCat = normalizeNumericId(
         product.DefaultCategoryId ?? product.defaultCategoryId ?? product.DefaultCategoryCode,
       );
@@ -568,27 +567,37 @@ export async function tsoftV1FetchProductExtras(
     }
 
     if (catSet.size <= 1) {
-      const catRes = await tsoftV1Post(storeDomain, "product/getProductCategories", {
-        token,
-        ProductId: prodId,
-      });
+      const catRes = await tsoftV1PostWithAuth(
+        tokenCtx,
+        storeDomain,
+        user,
+        pass,
+        tokenState,
+        "product/getProductCategories",
+        { ProductId: prodId },
+      );
       if (catRes && catRes.success !== false) {
         collectCategoryIdsFromValue(catRes.data, catSet);
       }
     }
 
     const dealerExtras =
-      product && !product.__tokenExpired && dealerGroupId
+      product && dealerGroupId
         ? extractDealerExtrasFromProduct(product, dealerGroupId, resolvedGroupCode)
         : {};
 
-    let v1Images = product && !product.__tokenExpired ? extractV1ProductImages(storeDomain, product) : [];
+    let v1Images = product ? extractV1ProductImages(storeDomain, product) : [];
     const resolvedCode = String(product?.ProductCode ?? productCode ?? "").trim();
     if (v1Images.length === 0 && resolvedCode) {
-      const byCodeRes = await tsoftV1Post(storeDomain, `product/getProductByCode/${encodeURIComponent(resolvedCode)}`, {
-        token,
-        FetchImageUrls: "true",
-      });
+      const byCodeRes = await tsoftV1PostWithAuth(
+        tokenCtx,
+        storeDomain,
+        user,
+        pass,
+        tokenState,
+        `product/getProductByCode/${encodeURIComponent(resolvedCode)}`,
+        { FetchImageUrls: "true" },
+      );
       if (byCodeRes && byCodeRes.success !== false) {
         const items = Array.isArray(byCodeRes.data) ? byCodeRes.data : byCodeRes.data ? [byCodeRes.data] : [];
         for (const item of items) {
@@ -621,6 +630,7 @@ export interface TSoftV1BatchProductExtras {
 }
 
 export async function tsoftV1FetchProductsDealerBatch(
+  tokenCtx: TsoftRestTokenContext,
   storeDomain: string,
   username: string,
   password: string,
@@ -639,9 +649,11 @@ export async function tsoftV1FetchProductsDealerBatch(
   }
 
   try {
-    let token = await tsoftV1Login(storeDomain, user, pass);
+    const tokenState: TsoftV1TokenState = {
+      entry: await getTsoftRestToken(tokenCtx, { storeDomain, username: user, password: pass }),
+    };
     const resolvedGroupCode = dealerGroupId
-      ? await resolveV1CustomerGroupCode(storeDomain, token, dealerGroupId, dealerGroupName)
+      ? await resolveV1CustomerGroupCode(tokenCtx, storeDomain, user, pass, tokenState, dealerGroupId, dealerGroupName)
       : "";
     const dealerDigits = dealerGroupId?.replace(/\D/g, "") ?? "";
     const customerGroupParam = Array.from(
@@ -649,11 +661,9 @@ export async function tsoftV1FetchProductsDealerBatch(
     ).join("|");
 
     const fetchChunk = async (
-      authToken: string,
       chunkIds: readonly string[],
-    ): Promise<{ readonly items: readonly Record<string, unknown>[]; readonly tokenExpired: boolean }> => {
+    ): Promise<{ readonly items: readonly Record<string, unknown>[] }> => {
       const commonParams: Record<string, string> = {
-        token: authToken,
         ProductIds: chunkIds.join("|"),
         limit: String(Math.min(500, Math.max(chunkIds.length, 50))),
         FetchImageUrls: "true",
@@ -662,32 +672,21 @@ export async function tsoftV1FetchProductsDealerBatch(
 
       const paths = ["product/get", "product/getProducts"];
       for (const path of paths) {
-        const res = await tsoftV1Post(storeDomain, path, commonParams);
-        if (!res) continue;
-        if (res.success === false) {
-          const msg = extractTsoftV1Message(res);
-          if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
-            return { items: [], tokenExpired: true };
-          }
-          continue;
-        }
+        const res = await tsoftV1PostWithAuth(tokenCtx, storeDomain, user, pass, tokenState, path, commonParams);
+        if (!res || res.success === false) continue;
         const rawItems = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
         const records = rawItems
           .map((item) => asRecord(item))
           .filter((rec): rec is Record<string, unknown> => rec !== null);
-        return { items: records, tokenExpired: false };
+        return { items: records };
       }
-      return { items: [], tokenExpired: false };
+      return { items: [] };
     };
 
     const chunkSize = 200;
     for (let i = 0; i < uniqueIds.length; i += chunkSize) {
       const chunk = uniqueIds.slice(i, i + chunkSize);
-      let chunkRes = await fetchChunk(token, chunk);
-      if (chunkRes.tokenExpired) {
-        token = await tsoftV1Login(storeDomain, user, pass, true);
-        chunkRes = await fetchChunk(token, chunk);
-      }
+      const chunkRes = await fetchChunk(chunk);
       for (const rec of chunkRes.items) {
         const recId = normalizeNumericId(rec.ProductId ?? rec.Id ?? rec.id);
         if (!recId) continue;
@@ -804,6 +803,7 @@ function mergeCustomerGroupDisplay(existingDisplay: string, targetGroupId: strin
 }
 
 export async function tsoftV1UpdateDealerVisibilityAndPrice(params: {
+  readonly tokenCtx: TsoftRestTokenContext;
   readonly storeDomain: string;
   readonly username: string;
   readonly password: string;
@@ -834,38 +834,45 @@ export async function tsoftV1UpdateDealerVisibilityAndPrice(params: {
     throw new Error("Geçerli bayi üye grubu ID'si bulunamadı.");
   }
 
-  let token = await tsoftV1Login(params.storeDomain, user, pass);
+  const tokenState: TsoftV1TokenState = {
+    entry: await getTsoftRestToken(params.tokenCtx, {
+      storeDomain: params.storeDomain,
+      username: user,
+      password: pass,
+    }),
+  };
 
-  const fetchCurrentProduct = async (authToken: string): Promise<Record<string, unknown> | null> => {
+  const fetchCurrentProduct = async (): Promise<Record<string, unknown> | null> => {
     const queries: Array<{ path: string; qParams: Record<string, string> }> = [];
     if (params.productCode?.trim()) {
       queries.push({
         path: "product/get",
-        qParams: { token: authToken, limit: "5", f: `ProductCode|${params.productCode.trim()}|equal` },
+        qParams: { limit: "5", f: `ProductCode|${params.productCode.trim()}|equal` },
       });
     }
     if (prodId) {
       queries.push(
         {
           path: "product/get",
-          qParams: { token: authToken, limit: "5", f: `ProductId|${prodId}|equal` },
+          qParams: { limit: "5", f: `ProductId|${prodId}|equal` },
         },
         {
           path: "product/getProducts",
-          qParams: { token: authToken, limit: "5", ProductId: prodId },
+          qParams: { limit: "5", ProductId: prodId },
         },
       );
     }
     for (const q of queries) {
-      const res = await tsoftV1Post(params.storeDomain, q.path, q.qParams);
-      if (!res) continue;
-      if (res.success === false) {
-        const msg = extractTsoftV1Message(res);
-        if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
-          return { __tokenExpired: true };
-        }
-        continue;
-      }
+      const res = await tsoftV1PostWithAuth(
+        params.tokenCtx,
+        params.storeDomain,
+        user,
+        pass,
+        tokenState,
+        q.path,
+        q.qParams,
+      );
+      if (!res || res.success === false) continue;
       const items = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
       for (const item of items) {
         const rec = asRecord(item);
@@ -879,11 +886,7 @@ export async function tsoftV1UpdateDealerVisibilityAndPrice(params: {
     return null;
   };
 
-  let currentProduct = await fetchCurrentProduct(token);
-  if (currentProduct?.__tokenExpired) {
-    token = await tsoftV1Login(params.storeDomain, user, pass, true);
-    currentProduct = await fetchCurrentProduct(token);
-  }
+  const currentProduct = await fetchCurrentProduct();
 
   const resolvedProductCode =
     (typeof currentProduct?.ProductCode === "string" && currentProduct.ProductCode.trim()) ||
@@ -926,7 +929,7 @@ export async function tsoftV1UpdateDealerVisibilityAndPrice(params: {
     liveDisplay: string;
     preservedOk: boolean;
   }> => {
-    const afterProd = await fetchCurrentProduct(token);
+    const afterProd = await fetchCurrentProduct();
     const liveDisp = typeof afterProd?.CustomerGroupDisplay === "string" ? afterProd.CustomerGroupDisplay : "";
     const liveIds: readonly string[] = liveDisp.match(/\d+/g) ?? [];
     const isNowActive = liveIds.includes(groupDigits);
@@ -947,8 +950,11 @@ export async function tsoftV1UpdateDealerVisibilityAndPrice(params: {
   // 1. Adım: Önce yalnızca hedef üye grubuna dokunan product/updateCustomerGroupPrice endpoint'ini çalıştır.
   // Bu çağrı [Ziyaretçiler] dahil diğer gruplara dokunmadan sadece ilgili grubun görünürlüğünü ve fiyatını günceller.
   const resolvedGroupCode = await resolveV1CustomerGroupCode(
+    params.tokenCtx,
     params.storeDomain,
-    token,
+    user,
+    pass,
+    tokenState,
     groupDigits,
     params.dealerGroupName,
   );
@@ -969,20 +975,15 @@ export async function tsoftV1UpdateDealerVisibilityAndPrice(params: {
         IsVisible: params.dealerActive,
       };
 
-  let priceRes = await tsoftV1Post(params.storeDomain, "product/updateCustomerGroupPrice", {
-    token,
-    data: JSON.stringify([priceRow]),
-  });
-  if (priceRes?.success === false) {
-    const msg = extractTsoftV1Message(priceRes);
-    if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
-      token = await tsoftV1Login(params.storeDomain, user, pass, true);
-      priceRes = await tsoftV1Post(params.storeDomain, "product/updateCustomerGroupPrice", {
-        token,
-        data: JSON.stringify([priceRow]),
-      });
-    }
-  }
+  const priceRes = await tsoftV1PostWithAuth(
+    params.tokenCtx,
+    params.storeDomain,
+    user,
+    pass,
+    tokenState,
+    "product/updateCustomerGroupPrice",
+    { data: JSON.stringify([priceRow]) },
+  );
 
   if (priceRes && priceRes.success !== false) {
     priceUpdated = hasDealerPrice || !params.dealerActive;
@@ -1008,20 +1009,15 @@ export async function tsoftV1UpdateDealerVisibilityAndPrice(params: {
         CustomerGroupDisplay: candidate,
       };
 
-      let updateRes = await tsoftV1Post(params.storeDomain, "product/updateProducts", {
-        token,
-        data: JSON.stringify([updateRow]),
-      });
-      if (updateRes?.success === false) {
-        const msg = extractTsoftV1Message(updateRes);
-        if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
-          token = await tsoftV1Login(params.storeDomain, user, pass, true);
-          updateRes = await tsoftV1Post(params.storeDomain, "product/updateProducts", {
-            token,
-            data: JSON.stringify([updateRow]),
-          });
-        }
-      }
+      const updateRes = await tsoftV1PostWithAuth(
+        params.tokenCtx,
+        params.storeDomain,
+        user,
+        pass,
+        tokenState,
+        "product/updateProducts",
+        { data: JSON.stringify([updateRow]) },
+      );
       if (!updateRes || updateRes.success === false) {
         lastErrorMsg = updateRes ? extractTsoftV1Message(updateRes) : "Boş yanıt";
         continue;
@@ -1080,6 +1076,7 @@ function parseTsoftV1DateToIsoDay(raw: unknown): string | null {
  * (`subProduct/getSubProducts` with `product/getProductByBarcode` fallback) as a secondary movement date source.
  */
 export async function tsoftV1FetchSubProductMovements(
+  tokenCtx: TsoftRestTokenContext,
   storeDomain: string,
   username: string,
   password: string,
@@ -1093,7 +1090,9 @@ export async function tsoftV1FetchSubProductMovements(
   const pass = password.trim();
   if (!user || !pass) return result;
 
-  let token = await tsoftV1Login(storeDomain, user, pass);
+  const tokenState: TsoftV1TokenState = {
+    entry: await getTsoftRestToken(tokenCtx, { storeDomain, username: user, password: pass }),
+  };
 
   const collectFromRows = (rows: readonly unknown[]): void => {
     for (const item of rows) {
@@ -1116,21 +1115,18 @@ export async function tsoftV1FetchSubProductMovements(
   };
 
   // 1) Try subProduct/getSubProducts with barcode IN filter (for variant/sub-product barcodes)
-  const runSubProductBatch = async (t: string): Promise<Record<string, unknown> | null> =>
-    tsoftV1Post(storeDomain, "subProduct/getSubProducts", {
-      token: t,
+  const subRes = await tsoftV1PostWithAuth(
+    tokenCtx,
+    storeDomain,
+    user,
+    pass,
+    tokenState,
+    "subProduct/getSubProducts",
+    {
       f: `Barcode|${uniqueBarcodes.join(",")}|in`,
       limit: String(Math.max(50, uniqueBarcodes.length)),
-    });
-
-  let subRes = await runSubProductBatch(token);
-  if (subRes?.success === false) {
-    const msg = extractTsoftV1Message(subRes);
-    if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
-      token = await tsoftV1Login(storeDomain, user, pass, true);
-      subRes = await runSubProductBatch(token);
-    }
-  }
+    },
+  );
   if (subRes && subRes.success !== false) {
     const dataArr = Array.isArray(subRes.data) ? subRes.data : subRes.data ? [subRes.data] : [];
     collectFromRows(dataArr);
@@ -1139,10 +1135,15 @@ export async function tsoftV1FetchSubProductMovements(
   // 2) Fallback: product/getProductByBarcode for any still-missing barcodes
   const stillMissing = uniqueBarcodes.filter((bc) => !result.has(bc));
   if (stillMissing.length > 0) {
-    const res = await tsoftV1Post(storeDomain, "product/getProductByBarcode", {
-      token,
-      Barcodes: stillMissing.join("|"),
-    });
+    const res = await tsoftV1PostWithAuth(
+      tokenCtx,
+      storeDomain,
+      user,
+      pass,
+      tokenState,
+      "product/getProductByBarcode",
+      { Barcodes: stillMissing.join("|") },
+    );
     if (res && res.success !== false) {
       const dataArr = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
       collectFromRows(dataArr);
@@ -1153,100 +1154,86 @@ export async function tsoftV1FetchSubProductMovements(
 }
 
 async function resolveV1ProductCodeAndLiveCategories(
+  tokenCtx: TsoftRestTokenContext,
   storeDomain: string,
   user: string,
   pass: string,
-  token: string,
+  tokenState: TsoftV1TokenState,
   prodId: string,
   knownProductCode?: string,
 ): Promise<{
-  token: string;
   productCode: string;
   liveCategoryIds: string[];
   livePrimaryCategoryId: string;
 }> {
-  let activeToken = token;
   let resolvedCode = knownProductCode?.trim() ?? "";
   const liveCategorySet = new Set<string>();
   let livePrimaryCategoryId = "";
 
-  const fetchInfo = async (authToken: string): Promise<{ tokenExpired?: boolean; found: boolean }> => {
-    const queries: Array<{ path: string; qParams: Record<string, string> }> = prodId
-      ? [
-          {
-            path: "product/get",
-            qParams: { token: authToken, limit: "5", f: `ProductId|${prodId}|equal`, FetchAllCategories: "true" },
-          },
-          {
-            path: "product/getProducts",
-            qParams: { token: authToken, limit: "5", ProductId: prodId, FetchAllCategories: "true" },
-          },
-        ]
-      : [
-          {
-            path: "product/get",
-            qParams: { token: authToken, limit: "5", f: `ProductCode|${resolvedCode}|equal`, FetchAllCategories: "true" },
-          },
-        ];
+  const queries: Array<{ path: string; qParams: Record<string, string> }> = prodId
+    ? [
+        {
+          path: "product/get",
+          qParams: { limit: "5", f: `ProductId|${prodId}|equal`, FetchAllCategories: "true" },
+        },
+        {
+          path: "product/getProducts",
+          qParams: { limit: "5", ProductId: prodId, FetchAllCategories: "true" },
+        },
+      ]
+    : [
+        {
+          path: "product/get",
+          qParams: { limit: "5", f: `ProductCode|${resolvedCode}|equal`, FetchAllCategories: "true" },
+        },
+      ];
 
-    for (const q of queries) {
-      const res = await tsoftV1Post(storeDomain, q.path, q.qParams);
-      if (!res) continue;
-      if (res.success === false) {
-        const msg = extractTsoftV1Message(res);
-        if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
-          return { tokenExpired: true, found: false };
-        }
-        continue;
+  for (const q of queries) {
+    const res = await tsoftV1PostWithAuth(tokenCtx, storeDomain, user, pass, tokenState, q.path, q.qParams);
+    if (!res || res.success === false) continue;
+    const items = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
+    for (const item of items) {
+      const rec = asRecord(item);
+      if (!rec) continue;
+      const recId = normalizeNumericId(rec.ProductId ?? rec.Id ?? rec.id);
+      if (prodId && recId && recId !== prodId) continue;
+      const recCode = String(rec.ProductCode ?? rec.WsProductCode ?? "").trim();
+      if (recCode && !resolvedCode) resolvedCode = recCode;
+
+      const defCatId = normalizeNumericId(rec.DefaultCategoryId ?? rec.CategoryId);
+      if (defCatId) {
+        livePrimaryCategoryId = defCatId;
+        liveCategorySet.add(defCatId);
       }
-      const items = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
-      for (const item of items) {
-        const rec = asRecord(item);
-        if (!rec) continue;
-        const recId = normalizeNumericId(rec.ProductId ?? rec.Id ?? rec.id);
-        if (prodId && recId && recId !== prodId) continue;
-        const recCode = String(rec.ProductCode ?? rec.WsProductCode ?? "").trim();
-        if (recCode && !resolvedCode) resolvedCode = recCode;
-
-        const defCatId = normalizeNumericId(rec.DefaultCategoryId ?? rec.CategoryId);
-        if (defCatId) {
-          livePrimaryCategoryId = defCatId;
-          liveCategorySet.add(defCatId);
-        }
-        const catsRaw = rec.Categories ?? rec.CategoryIds ?? rec.AllCategories;
-        if (Array.isArray(catsRaw)) {
-          for (const cItem of catsRaw) {
-            if (typeof cItem === "string" || typeof cItem === "number") {
-              const cid = normalizeNumericId(cItem);
-              if (cid) liveCategorySet.add(cid);
-            } else {
-              const cRec = asRecord(cItem);
-              const cid = normalizeNumericId(cRec?.CategoryId ?? cRec?.Id ?? cRec?.id);
-              if (cid) liveCategorySet.add(cid);
-            }
-          }
-        } else if (typeof catsRaw === "string") {
-          for (const part of catsRaw.split(/[;,|]/)) {
-            const cid = normalizeNumericId(part);
+      const catsRaw = rec.Categories ?? rec.CategoryIds ?? rec.AllCategories;
+      if (Array.isArray(catsRaw)) {
+        for (const cItem of catsRaw) {
+          if (typeof cItem === "string" || typeof cItem === "number") {
+            const cid = normalizeNumericId(cItem);
+            if (cid) liveCategorySet.add(cid);
+          } else {
+            const cRec = asRecord(cItem);
+            const cid = normalizeNumericId(cRec?.CategoryId ?? cRec?.Id ?? cRec?.id);
             if (cid) liveCategorySet.add(cid);
           }
         }
-        if (resolvedCode || liveCategorySet.size > 0) {
-          return { found: true };
+      } else if (typeof catsRaw === "string") {
+        for (const part of catsRaw.split(/[;,|]/)) {
+          const cid = normalizeNumericId(part);
+          if (cid) liveCategorySet.add(cid);
         }
       }
+      if (resolvedCode || liveCategorySet.size > 0) {
+        return {
+          productCode: resolvedCode,
+          liveCategoryIds: Array.from(liveCategorySet),
+          livePrimaryCategoryId,
+        };
+      }
     }
-    return { found: false };
-  };
-
-  let info = await fetchInfo(activeToken);
-  if (info.tokenExpired) {
-    activeToken = await tsoftV1Login(storeDomain, user, pass, true);
-    info = await fetchInfo(activeToken);
   }
 
   return {
-    token: activeToken,
     productCode: resolvedCode,
     liveCategoryIds: Array.from(liveCategorySet),
     livePrimaryCategoryId,
@@ -1254,6 +1241,7 @@ async function resolveV1ProductCodeAndLiveCategories(
 }
 
 export async function tsoftV1FindProductByCode(
+  tokenCtx: TsoftRestTokenContext,
   storeDomain: string,
   username: string,
   password: string,
@@ -1271,25 +1259,19 @@ export async function tsoftV1FindProductByCode(
     ? [`${base}-${color}`, `${base}_${color}`, `${base}${color}`]
     : [base];
 
-  const attemptLookup = async (
-    authToken: string,
-  ): Promise<{ tokenExpired?: boolean; match?: { id: string; productCode: string; visibility: boolean } }> => {
+  try {
+    const tokenState: TsoftV1TokenState = {
+      entry: await getTsoftRestToken(tokenCtx, { storeDomain, username: user, password: pass }),
+    };
     for (const cand of candidates) {
       const queries: Array<{ path: string; params: Record<string, string> }> = [
-        { path: `product/getProductByCode/${encodeURIComponent(cand)}`, params: { token: authToken } },
-        { path: "product/get", params: { token: authToken, limit: "5", f: `ProductCode|${cand}|equal` } },
-        { path: "product/getProducts", params: { token: authToken, limit: "5", ProductCode: cand } },
+        { path: `product/getProductByCode/${encodeURIComponent(cand)}`, params: {} },
+        { path: "product/get", params: { limit: "5", f: `ProductCode|${cand}|equal` } },
+        { path: "product/getProducts", params: { limit: "5", ProductCode: cand } },
       ];
       for (const q of queries) {
-        const res = await tsoftV1Post(storeDomain, q.path, q.params);
-        if (!res) continue;
-        if (res.success === false) {
-          const msg = extractTsoftV1Message(res);
-          if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
-            return { tokenExpired: true };
-          }
-          continue;
-        }
+        const res = await tsoftV1PostWithAuth(tokenCtx, storeDomain, user, pass, tokenState, q.path, q.params);
+        if (!res || res.success === false) continue;
         const items = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
         const candUp = cand.toUpperCase();
         for (const item of items) {
@@ -1304,76 +1286,55 @@ export async function tsoftV1FindProductByCode(
             isActRaw === undefined || isActRaw === null
               ? true
               : String(isActRaw) !== "0" && String(isActRaw).toLowerCase() !== "false";
-          return { match: { id: pid, productCode: wsCode, visibility } };
+          return { id: pid, productCode: wsCode, visibility };
         }
       }
     }
-    return {};
-  };
-
-  try {
-    let token = await tsoftV1Login(storeDomain, user, pass, false);
-    let res = await attemptLookup(token);
-    if (res.tokenExpired) {
-      token = await tsoftV1Login(storeDomain, user, pass, true);
-      res = await attemptLookup(token);
-    }
-    return res.match ?? null;
+    return null;
   } catch {
     return null;
   }
 }
 
 async function resolveV1CategoryCodeMap(
+  tokenCtx: TsoftRestTokenContext,
   storeDomain: string,
   user: string,
   pass: string,
-  token: string,
-): Promise<{ token: string; idToCode: Map<string, string> }> {
-  let activeToken = token;
+  tokenState: TsoftV1TokenState,
+): Promise<{ idToCode: Map<string, string> }> {
   const idToCode = new Map<string, string>();
-
-  const fetchCats = async (authToken: string): Promise<{ tokenExpired?: boolean }> => {
-    let start = 0;
-    const limit = 500;
-    for (let page = 0; page < 8; page += 1) {
-      const res = await tsoftV1Post(storeDomain, "category/getCategories", {
-        token: authToken,
+  let start = 0;
+  const limit = 500;
+  for (let page = 0; page < 8; page += 1) {
+    const res = await tsoftV1PostWithAuth(
+      tokenCtx,
+      storeDomain,
+      user,
+      pass,
+      tokenState,
+      "category/getCategories",
+      {
         start: String(start),
         limit: String(limit),
-      });
-      if (!res) break;
-      if (res.success === false) {
-        const msg = extractTsoftV1Message(res);
-        if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
-          return { tokenExpired: true };
-        }
-        break;
+      },
+    );
+    if (!res || res.success === false) break;
+    const items = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
+    if (items.length === 0) break;
+    for (const item of items) {
+      const rec = asRecord(item);
+      if (!rec) continue;
+      const cid = normalizeNumericId(rec.CategoryId ?? rec.Id ?? rec.id);
+      const code = String(rec.CategoryCode ?? rec.WsCategoryCode ?? "").trim();
+      if (cid && code) {
+        idToCode.set(cid, code);
       }
-      const items = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
-      if (items.length === 0) break;
-      for (const item of items) {
-        const rec = asRecord(item);
-        if (!rec) continue;
-        const cid = normalizeNumericId(rec.CategoryId ?? rec.Id ?? rec.id);
-        const code = String(rec.CategoryCode ?? rec.WsCategoryCode ?? "").trim();
-        if (cid && code) {
-          idToCode.set(cid, code);
-        }
-      }
-      if (items.length < limit) break;
-      start += limit;
     }
-    return {};
-  };
-
-  const res1 = await fetchCats(activeToken);
-  if (res1.tokenExpired) {
-    activeToken = await tsoftV1Login(storeDomain, user, pass, true);
-    await fetchCats(activeToken);
+    if (items.length < limit) break;
+    start += limit;
   }
-
-  return { token: activeToken, idToCode };
+  return { idToCode };
 }
 
 /**
@@ -1381,6 +1342,7 @@ async function resolveV1CategoryCodeMap(
  * (`SeoSettingsId: "2"`, `SeoTitle`, `SeoDescription`) via T-Soft REST v1 `product/updateProducts`.
  */
 export async function tsoftV1UpdateProductDetails(params: {
+  readonly tokenCtx: TsoftRestTokenContext;
   readonly storeDomain: string;
   readonly username: string;
   readonly password: string;
@@ -1406,16 +1368,22 @@ export async function tsoftV1UpdateProductDetails(params: {
     return { updated: false, errorMsg: "T-Soft ürün ID veya ürün kodu bulunamadı." };
   }
 
-  let token = await tsoftV1Login(params.storeDomain, user, pass);
+  const tokenState: TsoftV1TokenState = {
+    entry: await getTsoftRestToken(params.tokenCtx, {
+      storeDomain: params.storeDomain,
+      username: user,
+      password: pass,
+    }),
+  };
   const resolved = await resolveV1ProductCodeAndLiveCategories(
+    params.tokenCtx,
     params.storeDomain,
     user,
     pass,
-    token,
+    tokenState,
     prodId,
     params.productCode,
   );
-  token = resolved.token;
   const resolvedProductCode = resolved.productCode;
 
   if (!resolvedProductCode) {
@@ -1449,20 +1417,15 @@ export async function tsoftV1UpdateProductDetails(params: {
     return { updated: true, productCode: resolvedProductCode };
   }
 
-  let updateRes = await tsoftV1Post(params.storeDomain, "product/updateProducts", {
-    token,
-    data: JSON.stringify([updateRow]),
-  });
-  if (updateRes?.success === false) {
-    const msg = extractTsoftV1Message(updateRes);
-    if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
-      token = await tsoftV1Login(params.storeDomain, user, pass, true);
-      updateRes = await tsoftV1Post(params.storeDomain, "product/updateProducts", {
-        token,
-        data: JSON.stringify([updateRow]),
-      });
-    }
-  }
+  const updateRes = await tsoftV1PostWithAuth(
+    params.tokenCtx,
+    params.storeDomain,
+    user,
+    pass,
+    tokenState,
+    "product/updateProducts",
+    { data: JSON.stringify([updateRow]) },
+  );
 
   if (!updateRes || updateRes.success === false) {
     const errMsg = updateRes ? extractTsoftV1Message(updateRes) : "Boş yanıt";
@@ -1484,6 +1447,7 @@ export async function tsoftV1UpdateProductDetails(params: {
  * - `product/removeCategory` for unchecked categories
  */
 export async function tsoftV1SyncProductCategories(params: {
+  readonly tokenCtx: TsoftRestTokenContext;
   readonly storeDomain: string;
   readonly username: string;
   readonly password: string;
@@ -1518,16 +1482,22 @@ export async function tsoftV1SyncProductCategories(params: {
     };
   }
 
-  let token = await tsoftV1Login(params.storeDomain, user, pass);
+  const tokenState: TsoftV1TokenState = {
+    entry: await getTsoftRestToken(params.tokenCtx, {
+      storeDomain: params.storeDomain,
+      username: user,
+      password: pass,
+    }),
+  };
   const resolved = await resolveV1ProductCodeAndLiveCategories(
+    params.tokenCtx,
     params.storeDomain,
     user,
     pass,
-    token,
+    tokenState,
     prodId,
     params.productCode,
   );
-  token = resolved.token;
   const productCode = resolved.productCode;
   if (!productCode) {
     return {
@@ -1549,8 +1519,7 @@ export async function tsoftV1SyncProductCategories(params: {
   }
   const liveSet = new Set(resolved.liveCategoryIds);
 
-  const catMapRes = await resolveV1CategoryCodeMap(params.storeDomain, user, pass, token);
-  token = catMapRes.token;
+  const catMapRes = await resolveV1CategoryCodeMap(params.tokenCtx, params.storeDomain, user, pass, tokenState);
   const toCatCode = (cid: string): string => catMapRes.idToCode.get(cid) ?? `T${cid}`;
 
   const rawResponses: Record<string, unknown> = {
@@ -1568,23 +1537,10 @@ export async function tsoftV1SyncProductCategories(params: {
   const failedAddIds: string[] = [];
   const failedRemoveIds: string[] = [];
 
-  const postWithRefresh = async (path: string, payload: unknown): Promise<Record<string, unknown> | null> => {
-    let res = await tsoftV1Post(params.storeDomain, path, {
-      token,
+  const postWithRefresh = async (path: string, payload: unknown): Promise<Record<string, unknown> | null> =>
+    tsoftV1PostWithAuth(params.tokenCtx, params.storeDomain, user, pass, tokenState, path, {
       data: JSON.stringify(payload),
     });
-    if (res?.success === false) {
-      const msg = extractTsoftV1Message(res);
-      if ((msg.toLowerCase().includes("token") || msg.includes("AUI")) && !msg.includes("AUI011")) {
-        token = await tsoftV1Login(params.storeDomain, user, pass, true);
-        res = await tsoftV1Post(params.storeDomain, path, {
-          token,
-          data: JSON.stringify(payload),
-        });
-      }
-    }
-    return res;
-  };
 
   if (/^\d+$/.test(primaryId) && primaryId !== resolved.livePrimaryCategoryId) {
     const primaryCode = toCatCode(primaryId);
@@ -1651,6 +1607,7 @@ export async function tsoftV1SyncProductCategories(params: {
  * - `filter/deleteGroupFromProduct` for cleared filter groups
  */
 export async function tsoftV1SyncProductFilters(params: {
+  readonly tokenCtx: TsoftRestTokenContext;
   readonly storeDomain: string;
   readonly username: string;
   readonly password: string;
@@ -1685,16 +1642,22 @@ export async function tsoftV1SyncProductFilters(params: {
     };
   }
 
-  let token = await tsoftV1Login(params.storeDomain, user, pass);
+  const tokenState: TsoftV1TokenState = {
+    entry: await getTsoftRestToken(params.tokenCtx, {
+      storeDomain: params.storeDomain,
+      username: user,
+      password: pass,
+    }),
+  };
   const resolved = await resolveV1ProductCodeAndLiveCategories(
+    params.tokenCtx,
     params.storeDomain,
     user,
     pass,
-    token,
+    tokenState,
     prodId,
     params.productCode,
   );
-  token = resolved.token;
   const productCode = resolved.productCode;
   if (!productCode) {
     return {
@@ -1734,23 +1697,10 @@ export async function tsoftV1SyncProductFilters(params: {
     }
   }
 
-  const postWithRefresh = async (path: string, payload: unknown): Promise<Record<string, unknown> | null> => {
-    let res = await tsoftV1Post(params.storeDomain, path, {
-      token,
+  const postWithRefresh = async (path: string, payload: unknown): Promise<Record<string, unknown> | null> =>
+    tsoftV1PostWithAuth(params.tokenCtx, params.storeDomain, user, pass, tokenState, path, {
       data: JSON.stringify(payload),
     });
-    if (res?.success === false) {
-      const msg = extractTsoftV1Message(res);
-      if ((msg.toLowerCase().includes("token") || msg.includes("AUI")) && !msg.includes("AUI011")) {
-        token = await tsoftV1Login(params.storeDomain, user, pass, true);
-        res = await tsoftV1Post(params.storeDomain, path, {
-          token,
-          data: JSON.stringify(payload),
-        });
-      }
-    }
-    return res;
-  };
 
   const rawResponses: Record<string, unknown> = { productCode };
   const errors: string[] = [];
@@ -1797,6 +1747,7 @@ export async function tsoftV1SyncProductFilters(params: {
  * Supports including the product's own code (e.g. placing the main product first at #1) and batch cross-relating.
  */
 export async function tsoftV1UpdateRelatedProducts(params: {
+  readonly tokenCtx: TsoftRestTokenContext;
   readonly storeDomain: string;
   readonly username: string;
   readonly password: string;
@@ -1829,21 +1780,22 @@ export async function tsoftV1UpdateRelatedProducts(params: {
     return { ok: false, updatedCount: 0, errorMsg: "Güncellenecek ilişkili ürün kodu bulunamadı." };
   }
 
-  let token = await tsoftV1Login(params.storeDomain, user, pass);
-  let res = await tsoftV1Post(params.storeDomain, "product/updateProducts", {
-    token,
-    data: JSON.stringify(rows),
-  });
-  if (res?.success === false) {
-    const msg = extractTsoftV1Message(res);
-    if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
-      token = await tsoftV1Login(params.storeDomain, user, pass, true);
-      res = await tsoftV1Post(params.storeDomain, "product/updateProducts", {
-        token,
-        data: JSON.stringify(rows),
-      });
-    }
-  }
+  const tokenState: TsoftV1TokenState = {
+    entry: await getTsoftRestToken(params.tokenCtx, {
+      storeDomain: params.storeDomain,
+      username: user,
+      password: pass,
+    }),
+  };
+  const res = await tsoftV1PostWithAuth(
+    params.tokenCtx,
+    params.storeDomain,
+    user,
+    pass,
+    tokenState,
+    "product/updateProducts",
+    { data: JSON.stringify(rows) },
+  );
 
   if (!res || res.success === false) {
     const errMsg = res ? extractTsoftV1Message(res) : "Boş yanıt";
@@ -1902,8 +1854,11 @@ function formatTurkishTitleCase(raw: string): string {
 }
 
 async function resolveV1PropertyGroupIds(
+  tokenCtx: TsoftRestTokenContext,
   storeDomain: string,
-  token: string,
+  user: string,
+  pass: string,
+  tokenState: TsoftV1TokenState,
 ): Promise<V1PropertyGroupIds> {
   const domain = normalizeStoreDomain(storeDomain);
   const cached = v1PropertyGroupCache.get(domain);
@@ -1912,19 +1867,31 @@ async function resolveV1PropertyGroupIds(
   }
   let colorGroupId = 0;
   let sizeGroupId = 0;
+  let succeeded = false;
   try {
-    const res = await tsoftV1Post(storeDomain, "subProduct/getPropertyGroups", { token });
-    const items = Array.isArray(res?.data) ? res.data : res?.data ? [res.data] : [];
-    for (const item of items) {
-      const rec = asRecord(item);
-      if (!rec) continue;
-      const gid = Number(rec.GroupId ?? rec.Id ?? rec.id ?? 0);
-      if (!Number.isFinite(gid) || gid <= 0) continue;
-      const name = String(rec.GroupName ?? rec.Name ?? "").trim().toLocaleLowerCase("tr");
-      if (colorGroupId === 0 && /(?:renk|color|colour)/.test(name)) {
-        colorGroupId = gid;
-      } else if (sizeGroupId === 0 && /(?:beden|numara|size|ölçü|olcu)/.test(name)) {
-        sizeGroupId = gid;
+    const res = await tsoftV1PostWithAuth(
+      tokenCtx,
+      storeDomain,
+      user,
+      pass,
+      tokenState,
+      "subProduct/getPropertyGroups",
+      {},
+    );
+    if (res && res.success !== false) {
+      succeeded = true;
+      const items = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
+      for (const item of items) {
+        const rec = asRecord(item);
+        if (!rec) continue;
+        const gid = Number(rec.GroupId ?? rec.Id ?? rec.id ?? 0);
+        if (!Number.isFinite(gid) || gid <= 0) continue;
+        const name = String(rec.GroupName ?? rec.Name ?? "").trim().toLocaleLowerCase("tr");
+        if (colorGroupId === 0 && /(?:renk|color|colour)/.test(name)) {
+          colorGroupId = gid;
+        } else if (sizeGroupId === 0 && /(?:beden|numara|size|ölçü|olcu)/.test(name)) {
+          sizeGroupId = gid;
+        }
       }
     }
   } catch {
@@ -1934,7 +1901,9 @@ async function resolveV1PropertyGroupIds(
     colorGroupId: colorGroupId > 0 ? colorGroupId : 1,
     sizeGroupId: sizeGroupId > 0 ? sizeGroupId : 2,
   };
-  v1PropertyGroupCache.set(domain, { ids, expiresAtMs: Date.now() + 30 * 60_000 });
+  if (succeeded) {
+    v1PropertyGroupCache.set(domain, { ids, expiresAtMs: Date.now() + 30 * 60_000 });
+  }
   return ids;
 }
 
@@ -1943,6 +1912,7 @@ async function resolveV1PropertyGroupIds(
  * Includes a strict pre-flight check so existing products are linked rather than duplicated.
  */
 export async function tsoftV1CreatePassiveDraftProduct(params: {
+  readonly tokenCtx: TsoftRestTokenContext;
   readonly storeDomain: string;
   readonly username: string;
   readonly password: string;
@@ -1998,10 +1968,21 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
       errorMsg: "Ürün Webservis Kodu boş olamaz.",
     };
   }
+  if (params.strictDefaultCategory && !(params.defaultCategoryId?.trim() ?? "")) {
+    return {
+      ok: false,
+      created: false,
+      alreadyExists: false,
+      externalProductId: "",
+      externalProductCode: wsCode,
+      variantsCreated: 0,
+      errorMsg: "Yeni ürün kategorisi seçilmediği için ürün oluşturma engellendi.",
+    };
+  }
 
   try {
     // 1. Strict pre-flight duplicate check
-    const existing = await tsoftV1FindProductByCode(params.storeDomain, user, pass, baseCode, color);
+    const existing = await tsoftV1FindProductByCode(params.tokenCtx, params.storeDomain, user, pass, baseCode, color);
     if (existing?.id) {
       return {
         ok: true,
@@ -2013,9 +1994,14 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
       };
     }
 
-    let token = await tsoftV1Login(params.storeDomain, user, pass);
-    const catResolved = await resolveV1CategoryCodeMap(params.storeDomain, user, pass, token);
-    token = catResolved.token;
+    const tokenState: TsoftV1TokenState = {
+      entry: await getTsoftRestToken(params.tokenCtx, {
+        storeDomain: params.storeDomain,
+        username: user,
+        password: pass,
+      }),
+    };
+    const catResolved = await resolveV1CategoryCodeMap(params.tokenCtx, params.storeDomain, user, pass, tokenState);
 
     let defaultCategoryCode = "";
     const requestedCategoryId = params.defaultCategoryId?.trim() ?? "";
@@ -2069,20 +2055,15 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
       },
     ];
 
-    let createRes = await tsoftV1Post(params.storeDomain, "product/createProducts", {
-      token,
-      data: JSON.stringify(productPayload),
-    });
-    if (createRes?.success === false) {
-      const msg = extractTsoftV1Message(createRes);
-      if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
-        token = await tsoftV1Login(params.storeDomain, user, pass, true);
-        createRes = await tsoftV1Post(params.storeDomain, "product/createProducts", {
-          token,
-          data: JSON.stringify(productPayload),
-        });
-      }
-    }
+    const createRes = await tsoftV1PostWithAuth(
+      params.tokenCtx,
+      params.storeDomain,
+      user,
+      pass,
+      tokenState,
+      "product/createProducts",
+      { data: JSON.stringify(productPayload) },
+    );
 
     if (!createRes || createRes.success === false) {
       const errMsg = createRes ? extractTsoftV1Message(createRes) : "Boş yanıt";
@@ -2097,13 +2078,19 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
       };
     }
 
-    const createdLookup = await tsoftV1FindProductByCode(params.storeDomain, user, pass, wsCode);
+    const createdLookup = await tsoftV1FindProductByCode(params.tokenCtx, params.storeDomain, user, pass, wsCode);
     const externalProductId = createdLookup?.id ?? "";
 
     let variantsCreated = 0;
     const validVariants = params.skipSubProducts ? [] : params.variants.filter((v) => v.barcode.trim().length > 0);
     if (validVariants.length > 0) {
-      const { colorGroupId, sizeGroupId } = await resolveV1PropertyGroupIds(params.storeDomain, token);
+      const { colorGroupId, sizeGroupId } = await resolveV1PropertyGroupIds(
+        params.tokenCtx,
+        params.storeDomain,
+        user,
+        pass,
+        tokenState,
+      );
       const colorLabel = (params.colorName?.trim() || color || "STANDART").toLocaleUpperCase("tr");
       const usedSubCodes = new Set<string>();
       const subRows = validVariants.map((v) => {
@@ -2133,10 +2120,15 @@ export async function tsoftV1CreatePassiveDraftProduct(params: {
           IsActive: stockInt > 0 ? 1 : 0,
         };
       });
-      const subRes = await tsoftV1Post(params.storeDomain, "subProduct/addSubProducts", {
-        token,
-        data: JSON.stringify(subRows),
-      });
+      const subRes = await tsoftV1PostWithAuth(
+        params.tokenCtx,
+        params.storeDomain,
+        user,
+        pass,
+        tokenState,
+        "subProduct/addSubProducts",
+        { data: JSON.stringify(subRows) },
+      );
       if (subRes && (subRes.success === true || subRes.success === "true" || subRes.success === 1)) {
         variantsCreated = subRows.length;
       }
@@ -2197,6 +2189,7 @@ export interface TSoftV1AddSubProductsResult {
  * Adds missing size/barcode sub-products to an already-existing T-Soft product via REST v1 `subProduct/addSubProducts`.
  */
 export async function tsoftV1AddMissingSubProducts(params: {
+  readonly tokenCtx: TsoftRestTokenContext;
   readonly storeDomain: string;
   readonly username: string;
   readonly password: string;
@@ -2214,8 +2207,20 @@ export async function tsoftV1AddMissingSubProducts(params: {
     return { ok: false, createdCount: 0, errorMsg: "Eksik varyant ekleme parametreleri." };
   }
   try {
-    let token = await tsoftV1Login(params.storeDomain, user, pass);
-    const { colorGroupId, sizeGroupId } = await resolveV1PropertyGroupIds(params.storeDomain, token);
+    const tokenState: TsoftV1TokenState = {
+      entry: await getTsoftRestToken(params.tokenCtx, {
+        storeDomain: params.storeDomain,
+        username: user,
+        password: pass,
+      }),
+    };
+    const { colorGroupId, sizeGroupId } = await resolveV1PropertyGroupIds(
+      params.tokenCtx,
+      params.storeDomain,
+      user,
+      pass,
+      tokenState,
+    );
     const colorLabel = formatTurkishTitleCase(params.colorName?.trim() || "Standart") || "Standart";
     const usedSubCodes = new Set<string>(
       Array.from(params.existingSubCodes ?? [], (s) => s.trim().toUpperCase()).filter(Boolean),
@@ -2248,20 +2253,15 @@ export async function tsoftV1AddMissingSubProducts(params: {
       };
     });
 
-    let subRes = await tsoftV1Post(params.storeDomain, "subProduct/addSubProducts", {
-      token,
-      data: JSON.stringify(subRows),
-    });
-    if (subRes?.success === false) {
-      const msg = extractTsoftV1Message(subRes);
-      if (msg.toLowerCase().includes("token") || msg.includes("AUI")) {
-        token = await tsoftV1Login(params.storeDomain, user, pass, true);
-        subRes = await tsoftV1Post(params.storeDomain, "subProduct/addSubProducts", {
-          token,
-          data: JSON.stringify(subRows),
-        });
-      }
-    }
+    const subRes = await tsoftV1PostWithAuth(
+      params.tokenCtx,
+      params.storeDomain,
+      user,
+      pass,
+      tokenState,
+      "subProduct/addSubProducts",
+      { data: JSON.stringify(subRows) },
+    );
     if (!subRes) {
       return {
         ok: false,

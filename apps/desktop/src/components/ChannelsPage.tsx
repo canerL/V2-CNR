@@ -50,7 +50,7 @@ const PROVIDER_OPTIONS: readonly ProviderMeta[] = [
       {
         key: "dealerGroupCodes",
         label: "Bayi Üye Grubu Kodu (Opsiyonel)",
-        placeholder: "T9 (birden fazla ise T9,T12)",
+        placeholder: "Örn. T1 (birden fazla ise T1,T2)",
       },
     ],
   },

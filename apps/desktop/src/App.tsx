@@ -16,6 +16,7 @@ import { SettingsPage } from "./components/SettingsPage";
 import { UsersPage } from "./components/UsersPage";
 import { PlatformTenantsPage } from "./components/PlatformTenantsPage";
 import { HrPage } from "./components/HrPage";
+import { WarehousePage } from "./components/WarehousePage";
 import { LoginView } from "./components/LoginView";
 import { IconLogOut, IconMoon, IconPlus, IconSun } from "./components/Icons";
 import {
@@ -1108,14 +1109,11 @@ export function App() {
           )}
           {effectiveSection === "products" && <ProductsPage products={tenantProducts} />}
           {effectiveSection === "warehouse" && (
-            <section className="card">
-              <div className="empty-state">
-                <strong>Depo Yönetimi Hazır</strong>
-                <span>
-                  Raf, mal kabul ve depo içi stok hareketleri modülleri bu ekranda yer alacaktır.
-                </span>
-              </div>
-            </section>
+            <WarehousePage
+              gatewayUrl={gatewayUrl}
+              sessionToken={sessionToken}
+              isLiveMode={isLiveMode}
+            />
           )}
           {effectiveSection === "accounting" && (
             <section className="card">

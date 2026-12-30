@@ -525,9 +525,12 @@ export async function invokeKorgunOperation(
     const faultMsg = faultMatch?.[1] ? unescapeXml(faultMatch[1]).trim() : "SOAP Fault yanıtı alındı.";
     throw new Error(`ERP SOAP Hatası: ${faultMsg}`);
   }
+  const locSuffix = locationCode.trim() ? ` ('${locationCode.trim()}')` : "";
   if (!/<(?:[a-z0-9_-]+:)?Envelope\b/i.test(xmlText)) {
-    const preview = xmlText.replace(/\s+/g, " ").trim().slice(0, 120);
-    throw new Error(`Geçersiz ERP SOAP yanıtı alındı (Envelope eksik): ${preview || "boş yanıt"}`);
+    throw new Error(`Geçersiz ERP SOAP yanıtı alındı (Envelope eksik)${locSuffix}.`);
+  }
+  if (!/<\/(?:[a-z0-9_-]+:)?Envelope\s*>/i.test(xmlText)) {
+    throw new Error(`Geçersiz ERP SOAP yanıtı alındı (yarım yanıt: kapanış Envelope eksik)${locSuffix}.`);
   }
 
   const rawRows = parseXmlRows(xmlText);
@@ -535,6 +538,9 @@ export async function invokeKorgunOperation(
   for (const row of rawRows) {
     const item = normalizeRecord(row);
     if (item) normalized.push(item);
+  }
+  if (rawRows.length > 0 && normalized.length === 0) {
+    throw new Error(`Geçersiz ERP SOAP yanıtı alındı (barkodlu ürün bulunamadı)${locSuffix}.`);
   }
   return normalized;
 }
@@ -971,6 +977,7 @@ export async function fetchKorgunInventory(
   cachedParamMap?: Readonly<Record<string, readonly string[]>>,
 ): Promise<{
   readonly rows: readonly RawErpProductRow[];
+  readonly locationRowCounts: Readonly<Record<string, number>>;
   readonly discoveredParamMap?: Readonly<Record<string, readonly string[]>> | undefined;
 }> {
   let paramMap = cachedParamMap;
@@ -1022,6 +1029,7 @@ function mergeNonEmptyFields(
   // Aggregate by barcode across locations (sum stock, keep latest non-zero prices & latest movement date)
   const aggregated = new Map<string, RawErpProductRow>();
   const seenRequestXml = new Set<string>();
+  const locationRowCounts: Record<string, number> = {};
 
   for (const loc of locations) {
     const built = buildOperationParamsXml(opParams, loc);
@@ -1039,6 +1047,9 @@ function mergeNonEmptyFields(
       opParams,
       loc,
     );
+    if (loc) {
+      locationRowCounts[loc.toUpperCase()] = locRows.length;
+    }
 
     for (const row of locRows) {
       const existing = aggregated.get(row.barcode);
@@ -1071,6 +1082,7 @@ function mergeNonEmptyFields(
 
   return {
     rows: Array.from(aggregated.values()),
+    locationRowCounts,
     discoveredParamMap,
   };
 }

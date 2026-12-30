@@ -489,6 +489,38 @@ export async function runErpConnectionSync(
       };
     }
 
+    const locationRowCountEntries = Object.entries(fetched.locationRowCounts);
+    if (locationRowCountEntries.length > 1) {
+      const prevLocCountsRow = await db
+        .prepare(
+          `SELECT value_json FROM erp_runtime_kv WHERE tenant_id = ? AND connection_id = ? AND kv_key = ? LIMIT 1`,
+        )
+        .bind(tenantId, connectionId, "location_row_counts")
+        .first<{ value_json: string }>();
+
+      let prevLocCounts: Record<string, unknown> = {};
+      if (prevLocCountsRow?.value_json) {
+        try {
+          const parsedPrev: unknown = JSON.parse(prevLocCountsRow.value_json);
+          if (parsedPrev && typeof parsedPrev === "object" && !Array.isArray(parsedPrev)) {
+            prevLocCounts = parsedPrev as Record<string, unknown>;
+          }
+        } catch {
+          prevLocCounts = {};
+        }
+      }
+
+      for (const [locCode, currentCount] of locationRowCountEntries) {
+        const prevVal = prevLocCounts[locCode];
+        const prevCount = typeof prevVal === "number" && Number.isFinite(prevVal) ? prevVal : 0;
+        if (prevCount > 0 && currentCount === 0) {
+          throw new Error(
+            `'${locCode}' deposundan ürün gelmedi; stoklar değiştirilmedi. Bu depo artık kullanılmıyorsa ERP bağlantı ayarından çıkarın.`,
+          );
+        }
+      }
+    }
+
     if (fetched.discoveredParamMap) {
       const wsdlRes = await db
         .prepare(
@@ -1140,7 +1172,7 @@ export async function runErpConnectionSync(
     const message =
       `Çekim tamamlandı: ${fetched.rows.length} satır okundu, ${changedRows} değişim, ${zeroedRows} stok sıfırlama${quarantineNote}${recoveredNote}${unverifiedNote}.${guardNote}`;
 
-    const finalResults = await db.batch([
+    const finalBatchStatements: D1PreparedStatement[] = [
       db
         .prepare(
           `INSERT INTO erp_sync_logs (
@@ -1173,7 +1205,32 @@ export async function runErpConnectionSync(
              AND ${LEASE_OWNERSHIP_EXISTS_SQL}`,
         )
         .bind(nowIso, finalStatus, message, nowIso, connectionId, tenantId, ...leaseGuardBinds),
-    ]);
+    ];
+
+    if (fetched.rows.length > 0 && locationRowCountEntries.length > 0) {
+      finalBatchStatements.push(
+        db
+          .prepare(
+            `INSERT INTO erp_runtime_kv (tenant_id, connection_id, kv_key, value_json, updated_at)
+             SELECT ?, ?, 'location_row_counts', ?, ?
+             WHERE ${LEASE_OWNERSHIP_EXISTS_SQL}
+             ON CONFLICT(tenant_id, connection_id, kv_key) DO UPDATE SET
+               value_json = excluded.value_json,
+               updated_at = excluded.updated_at
+             WHERE ${LEASE_OWNERSHIP_EXISTS_SQL}`,
+          )
+          .bind(
+            tenantId,
+            connectionId,
+            JSON.stringify(fetched.locationRowCounts),
+            nowIso,
+            ...leaseGuardBinds,
+            ...leaseGuardBinds,
+          ),
+      );
+    }
+
+    const finalResults = await db.batch(finalBatchStatements);
 
     if ((finalResults[1]?.meta?.changes ?? 0) === 0) {
       return {

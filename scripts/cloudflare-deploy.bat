@@ -38,7 +38,35 @@ if errorlevel 1 (
 )
 
 echo.
-echo === 4. api-gateway (Service Binding ile) Canliya Aliniyor ===
+echo === 4. hr-hub (Insan Kaynaklari Departmani Worker) Canliya Aliniyor ===
+cd /d "%ROOT_DIR%\workers\hr-hub"
+if not exist "%ROOT_DIR%\workers\hr-hub\node_modules" (
+  echo hr-hub bagimliliklari yukleniyor...
+  call npm.cmd install
+)
+call npx wrangler deploy --keep-vars
+if errorlevel 1 (
+  echo HATA: hr-hub dagitimi basarisiz oldu.
+  pause
+  exit /b 1
+)
+
+echo.
+echo === 5. warehouse-hub (Depo Departmani Worker) Canliya Aliniyor ===
+cd /d "%ROOT_DIR%\workers\warehouse-hub"
+if not exist "%ROOT_DIR%\workers\warehouse-hub\node_modules" (
+  echo warehouse-hub bagimliliklari yukleniyor...
+  call npm.cmd install
+)
+call npx wrangler deploy --keep-vars
+if errorlevel 1 (
+  echo HATA: warehouse-hub dagitimi basarisiz oldu.
+  pause
+  exit /b 1
+)
+
+echo.
+echo === 6. api-gateway (Service Binding ile) Canliya Aliniyor ===
 cd /d "%ROOT_DIR%\workers\api-gateway"
 call npx wrangler deploy --keep-vars
 if errorlevel 1 (
@@ -48,5 +76,5 @@ if errorlevel 1 (
 )
 
 echo.
-echo TAMAMLANDI! erp-connect, orders-hub ve api-gateway canliya alindi.
+echo TAMAMLANDI! erp-connect, orders-hub, hr-hub, warehouse-hub ve api-gateway canliya alindi.
 pause

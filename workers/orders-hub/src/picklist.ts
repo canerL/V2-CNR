@@ -1,6 +1,7 @@
 import {
   buildOrderPackageKey,
   type BayiPicklistGroup,
+  type PicklistIncompletePackage,
   type PicklistItemRow,
   type PicklistResponse,
   type PicklistSection,
@@ -63,7 +64,7 @@ function mergeItems(
     }));
 }
 
-function dedupeOrdersByPackageKey(
+export function dedupeOrdersByPackageKey(
   orders: readonly AdapterOrderRecord[],
   tenantId?: string,
 ): Array<{ order: AdapterOrderRecord; packageKey: string }> {
@@ -90,6 +91,20 @@ export function buildNormalPicklist(
   tenantId?: string,
 ): PicklistResponse {
   const uniqueOrders = dedupeOrdersByPackageKey(orders, tenantId);
+  const completeOrders: Array<{ order: AdapterOrderRecord; packageKey: string }> = [];
+  const incompletePackages: PicklistIncompletePackage[] = [];
+  for (const entry of uniqueOrders) {
+    if (entry.order.items.length === 0) {
+      incompletePackages.push({
+        packageKey: entry.packageKey,
+        orderCode: entry.order.orderCode,
+        channelLabel: entry.order.channelLabel,
+      });
+    } else {
+      completeOrders.push(entry);
+    }
+  }
+
   const buckets = new Map<
     string,
     Array<{ productName: string; variant: string; barcode: string; qty: number; orderCode: string }>
@@ -101,12 +116,8 @@ export function buildNormalPicklist(
   ]);
 
   let totalQty = 0;
-  for (const { order } of uniqueOrders) {
-    const lines =
-      order.items.length > 0
-        ? order.items
-        : [{ productName: `Sipariş ${order.orderCode}`, barcode: order.orderCode, sku: "", variant: "", qty: 1 }];
-    for (const item of lines) {
+  for (const { order } of completeOrders) {
+    for (const item of order.items) {
       const group = classifyProductGroup(item.productName);
       buckets.get(group)?.push({
         productName: item.productName,
@@ -133,12 +144,13 @@ export function buildNormalPicklist(
   return {
     scope: "normal",
     generatedAt: formatIstanbulDate(Date.now()),
-    orderCount: uniqueOrders.length,
+    orderCount: completeOrders.length,
     totalQty,
-    orderCodes: uniqueOrders.map((u) => u.order.orderCode),
-    packageKeys: uniqueOrders.map((u) => u.packageKey),
+    orderCodes: completeOrders.map((u) => u.order.orderCode),
+    packageKeys: completeOrders.map((u) => u.packageKey),
     sections,
     bayiGroups: [],
+    incompletePackages,
   };
 }
 
@@ -147,6 +159,20 @@ export function buildBayiPicklist(
   tenantId?: string,
 ): PicklistResponse {
   const uniqueOrders = dedupeOrdersByPackageKey(orders, tenantId);
+  const completeOrders: Array<{ order: AdapterOrderRecord; packageKey: string }> = [];
+  const incompletePackages: PicklistIncompletePackage[] = [];
+  for (const entry of uniqueOrders) {
+    if (entry.order.items.length === 0) {
+      incompletePackages.push({
+        packageKey: entry.packageKey,
+        orderCode: entry.order.orderCode,
+        channelLabel: entry.order.channelLabel,
+      });
+    } else {
+      completeOrders.push(entry);
+    }
+  }
+
   const groups = new Map<
     string,
     {
@@ -158,7 +184,7 @@ export function buildBayiPicklist(
   >();
 
   let totalQty = 0;
-  for (const { order } of uniqueOrders) {
+  for (const { order } of completeOrders) {
     const key = order.customerName.toLocaleUpperCase("tr-TR");
     let grp = groups.get(key);
     if (!grp) {
@@ -171,11 +197,7 @@ export function buildBayiPicklist(
       groups.set(key, grp);
     }
     grp.orderCodes.add(order.orderCode);
-    const lines =
-      order.items.length > 0
-        ? order.items
-        : [{ productName: `Bayi Siparişi ${order.orderCode}`, barcode: order.orderCode, sku: "", variant: "", qty: 1 }];
-    for (const item of lines) {
+    for (const item of order.items) {
       grp.entries.push({
         productName: item.productName,
         variant: item.variant,
@@ -203,11 +225,12 @@ export function buildBayiPicklist(
   return {
     scope: "bayi",
     generatedAt: formatIstanbulDate(Date.now()),
-    orderCount: uniqueOrders.length,
+    orderCount: completeOrders.length,
     totalQty,
-    orderCodes: uniqueOrders.map((u) => u.order.orderCode),
-    packageKeys: uniqueOrders.map((u) => u.packageKey),
+    orderCodes: completeOrders.map((u) => u.order.orderCode),
+    packageKeys: completeOrders.map((u) => u.packageKey),
     sections: [],
     bayiGroups,
+    incompletePackages,
   };
 }

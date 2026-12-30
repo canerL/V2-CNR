@@ -5,7 +5,15 @@ import {
   type OrderChannelProvider,
   type OrderLineItemDetail,
 } from "@omni-commerce/shared-contracts";
+import {
+  getTsoftRestToken,
+  isTsoftTokenInvalidError,
+  refreshTsoftRestToken,
+  type TsoftRestTokenContext,
+  type TsoftRestTokenEntry,
+} from "@omni-commerce/core-security";
 import { maskSecretValue, unsealSecret } from "./crypto.js";
+import { maskCarrierTraceUrl, summarizeCarrierResponse } from "./cargoQueryTrace.js";
 import { testDhlMngConnection, testHepsijetConnection } from "./carrierLabels.js";
 
 export interface ResolvedChannelConfig {
@@ -26,6 +34,7 @@ export interface ResolvedChannelConfig {
 export interface AdapterOrderLine {
   readonly productName: string;
   readonly barcode: string;
+  readonly verifiedBarcode?: string;
   readonly sku: string;
   readonly variant: string;
   readonly qty: number;
@@ -67,6 +76,7 @@ export interface AdapterOrderRecord {
 
 export interface FetchChannelOrdersOptions {
   readonly tenantId?: string;
+  readonly tokenCtx?: TsoftRestTokenContext;
   readonly includeAllStatuses?: boolean;
   readonly daysBack?: number;
   readonly forceRefresh?: boolean;
@@ -80,6 +90,35 @@ export interface FetchChannelOrdersResult {
   readonly orders: readonly AdapterOrderRecord[];
   readonly cancelled: readonly AdapterOrderRecord[];
   readonly warning?: string;
+  readonly failed?: boolean;
+  readonly cancellationCheckFailed?: boolean;
+  readonly incomplete?: "limit" | "error";
+}
+
+function formatIncompleteWarning(channelLabel: string, incomplete: "limit" | "error"): string {
+  return incomplete === "limit"
+    ? `${channelLabel}: Sipariş sayısı sınırı aştı, liste eksik olabilir.`
+    : `${channelLabel}: Siparişlerin bir kısmı alınamadı, liste eksik olabilir.`;
+}
+
+function combineWarnings(...parts: Array<string | undefined>): string | undefined {
+  const unique: string[] = [];
+  for (const part of parts) {
+    const trimmed = part?.trim();
+    if (trimmed && !unique.includes(trimmed)) {
+      unique.push(trimmed);
+    }
+  }
+  return unique.length > 0 ? unique.join(" | ") : undefined;
+}
+
+function mergeIncomplete(
+  a?: "limit" | "error",
+  b?: "limit" | "error",
+): "limit" | "error" | undefined {
+  if (a === "error" || b === "error") return "error";
+  if (a === "limit" || b === "limit") return "limit";
+  return undefined;
 }
 
 const CANCEL_REASON_TR_MAP: Record<string, string> = {
@@ -338,7 +377,7 @@ export async function loadTenantOrderChannels(
   try {
     const sfRows = await db
       .prepare(
-        `SELECT id, label, store_domain, encrypted_credentials_json, is_enabled, last_sync_status, last_sync_message, updated_at
+        `SELECT id, label, store_domain, encrypted_credentials_json, customer_groups_json, is_enabled, last_sync_status, last_sync_message, updated_at
          FROM storefront_connections
          WHERE tenant_id = ? AND is_enabled = 1
          ORDER BY created_at ASC`,
@@ -349,6 +388,7 @@ export async function loadTenantOrderChannels(
         label: string;
         store_domain: string;
         encrypted_credentials_json: string;
+        customer_groups_json?: string | null;
         is_enabled: number;
         last_sync_status: string | null;
         last_sync_message: string | null;
@@ -362,10 +402,35 @@ export async function loadTenantOrderChannels(
           restV1Password?: string;
         };
         if (parsed.restV1Username?.trim() && parsed.restV1Password?.trim()) {
+          let dealerGroupCodes = "";
+          try {
+            const parsedGroups = JSON.parse(row.customer_groups_json || "[]") as
+              | unknown[]
+              | { groups?: Array<{ id?: string; code?: string }>; defaultDealerGroupId?: string };
+            if (parsedGroups && !Array.isArray(parsedGroups)) {
+              const defId = typeof parsedGroups.defaultDealerGroupId === "string" ? parsedGroups.defaultDealerGroupId.trim() : "";
+              if (defId) {
+                const tokens: string[] = [];
+                if (/^\d+$/.test(defId)) {
+                  tokens.push(`T${defId}`);
+                }
+                const groupList = Array.isArray(parsedGroups.groups) ? parsedGroups.groups : [];
+                const matched = groupList.find((g) => String(g?.id ?? "").trim() === defId);
+                const groupCode = typeof matched?.code === "string" ? matched.code.trim() : "";
+                if (groupCode && !tokens.some((t) => t.toUpperCase() === groupCode.toUpperCase())) {
+                  tokens.push(groupCode);
+                }
+                dealerGroupCodes = tokens.join(",");
+              }
+            }
+          } catch {
+            dealerGroupCodes = "";
+          }
           const creds: Record<string, string> = {
             storeDomain: row.store_domain,
             username: parsed.restV1Username.trim(),
             password: parsed.restV1Password.trim(),
+            ...(dealerGroupCodes ? { dealerGroupCodes } : {}),
           };
           result.push({
             id: `sf_${row.id}`,
@@ -440,43 +505,59 @@ export async function loadTenantOrderChannels(
 
 // ---------- T-SOFT REST V1 ADAPTER ----------
 
-const TSOFT_TOKEN_CACHE = new Map<string, { token: string; expiresAt: number }>();
-const TSOFT_TOKEN_TTL_MS = 20 * 60 * 1000;
-
 const CHANNEL_ORDERS_CACHE = new Map<string, { result: FetchChannelOrdersResult; expiresAt: number }>();
 const CHANNEL_ORDERS_TTL_MS = 30 * 1000;
 
 export async function tsoftRestLogin(
+  tokenCtx: TsoftRestTokenContext,
   baseUrl: string,
   username: string,
   password: string,
   bypassCache = false,
 ): Promise<string> {
-  const cacheKey = `${baseUrl}|${username}`;
-  if (!bypassCache) {
-    const cached = TSOFT_TOKEN_CACHE.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.token;
+  const entry = await getTsoftRestToken(tokenCtx, {
+    storeDomain: baseUrl,
+    username,
+    password,
+    forceLogin: bypassCache,
+  });
+  return entry.token;
+}
+
+export async function tsoftRestPostWithAuth(
+  tokenCtx: TsoftRestTokenContext,
+  baseUrl: string,
+  username: string,
+  password: string,
+  path: string,
+  params: Record<string, string>,
+  tokenState?: { entry: TsoftRestTokenEntry },
+): Promise<{ ok: boolean; data: unknown[]; message: string; status: number }> {
+  let entry =
+    tokenState?.entry ??
+    (await getTsoftRestToken(tokenCtx, {
+      storeDomain: baseUrl,
+      username,
+      password,
+    }));
+  if (tokenState) tokenState.entry = entry;
+
+  let res = await tsoftRestPost(baseUrl, path, entry.token, params);
+  if (!res.ok && isTsoftTokenInvalidError({ status: res.status, message: res.message })) {
+    const refreshed = await refreshTsoftRestToken(tokenCtx, {
+      storeDomain: baseUrl,
+      username,
+      password,
+      rejectedToken: entry.token,
+      rejectedObtainedAtMs: entry.obtainedAtMs,
+    });
+    if (refreshed.refreshed) {
+      entry = refreshed.entry;
+      if (tokenState) tokenState.entry = entry;
+      res = await tsoftRestPost(baseUrl, path, entry.token, params);
     }
   }
-  const form = new URLSearchParams();
-  form.set("pass", password);
-  const res = await fetch(`${baseUrl}/rest1/auth/login/${encodeURIComponent(username)}`, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: form.toString(),
-    signal: AbortSignal.timeout(12000),
-  });
-  const json = asRecord(await res.json().catch(() => ({})));
-  const data = asArray(json.data);
-  const first = asRecord(data[0]);
-  const token = str(first.token);
-  if (!res.ok || !token) {
-    TSOFT_TOKEN_CACHE.delete(cacheKey);
-    throw new Error(`T-Soft REST v1 giriş hatası (HTTP ${res.status})`);
-  }
-  TSOFT_TOKEN_CACHE.set(cacheKey, { token, expiresAt: Date.now() + TSOFT_TOKEN_TTL_MS });
-  return token;
+  return res;
 }
 
 export async function tsoftRestPost(
@@ -502,6 +583,7 @@ export async function tsoftRestPost(
   const json = asRecord(await res.json().catch(() => ({})));
   const rawMsg = json.message;
   const msgArr = Array.isArray(rawMsg) ? rawMsg : rawMsg ? [rawMsg] : [];
+  const hasGni001 = msgArr.some((m) => str(asRecord(m).code).toUpperCase() === "GNI001");
   const message = msgArr
     .map((m) => {
       const r = asRecord(m);
@@ -511,7 +593,7 @@ export async function tsoftRestPost(
     })
     .filter(Boolean)
     .join(" | ");
-  const ok = res.ok && json.success !== false;
+  const ok = res.ok && (json.success !== false || hasGni001);
   const data = Array.isArray(json.data) ? json.data : json.data ? [json.data] : [];
   return { ok, data, message, status: res.status };
 }
@@ -529,7 +611,7 @@ const TSOFT_STATUS_LABELS: Record<string, string> = {
   "11": "Müşteri İptal",
 };
 
-function isTsoftPendingStatus(statusId: string, statusText: string): boolean {
+export function isTsoftPendingStatus(statusId: string, statusText: string): boolean {
   if (statusId === "3" || statusId === "5" || statusId === "7" || statusId === "1" || statusId === "2") return true;
   const low = statusText.toLocaleLowerCase("tr-TR");
   return (
@@ -603,7 +685,7 @@ function mapTsoftOrder(
   const customerGroupId = (str(raw.CustomerGroupId) || str(custObj.CustomerGroupId)).trim();
   const derivedGroupCode =
     customerGroupCode || (/^\d+$/.test(customerGroupId) ? `T${customerGroupId}` : "");
-  const configuredDealerGroups = (channel.credentials.dealerGroupCodes || "T9")
+  const configuredDealerGroups = (channel.credentials.dealerGroupCodes || "")
     .split(",")
     .map((entry) => entry.trim().toUpperCase())
     .filter(Boolean);
@@ -695,6 +777,7 @@ function mapTsoftOrder(
     return {
       productName: str(r.ProductName) || str(r.ProductCode) || "Ürün",
       barcode: str(r.Barcode) || str(r.SubProductCode) || str(r.ProductCode),
+      verifiedBarcode: str(r.Barcode),
       sku: str(r.ProductCode) || str(r.SubProductCode),
       variant: variantParts.join(" / "),
       qty: Math.max(1, num(r.Quantity, 1)),
@@ -757,6 +840,7 @@ function mapTsoftOrder(
 
 async function fetchTsoftOrders(
   channel: ResolvedChannelConfig,
+  tokenCtx: TsoftRestTokenContext,
   opts?: FetchChannelOrdersOptions,
 ): Promise<FetchChannelOrdersResult> {
   const baseUrl = normalizeStoreBaseUrl(channel.credentials.storeDomain || "");
@@ -766,10 +850,18 @@ async function fetchTsoftOrders(
     return { orders: [], cancelled: [], warning: `${channel.label}: T-Soft REST v1 bilgileri eksik.` };
   }
 
-  const token = await tsoftRestLogin(baseUrl, username, password);
+  const tokenEntry = await getTsoftRestToken(tokenCtx, {
+    storeDomain: baseUrl,
+    username,
+    password,
+  });
+  const tokenState: { entry: TsoftRestTokenEntry } = { entry: tokenEntry };
   const includeAll = Boolean(opts?.includeAllStatuses);
   const daysBack = Math.min(365, Math.max(1, opts?.daysBack ?? (includeAll ? 30 : 14)));
   const startUnix = String(Math.floor((Date.now() - daysBack * 24 * 3600 * 1000) / 1000));
+  const pageLimit = includeAll ? 500 : 300;
+  const maxPages = 10;
+  const extraPagesBudgetMs = 10_000;
 
   const baseParams: Record<string, string> = {
     OrderDateTimeStart: startUnix,
@@ -778,31 +870,177 @@ async function fetchTsoftOrders(
     FetchInvoiceAddress: "1",
     FetchDeliveryAddress: "1",
     FetchCargoDetail: "1",
-    limit: includeAll ? "500" : "300",
-    orderby: "OrderId DESC",
+    limit: String(pageLimit),
+    orderby: "OrderDateTimeStamp DESC",
+  };
+
+  const parseOrderTimestampSec = (raw: Record<string, unknown>): number | null => {
+    const val = raw.OrderDateTimeStamp;
+    if (typeof val === "number" && Number.isFinite(val) && val > 0) return Math.floor(val);
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+      }
+    }
+    return null;
+  };
+
+  const fetchPaginatedTsoftQuery = async (
+    params: Record<string, string>,
+    maxPagesLimit = maxPages,
+  ): Promise<{
+    ok: boolean;
+    data: unknown[];
+    message: string;
+    status: number;
+    incomplete?: "limit" | "error";
+  }> => {
+    const first = await tsoftRestPostWithAuth(tokenCtx, baseUrl, username, password, "order/get", params, tokenState);
+    if (!first.ok) {
+      return { ok: false, data: [], message: first.message, status: first.status };
+    }
+
+    const seenIds = new Set<string>();
+    const collected: unknown[] = [];
+    let oldestTs: number | null = null;
+
+    const ingestPage = (items: unknown[]): { added: number; pageOldestTs: number | null } => {
+      let added = 0;
+      let pageOldestTs: number | null = null;
+      for (const item of items) {
+        const raw = asRecord(item);
+        const ts = parseOrderTimestampSec(raw);
+        if (ts !== null && (pageOldestTs === null || ts < pageOldestTs)) {
+          pageOldestTs = ts;
+        }
+        const dedupeKey = str(raw.OrderId) || str(raw.OrderCode);
+        if (dedupeKey) {
+          if (seenIds.has(dedupeKey)) continue;
+          seenIds.add(dedupeKey);
+        }
+        collected.push(item);
+        added += 1;
+      }
+      return { added, pageOldestTs };
+    };
+
+    const firstIngest = ingestPage(first.data);
+    oldestTs = firstIngest.pageOldestTs;
+
+    let incomplete: "limit" | "error" | undefined;
+    if (first.data.length >= pageLimit) {
+      const extraStartMs = Date.now();
+      for (let page = 2; page <= maxPagesLimit; page += 1) {
+        if (oldestTs === null) {
+          incomplete = "limit";
+          break;
+        }
+        if (page > 2 && Date.now() - extraStartMs > extraPagesBudgetMs) {
+          incomplete = "limit";
+          break;
+        }
+        const nextParams: Record<string, string> = {
+          ...params,
+          OrderDateTimeEnd: String(oldestTs),
+        };
+        let pageRes: { ok: boolean; data: unknown[]; message: string; status: number };
+        try {
+          pageRes = await tsoftRestPostWithAuth(
+            tokenCtx,
+            baseUrl,
+            username,
+            password,
+            "order/get",
+            nextParams,
+            tokenState,
+          );
+        } catch {
+          incomplete = "error";
+          break;
+        }
+        if (!pageRes.ok) {
+          incomplete = "error";
+          break;
+        }
+        const ingested = ingestPage(pageRes.data);
+        if (pageRes.data.length < pageLimit) {
+          break;
+        }
+        if (ingested.added === 0 || ingested.pageOldestTs === null) {
+          incomplete = "limit";
+          break;
+        }
+        if (page === maxPagesLimit || Date.now() - extraStartMs > extraPagesBudgetMs) {
+          incomplete = "limit";
+          break;
+        }
+        oldestTs = ingested.pageOldestTs;
+      }
+    }
+
+    return {
+      ok: true,
+      data: collected,
+      message: first.message,
+      status: first.status,
+      ...(incomplete ? { incomplete } : {}),
+    };
   };
 
   if (includeAll) {
     // Official T-Soft REST v1 spec (V00182 p.91): default query returns statuses 2,3,4,5,6,7,8,11,12,13;
     // status 1 (Onay Bekliyor), 9 (İptal Edildi) and 10 (İade Edildi) must be queried explicitly.
+    const safeSecondaryPaginated = (
+      params: Record<string, string>,
+    ): Promise<{
+      ok: boolean;
+      data: unknown[];
+      message: string;
+      status: number;
+      incomplete?: "limit" | "error";
+    }> =>
+      fetchPaginatedTsoftQuery(params).catch((err) => ({
+        ok: false,
+        data: [],
+        message: err instanceof Error ? err.message : String(err),
+        status: 0,
+      }));
+
     const [primary, status1, status9, status10] = await Promise.all([
-      tsoftRestPost(baseUrl, "order/get", token, baseParams),
-      tsoftRestPost(baseUrl, "order/get", token, { ...baseParams, OrderStatusId: "1" }).catch(() => ({ ok: false, data: [] as unknown[], message: "" })),
-      tsoftRestPost(baseUrl, "order/get", token, { ...baseParams, OrderStatusId: "9" }).catch(() => ({ ok: false, data: [] as unknown[], message: "" })),
-      tsoftRestPost(baseUrl, "order/get", token, { ...baseParams, OrderStatusId: "10" }).catch(() => ({ ok: false, data: [] as unknown[], message: "" })),
+      fetchPaginatedTsoftQuery(baseParams),
+      safeSecondaryPaginated({ ...baseParams, OrderStatusId: "1" }),
+      safeSecondaryPaginated({ ...baseParams, OrderStatusId: "9" }),
+      safeSecondaryPaginated({ ...baseParams, OrderStatusId: "10" }),
     ]);
 
-    if (!primary.ok && primary.message) {
+    if (!primary.ok) {
       return {
         orders: [],
         cancelled: [],
-        warning: `${channel.label}: T-Soft sipariş çekimi hatası — ${primary.message}`,
+        failed: true,
+        warning: `${channel.label}: T-Soft sipariş çekimi hatası — ${primary.message || `HTTP ${primary.status}`}`,
       };
     }
 
+    const missingStatuses: string[] = [];
+    if (!status1.ok) missingStatuses.push("Onay Bekliyor");
+    if (!status9.ok) missingStatuses.push("İptal");
+    if (!status10.ok) missingStatuses.push("İade");
+
+    let incomplete = mergeIncomplete(primary.incomplete, status1.ok ? status1.incomplete : undefined);
+    incomplete = mergeIncomplete(incomplete, status9.ok ? status9.incomplete : undefined);
+    incomplete = mergeIncomplete(incomplete, status10.ok ? status10.incomplete : undefined);
+
     const seen = new Set<string>();
     const orders: AdapterOrderRecord[] = [];
-    const combined = [...primary.data, ...status1.data, ...status9.data, ...status10.data];
+    const combined = [
+      ...primary.data,
+      ...(status1.ok ? status1.data : []),
+      ...(status9.ok ? status9.data : []),
+      ...(status10.ok ? status10.data : []),
+    ];
 
     for (const item of combined) {
       const raw = asRecord(item);
@@ -818,17 +1056,40 @@ async function fetchTsoftOrders(
       }
     }
 
-    return { orders, cancelled: [] };
+    const warning = combineWarnings(
+      missingStatuses.length > 0
+        ? `${channel.label}: Bazı sipariş durumları alınamadı (${missingStatuses.join(", ")}).`
+        : undefined,
+      incomplete ? formatIncompleteWarning(channel.label, incomplete) : undefined,
+    );
+
+    return {
+      orders,
+      cancelled: [],
+      ...(incomplete ? { incomplete } : {}),
+      ...(warning ? { warning } : {}),
+    };
   }
 
   // Official T-Soft REST v1 endpoint: POST /rest1/order/get (V00182 p.70-76)
-  const primary = await tsoftRestPost(baseUrl, "order/get", token, baseParams);
+  // Default order/get omits status 9 (İptal Edildi); query OrderStatusId=9 concurrently.
+  const [primary, cancelQuery] = await Promise.all([
+    fetchPaginatedTsoftQuery(baseParams, 10),
+    fetchPaginatedTsoftQuery({ ...baseParams, OrderStatusId: "9" }, 3).catch((err) => ({
+      ok: false,
+      data: [] as unknown[],
+      message: err instanceof Error ? err.message : String(err),
+      status: 0,
+      incomplete: undefined as "limit" | "error" | undefined,
+    })),
+  ]);
 
-  if (!primary.ok && primary.message) {
+  if (!primary.ok) {
     return {
       orders: [],
       cancelled: [],
-      warning: `${channel.label}: T-Soft sipariş çekimi hatası — ${primary.message}`,
+      failed: true,
+      warning: `${channel.label}: T-Soft sipariş çekimi hatası — ${primary.message || `HTTP ${primary.status}`}`,
     };
   }
 
@@ -857,23 +1118,53 @@ async function fetchTsoftOrders(
     }
   }
 
-  return { orders, cancelled };
+  if (cancelQuery.ok) {
+    for (const item of cancelQuery.data) {
+      const raw = asRecord(item);
+      const statusId = str(raw.OrderStatusId) || "9";
+      if (!isTsoftCancelledStatus(statusId, str(raw.OrderStatus))) continue;
+      const rec = mapTsoftOrder(raw, channel, statusId, true);
+      if (rec.rawOrderCode && !seen.has(`c:${rec.orderCode}`)) {
+        seen.add(`c:${rec.orderCode}`);
+        cancelled.push(rec);
+      }
+    }
+  }
+
+  const cancellationCheckFailed = !cancelQuery.ok || cancelQuery.incomplete === "error";
+  const cancelWarning = cancellationCheckFailed
+    ? `${channel.label}: T-Soft iptal sorgusu başarısız; iptal durumu doğrulanamadı.`
+    : undefined;
+  const warning = combineWarnings(
+    primary.incomplete ? formatIncompleteWarning(channel.label, primary.incomplete) : undefined,
+    cancelWarning,
+  );
+  return {
+    orders,
+    cancelled,
+    ...(primary.incomplete ? { incomplete: primary.incomplete } : {}),
+    ...(warning ? { warning } : {}),
+    ...(cancellationCheckFailed ? { cancellationCheckFailed: true } : {}),
+  };
 }
 
 export async function fetchTsoftOrderLines(
   channel: ResolvedChannelConfig,
   rawOrderCode: string,
+  tokenCtx: TsoftRestTokenContext,
 ): Promise<AdapterOrderLine[]> {
   const baseUrl = normalizeStoreBaseUrl(channel.credentials.storeDomain || "");
   const username = channel.credentials.username || "";
   const password = channel.credentials.password || "";
   if (!baseUrl || !username || !password || !rawOrderCode) return [];
-  const token = await tsoftRestLogin(baseUrl, username, password);
-  const res = await tsoftRestPost(baseUrl, "order/get", token, {
+  const res = await tsoftRestPostWithAuth(tokenCtx, baseUrl, username, password, "order/get", {
     OrderCode: rawOrderCode,
     FetchProductData: "1",
     limit: "5",
   });
+  if (!res.ok) {
+    throw new Error(`T-Soft sipariş satırı hatası: ${res.message || `HTTP ${res.status}`}`);
+  }
   const targetNorm = rawOrderCode.trim().toUpperCase();
   const matched = res.data
     .map(asRecord)
@@ -893,6 +1184,7 @@ export async function fetchTsoftOrderLines(
     lines.push({
       productName: str(r.ProductName) || str(r.ProductCode) || "Ürün",
       barcode: str(r.Barcode) || str(r.SubProductCode) || str(r.ProductCode),
+      verifiedBarcode: str(r.Barcode),
       sku: str(r.ProductCode) || str(r.SubProductCode),
       variant: variantParts.join(" / "),
       qty,
@@ -961,6 +1253,7 @@ function mapTrendyolPackage(
     return {
       productName: str(l.productName) || str(l.merchantSku) || "Ürün",
       barcode: str(l.barcode) || str(l.merchantSku),
+      verifiedBarcode: str(l.barcode),
       sku: str(l.merchantSku) || str(l.sku),
       variant,
       qty: Math.max(1, num(l.quantity, 1)),
@@ -1029,6 +1322,56 @@ async function fetchTrendyolOrders(
   const daysBack = Math.min(14, Math.max(1, opts?.daysBack ?? 14));
   const startDate = now - daysBack * 24 * 3600 * 1000;
 
+  const TRENDYOL_MAX_PAGES = 10;
+  const fetchTrendyolExtraPages = async (
+    baseUrl: string,
+    firstPageItems: unknown[],
+    rawTotalPagesInput: unknown,
+  ): Promise<{ items: unknown[]; incomplete?: "limit" | "error" }> => {
+    const rawTotalPages = Math.max(1, num(rawTotalPagesInput, 1));
+    const pagesToFetch = Math.min(TRENDYOL_MAX_PAGES, rawTotalPages);
+    let incomplete: "limit" | "error" | undefined = rawTotalPages > TRENDYOL_MAX_PAGES ? "limit" : undefined;
+    const seen = new Set<string>();
+    const items: unknown[] = [];
+    const pushUnique = (list: unknown[]) => {
+      for (const item of list) {
+        const r = asRecord(item);
+        const key = str(r.id) || str(r.shipmentPackageId);
+        if (key) {
+          if (seen.has(key)) continue;
+          seen.add(key);
+        }
+        items.push(item);
+      }
+    };
+    pushUnique(firstPageItems);
+    if (pagesToFetch > 1) {
+      const extraPages = await Promise.all(
+        Array.from({ length: pagesToFetch - 1 }, (_, idx) =>
+          fetch(`${baseUrl}&page=${idx + 1}`, { headers, signal: AbortSignal.timeout(12000) })
+            .then(async (r) => {
+              if (!r.ok) return { ok: false as const, content: [] as unknown[] };
+              try {
+                const data = asRecord(await r.json());
+                return { ok: true as const, content: asArray(data.content) };
+              } catch {
+                return { ok: false as const, content: [] as unknown[] };
+              }
+            })
+            .catch(() => ({ ok: false as const, content: [] as unknown[] })),
+        ),
+      );
+      for (const ep of extraPages) {
+        if (!ep.ok) {
+          incomplete = mergeIncomplete(incomplete, "error");
+          continue;
+        }
+        pushUnique(ep.content);
+      }
+    }
+    return { items, ...(incomplete ? { incomplete } : {}) };
+  };
+
   if (opts?.includeAllStatuses) {
     const allBase = `${apiBase}/integration/order/sellers/${encodeURIComponent(supplierId)}/orders?startDate=${startDate}&endDate=${now}&size=200&orderByField=PackageLastModifiedDate&orderByDirection=DESC`;
     const res = await fetch(`${allBase}&page=0`, { headers, signal: AbortSignal.timeout(12000) });
@@ -1040,75 +1383,127 @@ async function fetchTrendyolOrders(
       };
     }
     const json = asRecord(await res.json().catch(() => ({})));
-    const allRaw: unknown[] = [...asArray(json.content)];
-    const totalPages = Math.min(3, Math.max(1, num(json.totalPages, 1)));
-    if (totalPages > 1) {
-      const extraPages = await Promise.all(
-        Array.from({ length: totalPages - 1 }, (_, idx) =>
-          fetch(`${allBase}&page=${idx + 1}`, { headers, signal: AbortSignal.timeout(12000) })
-            .then((r) => (r.ok ? r.json().catch(() => ({})) : {}))
-            .catch(() => ({})),
-        ),
-      );
-      for (const ep of extraPages) {
-        allRaw.push(...asArray(asRecord(ep).content));
-      }
-    }
+    const paginated = await fetchTrendyolExtraPages(allBase, asArray(json.content), json.totalPages);
     const orders = disambiguateMultiPackageOrderCodes(
-      allRaw.map((item) => {
+      paginated.items.map((item) => {
         const raw = asRecord(item);
         const st = str(raw.status);
         const isCanc = st === "Cancelled" || st === "Returned";
         return mapTrendyolPackage(raw, channel, isCanc);
       }),
     );
-    return { orders, cancelled: [] };
+    const warning = paginated.incomplete ? formatIncompleteWarning(channel.label, paginated.incomplete) : undefined;
+    return {
+      orders,
+      cancelled: [],
+      ...(paginated.incomplete ? { incomplete: paginated.incomplete } : {}),
+      ...(warning ? { warning } : {}),
+    };
   }
 
-  const activeBase = `${apiBase}/integration/order/sellers/${encodeURIComponent(supplierId)}/orders?status=Created,Picking,Invoiced&size=100&orderByField=PackageLastModifiedDate&orderByDirection=DESC`;
-  const cancelUrl = `${apiBase}/integration/order/sellers/${encodeURIComponent(supplierId)}/orders?status=Cancelled&startDate=${startDate}&endDate=${now}&size=50`;
+  const activeBase = `${apiBase}/integration/order/sellers/${encodeURIComponent(supplierId)}/orders?status=Created,Picking,Invoiced&startDate=${startDate}&endDate=${now}&size=200&orderByField=PackageLastModifiedDate&orderByDirection=DESC`;
+  const cancelBase = `${apiBase}/integration/order/sellers/${encodeURIComponent(supplierId)}/orders?status=Cancelled,UnSupplied&startDate=${startDate}&endDate=${now}&size=200&orderByField=PackageLastModifiedDate&orderByDirection=DESC`;
 
   const [activeRes, cancelRes] = await Promise.all([
     fetch(`${activeBase}&page=0`, { headers, signal: AbortSignal.timeout(12000) }),
-    fetch(cancelUrl, { headers, signal: AbortSignal.timeout(12000) }).catch(() => null),
+    fetch(`${cancelBase}&page=0`, { headers, signal: AbortSignal.timeout(12000) }).catch(() => null),
   ]);
 
   if (!activeRes.ok) {
     return {
       orders: [],
       cancelled: [],
+      failed: true,
       warning: `${channel.label}: Trendyol sipariş çekimi başarısız (HTTP ${activeRes.status}).`,
     };
   }
 
   const activeJson = asRecord(await activeRes.json().catch(() => ({})));
-  const activeRaw: unknown[] = [...asArray(activeJson.content)];
-  const activeTotalPages = Math.min(5, Math.max(1, num(activeJson.totalPages, 1)));
-  if (activeTotalPages > 1) {
-    const extraPages = await Promise.all(
-      Array.from({ length: activeTotalPages - 1 }, (_, idx) =>
-        fetch(`${activeBase}&page=${idx + 1}`, { headers, signal: AbortSignal.timeout(12000) })
-          .then((r) => (r.ok ? r.json().catch(() => ({})) : {}))
-          .catch(() => ({})),
-      ),
-    );
-    for (const ep of extraPages) {
-      activeRaw.push(...asArray(asRecord(ep).content));
-    }
-  }
+  const paginated = await fetchTrendyolExtraPages(activeBase, asArray(activeJson.content), activeJson.totalPages);
   const orders = disambiguateMultiPackageOrderCodes(
-    activeRaw.map((item) => mapTrendyolPackage(asRecord(item), channel, false)),
+    paginated.items.map((item) => mapTrendyolPackage(asRecord(item), channel, false)),
   );
 
   let cancelled: AdapterOrderRecord[] = [];
+  let cancellationCheckFailed = false;
+  let cancelWarning: string | undefined;
   if (cancelRes && cancelRes.ok) {
-    const cancelJson = asRecord(await cancelRes.json().catch(() => ({})));
-    cancelled = disambiguateMultiPackageOrderCodes(
-      asArray(cancelJson.content).map((item) => mapTrendyolPackage(asRecord(item), channel, true)),
-    );
+    try {
+      const cancelJson = asRecord(await cancelRes.json());
+      const cancelSeen = new Set<string>();
+      const cancelRaw: unknown[] = [];
+      const pushUniqueCancel = (list: unknown[]) => {
+        for (const item of list) {
+          const r = asRecord(item);
+          const cancelStatus = str(r.status) || str(r.shipmentPackageStatus);
+          if (cancelStatus && cancelStatus !== "Cancelled" && cancelStatus !== "UnSupplied") continue;
+          const key = str(r.id) || str(r.shipmentPackageId);
+          if (key) {
+            if (cancelSeen.has(key)) continue;
+            cancelSeen.add(key);
+          }
+          cancelRaw.push(item);
+        }
+      };
+      pushUniqueCancel(asArray(cancelJson.content));
+      const cancelPagesToFetch = Math.min(5, Math.max(1, num(cancelJson.totalPages, 1)));
+      if (cancelPagesToFetch > 1) {
+        const extraCancelPages = await Promise.all(
+          Array.from({ length: cancelPagesToFetch - 1 }, (_, idx) =>
+            fetch(`${cancelBase}&page=${idx + 1}`, { headers, signal: AbortSignal.timeout(12000) })
+              .then(async (r) => {
+                if (!r.ok) return { ok: false as const, status: r.status, content: [] as unknown[] };
+                try {
+                  const data = asRecord(await r.json());
+                  return { ok: true as const, status: r.status, content: asArray(data.content) };
+                } catch {
+                  return { ok: false as const, status: 0, content: [] as unknown[] };
+                }
+              })
+              .catch(() => ({ ok: false as const, status: 0, content: [] as unknown[] })),
+          ),
+        );
+        let failedExtraStatus: number | null = null;
+        for (const ep of extraCancelPages) {
+          if (!ep.ok) {
+            cancellationCheckFailed = true;
+            if (failedExtraStatus === null) failedExtraStatus = ep.status;
+            continue;
+          }
+          pushUniqueCancel(ep.content);
+        }
+        if (cancellationCheckFailed) {
+          cancelWarning = failedExtraStatus
+            ? `${channel.label}: Trendyol iptal sorgusu başarısız (HTTP ${failedExtraStatus}); iptal durumu doğrulanamadı.`
+            : `${channel.label}: Trendyol iptal sorgusu başarısız (bağlantı hatası); iptal durumu doğrulanamadı.`;
+        }
+      }
+      cancelled = disambiguateMultiPackageOrderCodes(
+        cancelRaw.map((item) => mapTrendyolPackage(asRecord(item), channel, true)),
+      );
+    } catch {
+      cancellationCheckFailed = true;
+      cancelWarning = `${channel.label}: Trendyol iptal sorgusu yanıtı okunamadı; iptal durumu doğrulanamadı.`;
+    }
+  } else {
+    cancellationCheckFailed = true;
+    cancelWarning = cancelRes
+      ? `${channel.label}: Trendyol iptal sorgusu başarısız (HTTP ${cancelRes.status}); iptal durumu doğrulanamadı.`
+      : `${channel.label}: Trendyol iptal sorgusu başarısız (bağlantı hatası); iptal durumu doğrulanamadı.`;
   }
 
-  return { orders, cancelled };
+  const warning = combineWarnings(
+    cancelWarning,
+    paginated.incomplete ? formatIncompleteWarning(channel.label, paginated.incomplete) : undefined,
+  );
+
+  return {
+    orders,
+    cancelled,
+    ...(paginated.incomplete ? { incomplete: paginated.incomplete } : {}),
+    ...(warning ? { warning } : {}),
+    ...(cancellationCheckFailed ? { cancellationCheckFailed: true } : {}),
+  };
 }
 
 export async function fetchTrendyolCommonLabel(
@@ -1139,12 +1534,12 @@ export async function fetchTrendyolCommonLabel(
   steps?.push({
     title: "Trendyol Common Label (GET)",
     method: "GET",
-    url: `${baseUrl}?format=ZPL`,
+    url: maskCarrierTraceUrl(`${baseUrl}?format=ZPL`),
     status: getRes.status,
     ok: getRes.ok,
     durationMs: Date.now() - t0,
     requestPreview: `trackingNumber=${trackingNumber}`,
-    responsePreview: getText.slice(0, 600),
+    responsePreview: summarizeCarrierResponse(getText, getRes.status),
   });
 
   const extractZpl = (rawText: string): string => {
@@ -1179,12 +1574,12 @@ export async function fetchTrendyolCommonLabel(
   steps?.push({
     title: "Trendyol Common Label Oluştur (POST)",
     method: "POST",
-    url: baseUrl,
+    url: maskCarrierTraceUrl(baseUrl),
     status: postRes.status,
     ok: postRes.ok,
     durationMs: Date.now() - t1,
     requestPreview: postBody,
-    responsePreview: postText.slice(0, 600),
+    responsePreview: summarizeCarrierResponse(postText, postRes.status),
   });
 
   if (postRes.ok) {
@@ -1198,12 +1593,12 @@ export async function fetchTrendyolCommonLabel(
       steps?.push({
         title: `Trendyol Common Label Tekrar Oku (GET, ${delayMs}ms)`,
         method: "GET",
-        url: `${baseUrl}?format=ZPL`,
+        url: maskCarrierTraceUrl(`${baseUrl}?format=ZPL`),
         status: retryRes.status,
         ok: retryRes.ok,
         durationMs: Date.now() - t2,
         requestPreview: `trackingNumber=${trackingNumber}`,
-        responsePreview: retryText.slice(0, 600),
+        responsePreview: summarizeCarrierResponse(retryText, retryRes.status),
       });
       const zpl = extractZpl(retryText);
       if (zpl) return { zpl };
@@ -1235,13 +1630,14 @@ function mapHepsiburadaPackage(
     .join(" / ");
   const addressSummary = [str(ship.address || raw.shippingAddressDetail), cityDistrict].filter(Boolean).join(" - ");
   const cargo = normalizeCarrierName(str(raw.cargoCompany) || "HepsiJet");
-  const trackingNumber = str(raw.barcode) || pkgNo;
+  const trackingNumber = str(raw.barcode);
 
   const lines = asArray(raw.items).map((item): AdapterOrderLine => {
     const it = asRecord(item);
     return {
       productName: str(it.productName) || str(it.merchantSku) || "Ürün",
       barcode: str(it.productBarcode) || str(it.merchantSku) || str(it.sku),
+      verifiedBarcode: str(it.productBarcode),
       sku: str(it.merchantSku) || str(it.sku),
       variant: str(it.properties || it.variant),
       qty: Math.max(1, num(it.quantity, 1)),
@@ -1322,7 +1718,7 @@ async function fetchHepsiburadaOrders(
   };
 
   const activeUrl = `${apiBase}/packages/merchantid/${encodeURIComponent(merchantId)}?offset=0&limit=100&timespan=336`;
-  const cancelUrl = `${apiBase}/orders/merchantid/${encodeURIComponent(merchantId)}/cancelled?offset=0&limit=50&timespan=336`;
+  const cancelUrl = `${apiBase}/orders/merchantid/${encodeURIComponent(merchantId)}/cancelled?offset=0&limit=100&timespan=336`;
 
   const [activeRes, cancelRes] = await Promise.all([
     fetch(activeUrl, { headers, signal: AbortSignal.timeout(12000) }),
@@ -1338,16 +1734,53 @@ async function fetchHepsiburadaOrders(
   }
 
   const activeJson = await activeRes.json().catch(() => []);
-  const rawList: unknown[] = [...(Array.isArray(activeJson) ? activeJson : asArray(asRecord(activeJson).items))];
-  if (rawList.length >= 100) {
-    for (let page = 1; page < 5; page += 1) {
-      const pageUrl = `${apiBase}/packages/merchantid/${encodeURIComponent(merchantId)}?offset=${page * 100}&limit=100&timespan=336`;
+  const firstItems = Array.isArray(activeJson) ? activeJson : asArray(asRecord(activeJson).items);
+  const isFullHbPage = (count: number): boolean =>
+    count >= 100 || count === 10 || count === 20 || count === 25 || count === 50;
+  const seenHb = new Set<string>();
+  const rawList: unknown[] = [];
+  const ingestHbPage = (items: unknown[]): number => {
+    let added = 0;
+    for (const item of items) {
+      const r = asRecord(item);
+      const key = str(r.packageNumber) || str(r.id);
+      if (key) {
+        if (seenHb.has(key)) continue;
+        seenHb.add(key);
+      }
+      rawList.push(item);
+      added += 1;
+    }
+    return added;
+  };
+  ingestHbPage(firstItems);
+  let offset = firstItems.length;
+  let incomplete: "limit" | "error" | undefined;
+  const HB_MAX_PAGES = 10;
+  if (isFullHbPage(firstItems.length)) {
+    for (let page = 2; page <= HB_MAX_PAGES; page += 1) {
+      const pageUrl = `${apiBase}/packages/merchantid/${encodeURIComponent(merchantId)}?offset=${offset}&limit=100&timespan=336`;
       const pageRes = await fetch(pageUrl, { headers, signal: AbortSignal.timeout(12000) }).catch(() => null);
-      if (!pageRes || !pageRes.ok) break;
-      const pageJson = await pageRes.json().catch(() => []);
+      if (!pageRes || !pageRes.ok) {
+        incomplete = "error";
+        break;
+      }
+      let pageJson: unknown;
+      try {
+        pageJson = await pageRes.json();
+      } catch {
+        incomplete = "error";
+        break;
+      }
       const pageItems = Array.isArray(pageJson) ? pageJson : asArray(asRecord(pageJson).items);
-      rawList.push(...pageItems);
-      if (pageItems.length < 100) break;
+      if (pageItems.length === 0) break;
+      const added = ingestHbPage(pageItems);
+      if (added === 0) break;
+      offset += pageItems.length;
+      if (!isFullHbPage(pageItems.length)) break;
+      if (page === HB_MAX_PAGES) {
+        incomplete = "limit";
+      }
     }
   }
   const orders = disambiguateMultiPackageOrderCodes(
@@ -1355,19 +1788,94 @@ async function fetchHepsiburadaOrders(
   );
 
   let cancelled: AdapterOrderRecord[] = [];
-  if (cancelRes && cancelRes.ok) {
-    const cancelJson = await cancelRes.json().catch(() => []);
-    const cancelList = Array.isArray(cancelJson) ? cancelJson : asArray(asRecord(cancelJson).items);
-    cancelled = disambiguateMultiPackageOrderCodes(
-      cancelList.map((item) => mapHepsiburadaPackage(asRecord(item), channel, true)),
-    );
+  let cancelWarning: string | undefined;
+  const hbCancelFailMsg = `${channel.label}: Hepsiburada iptal sorgusu başarısız; iptal durumu doğrulanamadı.`;
+  if (!cancelRes || !cancelRes.ok) {
+    cancelWarning = hbCancelFailMsg;
+  } else {
+    let firstCancelJson: unknown;
+    let firstCancelParsed = true;
+    try {
+      firstCancelJson = await cancelRes.json();
+    } catch {
+      firstCancelParsed = false;
+      cancelWarning = hbCancelFailMsg;
+    }
+    if (firstCancelParsed) {
+      const firstCancelItems = Array.isArray(firstCancelJson)
+        ? firstCancelJson
+        : asArray(asRecord(firstCancelJson).items);
+      const seenHbCancel = new Set<string>();
+      const rawCancelList: unknown[] = [];
+      const ingestHbCancelPage = (items: unknown[]): number => {
+        let added = 0;
+        for (const item of items) {
+          let exactKey = "";
+          try {
+            exactKey = JSON.stringify(item);
+          } catch {
+            exactKey = "";
+          }
+          if (exactKey) {
+            if (seenHbCancel.has(exactKey)) continue;
+            seenHbCancel.add(exactKey);
+          }
+          rawCancelList.push(item);
+          added += 1;
+        }
+        return added;
+      };
+      ingestHbCancelPage(firstCancelItems);
+      let cancelOffset = firstCancelItems.length;
+      const HB_CANCEL_MAX_PAGES = 5;
+      if (isFullHbPage(firstCancelItems.length)) {
+        for (let page = 2; page <= HB_CANCEL_MAX_PAGES; page += 1) {
+          const pageUrl = `${apiBase}/orders/merchantid/${encodeURIComponent(merchantId)}/cancelled?offset=${cancelOffset}&limit=100&timespan=336`;
+          const pageRes = await fetch(pageUrl, { headers, signal: AbortSignal.timeout(12000) }).catch(() => null);
+          if (!pageRes || !pageRes.ok) {
+            cancelWarning = hbCancelFailMsg;
+            break;
+          }
+          let pageJson: unknown;
+          try {
+            pageJson = await pageRes.json();
+          } catch {
+            cancelWarning = hbCancelFailMsg;
+            break;
+          }
+          const pageItems = Array.isArray(pageJson) ? pageJson : asArray(asRecord(pageJson).items);
+          if (pageItems.length === 0) break;
+          const added = ingestHbCancelPage(pageItems);
+          if (added === 0) break;
+          cancelOffset += pageItems.length;
+          if (!isFullHbPage(pageItems.length)) break;
+        }
+      }
+      cancelled = disambiguateMultiPackageOrderCodes(
+        rawCancelList.map((item) => mapHepsiburadaPackage(asRecord(item), channel, true)),
+      );
+    }
   }
 
+  const warning = combineWarnings(
+    incomplete ? formatIncompleteWarning(channel.label, incomplete) : undefined,
+    cancelWarning,
+  );
   if (opts?.includeAllStatuses) {
-    return { orders: disambiguateMultiPackageOrderCodes([...orders, ...cancelled]), cancelled: [] };
+    return {
+      orders: disambiguateMultiPackageOrderCodes([...orders, ...cancelled]),
+      cancelled: [],
+      ...(incomplete ? { incomplete } : {}),
+      ...(warning ? { warning } : {}),
+    };
   }
 
-  return { orders, cancelled };
+  return {
+    orders,
+    cancelled,
+    ...(incomplete ? { incomplete } : {}),
+    ...(warning ? { warning } : {}),
+  };
 }
 
 export async function fetchHepsiburadaCommonLabel(
@@ -1398,7 +1906,7 @@ export async function fetchHepsiburadaCommonLabel(
     steps?.push({
       title: "Hepsiburada Ortak Barkod (PNG)",
       method: "GET",
-      url: pngUrl,
+      url: maskCarrierTraceUrl(pngUrl),
       status: pngRes.status,
       ok: true,
       durationMs: Date.now() - t0,
@@ -1412,12 +1920,12 @@ export async function fetchHepsiburadaCommonLabel(
   steps?.push({
     title: "Hepsiburada Ortak Barkod (PNG)",
     method: "GET",
-    url: pngUrl,
+    url: maskCarrierTraceUrl(pngUrl),
     status: pngRes.status,
     ok: false,
     durationMs: Date.now() - t0,
     requestPreview: `packageNumber=${packageNumber}`,
-    responsePreview: errText.slice(0, 500),
+    responsePreview: summarizeCarrierResponse(errText, pngRes.status),
   });
 
   const zplUrl = `${apiBase}/packages/merchantid/${encodeURIComponent(merchantId)}/packagenumber/${encodeURIComponent(packageNumber)}/labels?format=zpl`;
@@ -1427,12 +1935,12 @@ export async function fetchHepsiburadaCommonLabel(
   steps?.push({
     title: "Hepsiburada Ortak Barkod (ZPL)",
     method: "GET",
-    url: zplUrl,
+    url: maskCarrierTraceUrl(zplUrl),
     status: zplRes.status,
     ok: zplRes.ok,
     durationMs: Date.now() - t1,
     requestPreview: `packageNumber=${packageNumber}`,
-    responsePreview: zplText.slice(0, 500),
+    responsePreview: summarizeCarrierResponse(zplText, zplRes.status),
   });
   if (zplRes.ok && zplText.includes("^XA")) {
     return { zpl: zplText };
@@ -1525,7 +2033,7 @@ async function fetchN11Orders(
       headers,
       signal: AbortSignal.timeout(12000),
     }).catch(() => null),
-    fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Cancelled&orderByDirection=DESC&size=50`, {
+    fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=Cancelled&orderByDirection=DESC&size=100`, {
       headers,
       signal: AbortSignal.timeout(12000),
     }).catch(() => null),
@@ -1567,6 +2075,7 @@ async function fetchN11Orders(
       return {
         productName: str(l.productName) || str(l.stockCode) || "Ürün",
         barcode: str(l.barcode) || str(l.stockCode),
+        verifiedBarcode: str(l.barcode),
         sku: str(l.stockCode),
         variant: str(l.variantAttributes),
         qty: Math.max(1, num(l.quantity, 1)),
@@ -1620,40 +2129,102 @@ async function fetchN11Orders(
   };
 
   const createdJson = asRecord(await createdRes.json().catch(() => ({})));
-  let pickingJson = pickingRes && pickingRes.ok ? asRecord(await pickingRes.json().catch(() => ({}))) : {};
-  const cancelJson = cancelRes && cancelRes.ok ? asRecord(await cancelRes.json().catch(() => ({}))) : {};
+  const pickingOk = Boolean(pickingRes && pickingRes.ok);
+  let pickingJson = pickingOk ? asRecord(await pickingRes!.json().catch(() => ({}))) : {};
+  let cancelOk = Boolean(cancelRes && cancelRes.ok);
+  let cancelJson: Record<string, unknown> = {};
+  if (cancelOk) {
+    try {
+      cancelJson = asRecord(await cancelRes!.json());
+    } catch {
+      cancelOk = false;
+      cancelJson = {};
+    }
+  }
   const shippedJson = shippedRes && shippedRes.ok ? asRecord(await shippedRes.json().catch(() => ({}))) : {};
   const deliveredJson = deliveredRes && deliveredRes.ok ? asRecord(await deliveredRes.json().catch(() => ({}))) : {};
 
-  let createdItems = asArray(createdJson.content).map((item) => asRecord(item));
-  let pickingItems = asArray(pickingJson.content).map((item) => asRecord(item));
+  const dedupeN11Items = (items: Record<string, unknown>[]): Record<string, unknown>[] => {
+    const seen = new Set<string>();
+    const out: Record<string, unknown>[] = [];
+    for (const item of items) {
+      const key = str(item.id);
+      if (key) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
+      out.push(item);
+    }
+    return out;
+  };
 
-  const fetchExtraN11Pages = async (status: string, totalPagesRaw: unknown): Promise<Record<string, unknown>[]> => {
-    const totalPages = Math.min(5, Math.max(1, num(totalPagesRaw, 1)));
-    if (totalPages <= 1) return [];
+  let createdItems = dedupeN11Items(asArray(createdJson.content).map((item) => asRecord(item)));
+  let pickingItems = dedupeN11Items(asArray(pickingJson.content).map((item) => asRecord(item)));
+  let incomplete: "limit" | "error" | undefined = !pickingOk ? "error" : undefined;
+
+  const N11_MAX_PAGES = 10;
+  const fetchExtraN11Pages = async (
+    status: string,
+    totalPagesRaw: unknown,
+    maxPagesLimit = N11_MAX_PAGES,
+  ): Promise<{ items: Record<string, unknown>[]; incomplete?: "limit" | "error" }> => {
+    const rawTotalPages = Math.max(1, num(totalPagesRaw, 1));
+    const totalPages = Math.min(maxPagesLimit, rawTotalPages);
+    let pageIncomplete: "limit" | "error" | undefined = rawTotalPages > maxPagesLimit ? "limit" : undefined;
+    if (totalPages <= 1) return { items: [], ...(pageIncomplete ? { incomplete: pageIncomplete } : {}) };
     const pages = await Promise.all(
       Array.from({ length: totalPages - 1 }, (_, idx) =>
         fetch(`${apiBase}/rest/delivery/v1/shipmentPackages?status=${status}&orderByDirection=DESC&size=100&page=${idx + 1}`, {
           headers,
           signal: AbortSignal.timeout(12000),
         })
-          .then((r) => (r.ok ? r.json().catch(() => ({})) : {}))
-          .catch(() => ({})),
+          .then(async (r) => {
+            if (!r.ok) return { ok: false as const, content: [] as Record<string, unknown>[] };
+            try {
+              const parsed = asRecord(await r.json());
+              return { ok: true as const, content: asArray(parsed.content).map((item) => asRecord(item)) };
+            } catch {
+              return { ok: false as const, content: [] as Record<string, unknown>[] };
+            }
+          })
+          .catch(() => ({ ok: false as const, content: [] as Record<string, unknown>[] })),
       ),
     );
     const extra: Record<string, unknown>[] = [];
     for (const pg of pages) {
-      extra.push(...asArray(asRecord(pg).content).map((item) => asRecord(item)));
+      if (!pg.ok) {
+        pageIncomplete = mergeIncomplete(pageIncomplete, "error");
+        continue;
+      }
+      extra.push(...pg.content);
     }
-    return extra;
+    return { items: extra, ...(pageIncomplete ? { incomplete: pageIncomplete } : {}) };
   };
 
-  const [extraCreated, extraPicking] = await Promise.all([
-    fetchExtraN11Pages("Created", createdJson.totalPages),
-    fetchExtraN11Pages("Picking", pickingJson.totalPages),
+  const [extraCreated, extraPicking, extraCancelled] = await Promise.all([
+    fetchExtraN11Pages("Created", createdJson.totalPages, 10),
+    pickingOk
+      ? fetchExtraN11Pages("Picking", pickingJson.totalPages, 10)
+      : Promise.resolve({ items: [] as Record<string, unknown>[], incomplete: undefined as "limit" | "error" | undefined }),
+    cancelOk
+      ? fetchExtraN11Pages("Cancelled", cancelJson.totalPages, 3)
+      : Promise.resolve({ items: [] as Record<string, unknown>[], incomplete: undefined as "limit" | "error" | undefined }),
   ]);
-  if (extraCreated.length > 0) createdItems = [...createdItems, ...extraCreated];
-  if (extraPicking.length > 0) pickingItems = [...pickingItems, ...extraPicking];
+  if (extraCreated.items.length > 0) createdItems = dedupeN11Items([...createdItems, ...extraCreated.items]);
+  if (extraPicking.items.length > 0) pickingItems = dedupeN11Items([...pickingItems, ...extraPicking.items]);
+  const cancelledItems = cancelOk
+    ? dedupeN11Items([...asArray(cancelJson.content).map((item) => asRecord(item)), ...extraCancelled.items]).filter((item) => {
+        const st = str(item.shipmentPackageStatus);
+        return !st || st === "Cancelled";
+      })
+    : [];
+  const cancellationCheckFailed = !cancelOk || extraCancelled.incomplete === "error";
+  const cancelWarning = cancellationCheckFailed
+    ? `${channel.label}: N11 iptal sorgusu başarısız; iptal durumu doğrulanamadı.`
+    : undefined;
+  const createdIncomplete = extraCreated.incomplete;
+  let pickingIncomplete: "limit" | "error" | undefined = !pickingOk ? "error" : extraPicking.incomplete;
+  incomplete = mergeIncomplete(createdIncomplete, pickingIncomplete);
 
   // Weekday-only (Mon-Fri Istanbul) auto-approval: Created -> Picking via N11 UpdateOrder REST API
   if (!opts?.includeAllStatuses && opts?.autoApproveN11Weekdays && createdItems.length > 0 && isIstanbulWeekday(opts?.nowMs)) {
@@ -1666,7 +2237,11 @@ async function fetchN11Orders(
         });
         if (refreshedPicking.ok) {
           pickingJson = asRecord(await refreshedPicking.json().catch(() => ({})));
-          pickingItems = asArray(pickingJson.content).map((item) => asRecord(item));
+          const refreshedFirst = asArray(pickingJson.content).map((item) => asRecord(item));
+          const refreshedExtra = await fetchExtraN11Pages("Picking", pickingJson.totalPages);
+          pickingItems = dedupeN11Items([...refreshedFirst, ...refreshedExtra.items]);
+          pickingIncomplete = refreshedExtra.incomplete;
+          incomplete = mergeIncomplete(createdIncomplete, pickingIncomplete);
           const pickingIdSet = new Set(pickingItems.map((p) => str(p.id) || str(p.orderNumber)).filter(Boolean));
           createdItems = createdItems.filter((c) => !pickingIdSet.has(str(c.id) || str(c.orderNumber)));
         }
@@ -1709,13 +2284,29 @@ async function fetchN11Orders(
     ...shippedItems,
     ...asArray(deliveredJson.content).map((item) => asRecord(item)),
   ].map((item) => mapN11(item, false));
-  const cancelled = asArray(cancelJson.content).map((item) => mapN11(asRecord(item), true));
+  const cancelled = cancelledItems.map((item) => mapN11(item, true));
+  const warning = combineWarnings(
+    incomplete ? formatIncompleteWarning(channel.label, incomplete) : undefined,
+    cancelWarning,
+  );
 
   if (opts?.includeAllStatuses) {
-    return { orders: [...orders, ...cancelled], cancelled: [] };
+    return {
+      orders: [...orders, ...cancelled],
+      cancelled: [],
+      ...(incomplete ? { incomplete } : {}),
+      ...(warning ? { warning } : {}),
+      ...(cancellationCheckFailed ? { cancellationCheckFailed: true } : {}),
+    };
   }
 
-  return { orders, cancelled };
+  return {
+    orders,
+    cancelled,
+    ...(incomplete ? { incomplete } : {}),
+    ...(warning ? { warning } : {}),
+    ...(cancellationCheckFailed ? { cancellationCheckFailed: true } : {}),
+  };
 }
 
 // ---------- AMAZON SP-API ADAPTER ----------
@@ -1761,7 +2352,7 @@ async function fetchAmazonOrders(
   const createdAfter = new Date(Date.now() - daysBack * 24 * 3600 * 1000).toISOString();
   const statuses = opts?.includeAllStatuses
     ? "Pending,Unshipped,PartiallyShipped,Shipped,Canceled"
-    : "Unshipped,PartiallyShipped";
+    : "Unshipped,PartiallyShipped,Canceled";
   const url = `${endpoint}/orders/v0/orders?MarketplaceIds=${encodeURIComponent(marketplaceId)}&OrderStatuses=${statuses}&FulfillmentChannels=MFN&CreatedAfter=${encodeURIComponent(createdAfter)}`;
   const ordRes = await fetch(url, {
     headers: { "x-amz-access-token": accessToken, Accept: "application/json" },
@@ -1776,11 +2367,61 @@ async function fetchAmazonOrders(
   }
 
   const ordJson = asRecord(await ordRes.json().catch(() => ({})));
-  const payload = asRecord(ordJson.payload);
+  const firstPayload = asRecord(ordJson.payload);
   const prefix = channel.codePrefix || "AMZ-";
+  const AMAZON_MAX_PAGES = 3;
+  const seenAmz = new Set<string>();
+  const rawOrders: Record<string, unknown>[] = [];
+  const ingestAmzOrders = (items: unknown[]) => {
+    for (const item of items) {
+      const o = asRecord(item);
+      const id = str(o.AmazonOrderId);
+      if (id) {
+        if (seenAmz.has(id)) continue;
+        seenAmz.add(id);
+      }
+      rawOrders.push(o);
+    }
+  };
+  ingestAmzOrders(asArray(firstPayload.Orders));
 
-  const orders = asArray(payload.Orders).map((item): AdapterOrderRecord => {
-    const o = asRecord(item);
+  let nextToken = str(firstPayload.NextToken);
+  let incomplete: "limit" | "error" | undefined;
+  for (let page = 2; page <= AMAZON_MAX_PAGES && nextToken; page += 1) {
+    const nextUrl = `${endpoint}/orders/v0/orders?MarketplaceIds=${encodeURIComponent(marketplaceId)}&NextToken=${encodeURIComponent(nextToken)}`;
+    let pageRes: Response;
+    try {
+      pageRes = await fetch(nextUrl, {
+        headers: { "x-amz-access-token": accessToken, Accept: "application/json" },
+        signal: AbortSignal.timeout(12000),
+      });
+    } catch {
+      incomplete = "error";
+      nextToken = "";
+      break;
+    }
+    if (!pageRes.ok) {
+      incomplete = "error";
+      nextToken = "";
+      break;
+    }
+    let pageJson: Record<string, unknown>;
+    try {
+      pageJson = asRecord(await pageRes.json());
+    } catch {
+      incomplete = "error";
+      nextToken = "";
+      break;
+    }
+    const pagePayload = asRecord(pageJson.payload);
+    ingestAmzOrders(asArray(pagePayload.Orders));
+    nextToken = str(pagePayload.NextToken);
+  }
+  if (!incomplete && nextToken) {
+    incomplete = "limit";
+  }
+
+  const mappedOrders = rawOrders.map((o): AdapterOrderRecord => {
     const id = str(o.AmazonOrderId);
     const ship = asRecord(o.ShippingAddress);
     const dateMs = parseFlexibleDateMs(o.PurchaseDate);
@@ -1823,7 +2464,23 @@ async function fetchAmazonOrders(
     };
   });
 
-  return { orders, cancelled: [] };
+  const warning = incomplete ? formatIncompleteWarning(channel.label, incomplete) : undefined;
+  if (opts?.includeAllStatuses) {
+    return {
+      orders: mappedOrders,
+      cancelled: [],
+      ...(incomplete ? { incomplete } : {}),
+      ...(warning ? { warning } : {}),
+    };
+  }
+  const orders = mappedOrders.filter((r) => !r.isCancelled);
+  const cancelled = mappedOrders.filter((r) => r.isCancelled);
+  return {
+    orders,
+    cancelled,
+    ...(incomplete ? { incomplete } : {}),
+    ...(warning ? { warning } : {}),
+  };
 }
 
 // ---------- DISPATCHER ----------
@@ -1861,9 +2518,13 @@ export async function fetchOrdersForChannel(
   try {
     let result: FetchChannelOrdersResult;
     switch (channel.provider) {
-      case "tsoft_rest":
-        result = await fetchTsoftOrders(channel, opts);
+      case "tsoft_rest": {
+        if (!opts?.tokenCtx) {
+          throw new Error("T-Soft REST v1 tokenCtx zorunludur.");
+        }
+        result = await fetchTsoftOrders(channel, opts.tokenCtx, opts);
         break;
+      }
       case "trendyol":
         result = await fetchTrendyolOrders(channel, opts);
         break;
@@ -1880,7 +2541,12 @@ export async function fetchOrdersForChannel(
       case "hepsijet":
         return { orders: [], cancelled: [] };
     }
-    if (!result.warning) {
+    const isOnlyLimitWarning =
+      !result.failed &&
+      !result.cancellationCheckFailed &&
+      result.incomplete === "limit" &&
+      result.warning === formatIncompleteWarning(channel.label, "limit");
+    if (!result.warning || isOnlyLimitWarning) {
       const entry = { result, expiresAt: Date.now() + CHANNEL_ORDERS_TTL_MS };
       CHANNEL_ORDERS_CACHE.set(cacheKey, entry);
       if (channel.provider === "n11") {
@@ -1894,17 +2560,18 @@ export async function fetchOrdersForChannel(
     return result;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return { orders: [], cancelled: [], warning: `${channel.label}: ${msg}` };
+    return { orders: [], cancelled: [], failed: true, warning: `${channel.label}: ${msg}` };
   }
 }
 
 export async function testOrderChannelConnection(
   channel: ResolvedChannelConfig,
+  tokenCtx: TsoftRestTokenContext,
 ): Promise<{ ok: boolean; message: string }> {
   try {
     switch (channel.provider) {
       case "tsoft_rest": {
-        const res = await fetchTsoftOrders(channel);
+        const res = await fetchTsoftOrders(channel, tokenCtx);
         if (res.warning) return { ok: false, message: res.warning };
         return { ok: true, message: `T-Soft REST v1 doğrulandı (${res.orders.length} bekleyen sipariş).` };
       }

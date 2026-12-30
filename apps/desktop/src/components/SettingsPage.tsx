@@ -21,11 +21,14 @@ import {
   type ZplRenderScale,
 } from "../utils/printerPrefs";
 import { clearZplRenderCache } from "../utils/zplRenderer";
+import type { WarehouseTsoftStoreSetting } from "@omni-commerce/shared-contracts";
 import {
   apiConnectGetMarketplaceToggleSetting,
   apiConnectSetMarketplaceToggleSetting,
   apiOrdersGetN11AutoApprove,
+  apiOrdersGetWarehouseTsoftStatus,
   apiOrdersSetN11AutoApprove,
+  apiOrdersSetWarehouseTsoftStatus,
   type N11AutoApproveSetting,
 } from "../utils/api";
 
@@ -83,22 +86,33 @@ export function SettingsPage({
   const [mpToggleMsg, setMpToggleMsg] = useState<string | null>(null);
   const [mpToggleErr, setMpToggleErr] = useState<string | null>(null);
 
+  const [tsoftStores, setTsoftStores] = useState<readonly WarehouseTsoftStoreSetting[]>([]);
+  const [tsoftLoading, setTsoftLoading] = useState<boolean>(false);
+  const [tsoftSavingChannel, setTsoftSavingChannel] = useState<string | null>(null);
+  const [tsoftMsg, setTsoftMsg] = useState<string | null>(null);
+  const [tsoftErr, setTsoftErr] = useState<string | null>(null);
+
+  const loadWarehouseTsoftSettings = useCallback(async (): Promise<void> => {
+    if (!isSuperAdmin || !isLiveMode || !sessionToken) return;
+    setTsoftLoading(true);
+    setTsoftErr(null);
+    try {
+      const res = await apiOrdersGetWarehouseTsoftStatus(gatewayUrl, sessionToken);
+      if (res.ok && res.data) {
+        setTsoftStores(res.data.stores);
+      } else {
+        setTsoftErr(res.errorMessage ?? "T-Soft paketlendi durum ayarları okunamadı.");
+      }
+    } finally {
+      setTsoftLoading(false);
+    }
+  }, [gatewayUrl, isLiveMode, isSuperAdmin, sessionToken]);
+
   useEffect(() => {
     if (!isLiveMode || !sessionToken) return;
     let cancelled = false;
-    setN11AutoLoading(true);
-    setN11AutoErr(null);
     setMpToggleLoading(true);
     setMpToggleErr(null);
-    void apiOrdersGetN11AutoApprove(gatewayUrl, sessionToken).then((res) => {
-      if (cancelled) return;
-      setN11AutoLoading(false);
-      if (res.ok && res.data) {
-        setN11AutoApprove(res.data);
-      } else {
-        setN11AutoErr(res.errorMessage ?? "N11 otomasyon ayarı okunamadı.");
-      }
-    });
     void apiConnectGetMarketplaceToggleSetting(gatewayUrl, sessionToken).then((res) => {
       if (cancelled) return;
       setMpToggleLoading(false);
@@ -108,10 +122,24 @@ export function SettingsPage({
         setMpToggleErr(res.errorMessage ?? "Pazaryeri aktif/pasif ayarı okunamadı.");
       }
     });
+    if (isSuperAdmin) {
+      setN11AutoLoading(true);
+      setN11AutoErr(null);
+      void apiOrdersGetN11AutoApprove(gatewayUrl, sessionToken).then((res) => {
+        if (cancelled) return;
+        setN11AutoLoading(false);
+        if (res.ok && res.data) {
+          setN11AutoApprove(res.data);
+        } else {
+          setN11AutoErr(res.errorMessage ?? "N11 otomasyon ayarı okunamadı.");
+        }
+      });
+      void loadWarehouseTsoftSettings();
+    }
     return () => {
       cancelled = true;
     };
-  }, [gatewayUrl, isLiveMode, sessionToken]);
+  }, [gatewayUrl, isLiveMode, isSuperAdmin, loadWarehouseTsoftSettings, sessionToken]);
 
   async function handleToggleN11AutoApprove(nextEnabled: boolean): Promise<void> {
     if (!isLiveMode || !sessionToken || n11AutoSaving) return;
@@ -154,6 +182,36 @@ export function SettingsPage({
       }
     } finally {
       setMpToggleSaving(false);
+    }
+  }
+
+  async function handleChangeTsoftPackedStatus(channelId: string, nextValue: string): Promise<void> {
+    if (!isSuperAdmin || !isLiveMode || !sessionToken || tsoftSavingChannel) return;
+    setTsoftSavingChannel(channelId);
+    setTsoftErr(null);
+    setTsoftMsg(null);
+    try {
+      const targetStatusId = nextValue.trim() ? nextValue.trim() : null;
+      const res = await apiOrdersSetWarehouseTsoftStatus(gatewayUrl, sessionToken, channelId, targetStatusId);
+      if (res.ok && res.data) {
+        const updated = res.data;
+        setTsoftStores((prev) =>
+          prev.map((store) =>
+            store.channelId === updated.channelId
+              ? { ...store, selectedStatusId: updated.selectedStatusId }
+              : store,
+          ),
+        );
+        setTsoftMsg(
+          targetStatusId
+            ? "Depo T-Soft 'Paketlendi' hedef durumu kaydedildi."
+            : "T-Soft otomatik durum güncellemesi bu mağaza için kapatıldı.",
+        );
+      } else {
+        setTsoftErr(res.errorMessage ?? "T-Soft durum ayarı kaydedilemedi.");
+      }
+    } finally {
+      setTsoftSavingChannel(null);
     }
   }
 
@@ -412,59 +470,61 @@ export function SettingsPage({
         )}
       </section>
 
-      <section className="card">
-        <div className="section-header">
-          <h2 className="section-title">Pazaryeri Sipariş Otomasyonu (N11)</h2>
-          <span className="badge">
-            {n11AutoApprove
-              ? n11AutoApprove.isWeekdayNow
-                ? "Hafta İçi (Aktif Gün)"
-                : "Hafta Sonu (Duraklatıldı)"
-              : "Cumartesi & Pazar Hariç"}
-          </span>
-        </div>
-        <p style={{ margin: "0 0 12px", fontSize: "13px", color: "var(--text-secondary)" }}>
-          N11&apos;den yeni düşen (<code>Created</code>) siparişleri hafta içi (Pazartesi–Cuma, İstanbul saati)
-          otomatik olarak <code>Picking</code> (Onaylandı) durumuna geçirir. Böylece N11 DHL barkodlarında
-          <code> 20107 </code> doğrulama hatası alınmaz. Cumartesi ve Pazar günleri siparişlere dokunulmaz.
-        </p>
-        {!isLiveMode || !sessionToken ? (
-          <p style={{ margin: 0, fontSize: "12.5px", color: "var(--text-secondary)" }}>
-            Bu ayar canlı Cloudflare Gateway oturumu açıkken yönetilir.
-          </p>
-        ) : (
-          <label
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "10px",
-              cursor: n11AutoLoading || n11AutoSaving ? "wait" : "pointer",
-              fontSize: "13.5px",
-              fontWeight: 600,
-            }}
-          >
-            <input
-              type="checkbox"
-              disabled={n11AutoLoading || n11AutoSaving}
-              checked={n11AutoApprove?.enabled ?? true}
-              onChange={(e) => void handleToggleN11AutoApprove(e.target.checked)}
-            />
-            <span>
-              N11 yeni siparişlerini hafta içi otomatik onayla (Cumartesi &amp; Pazar hariç)
+      {isSuperAdmin && (
+        <section className="card">
+          <div className="section-header">
+            <h2 className="section-title">Pazaryeri Sipariş Otomasyonu (N11)</h2>
+            <span className="badge">
+              {n11AutoApprove
+                ? n11AutoApprove.isWeekdayNow
+                  ? "Hafta İçi (Aktif Gün)"
+                  : "Hafta Sonu (Duraklatıldı)"
+                : "Cumartesi & Pazar Hariç"}
             </span>
-          </label>
-        )}
-        {n11AutoMsg && (
-          <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#4ade80" }}>
-            ✓ {n11AutoMsg}
+          </div>
+          <p style={{ margin: "0 0 12px", fontSize: "13px", color: "var(--text-secondary)" }}>
+            N11&apos;den yeni düşen (<code>Created</code>) siparişleri hafta içi (Pazartesi–Cuma, İstanbul saati)
+            otomatik olarak <code>Picking</code> (Onaylandı) durumuna geçirir. Böylece N11 DHL barkodlarında
+            <code> 20107 </code> doğrulama hatası alınmaz. Cumartesi ve Pazar günleri siparişlere dokunulmaz.
           </p>
-        )}
-        {n11AutoErr && (
-          <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#f87171" }}>
-            {n11AutoErr}
-          </p>
-        )}
-      </section>
+          {!isLiveMode || !sessionToken ? (
+            <p style={{ margin: 0, fontSize: "12.5px", color: "var(--text-secondary)" }}>
+              Bu ayar canlı Cloudflare Gateway oturumu açıkken yönetilir.
+            </p>
+          ) : (
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "10px",
+                cursor: n11AutoLoading || n11AutoSaving ? "wait" : "pointer",
+                fontSize: "13.5px",
+                fontWeight: 600,
+              }}
+            >
+              <input
+                type="checkbox"
+                disabled={n11AutoLoading || n11AutoSaving}
+                checked={n11AutoApprove?.enabled ?? false}
+                onChange={(e) => void handleToggleN11AutoApprove(e.target.checked)}
+              />
+              <span>
+                N11 yeni siparişlerini hafta içi otomatik onayla (Cumartesi &amp; Pazar hariç)
+              </span>
+            </label>
+          )}
+          {n11AutoMsg && (
+            <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#4ade80" }}>
+              ✓ {n11AutoMsg}
+            </p>
+          )}
+          {n11AutoErr && (
+            <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#f87171" }}>
+              {n11AutoErr}
+            </p>
+          )}
+        </section>
+      )}
 
       <section className="card">
         <div className="section-header">
@@ -515,6 +575,103 @@ export function SettingsPage({
           </p>
         )}
       </section>
+
+      {isSuperAdmin && (
+        <section className="card">
+          <div className="section-header">
+            <h2 className="section-title">Depo T-Soft &ldquo;Paketlendi&rdquo; Durum Ayarı</h2>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={tsoftLoading || !isLiveMode || !sessionToken}
+              onClick={() => void loadWarehouseTsoftSettings()}
+            >
+              {tsoftLoading ? "Yükleniyor..." : "Durumları Yenile"}
+            </button>
+          </div>
+          <p style={{ margin: "0 0 12px", fontSize: "13px", color: "var(--text-secondary)" }}>
+            Depo ekranında bir T-Soft siparişi paketlendiğinde T-Soft Admin API v3 üzerinden gönderilecek hedef sipariş
+            durumunu mağaza bazında seçin. Boş bırakılırsa T-Soft&rsquo;a herhangi bir durum güncellemesi gönderilmez.
+          </p>
+          {!isLiveMode || !sessionToken ? (
+            <p style={{ margin: 0, fontSize: "12.5px", color: "var(--text-secondary)" }}>
+              Bu ayar canlı Cloudflare Gateway oturumu açıkken yönetilir.
+            </p>
+          ) : tsoftLoading && tsoftStores.length === 0 ? (
+            <p style={{ margin: 0, fontSize: "12.5px", color: "var(--text-secondary)" }}>
+              T-Soft mağazaları ve sipariş durumları yükleniyor...
+            </p>
+          ) : tsoftStores.length === 0 ? (
+            <p style={{ margin: 0, fontSize: "12.5px", color: "var(--text-secondary)" }}>
+              Bu firma için aktif T-Soft mağaza bağlantısı bulunamadı.
+            </p>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+              {tsoftStores.map((store) => {
+                const activeStatuses = store.statuses.filter((s) => s.isActive);
+                const isSavingThis = tsoftSavingChannel === store.channelId;
+                const savedMissingFromList =
+                  Boolean(store.selectedStatusId) &&
+                  !activeStatuses.some((st) => st.id === store.selectedStatusId);
+                return (
+                  <div
+                    key={store.channelId}
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: "8px",
+                      border: "1px solid var(--border, #e2e8f0)",
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "10px",
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: "13.5px" }}>{store.label}</div>
+                      <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                        <code>{store.storeDomain}</code> · <code>{store.channelId}</code>
+                      </div>
+                      {store.error && (
+                        <div style={{ marginTop: "4px", fontSize: "12px", color: "#f87171" }}>{store.error}</div>
+                      )}
+                    </div>
+                    <select
+                      className="input"
+                      style={{ minWidth: "240px" }}
+                      disabled={isSavingThis || tsoftLoading || (activeStatuses.length === 0 && !store.selectedStatusId)}
+                      value={store.selectedStatusId ?? ""}
+                      onChange={(e) => void handleChangeTsoftPackedStatus(store.channelId, e.target.value)}
+                    >
+                      {savedMissingFromList && store.selectedStatusId && (
+                        <option value={store.selectedStatusId}>
+                          Kayıtlı durum (ID: {store.selectedStatusId})
+                        </option>
+                      )}
+                      <option value="">Gönderme (Devre Dışı)</option>
+                      {activeStatuses.map((st) => (
+                        <option key={st.id} value={st.id}>
+                          {st.name} (ID: {st.id})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {tsoftMsg && (
+            <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#4ade80" }}>
+              ✓ {tsoftMsg}
+            </p>
+          )}
+          {tsoftErr && (
+            <p style={{ margin: "10px 0 0", fontSize: "12.5px", fontWeight: 600, color: "#f87171" }}>
+              {tsoftErr}
+            </p>
+          )}
+        </section>
+      )}
 
       <section className="card">
         <div className="section-header">

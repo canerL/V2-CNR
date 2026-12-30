@@ -1,6 +1,8 @@
 name = "omni-commerce-orders-hub"
 main = "src/index.ts"
 compatibility_date = "2025-03-01"
+workers_dev = false
+preview_urls = false
 
 [vars]
 ENVIRONMENT = "production"
@@ -12,3 +14,6 @@ ENVIRONMENT = "production"
 binding = "DB"
 database_name = "omni-commerce-core"
 database_id = "f7b05a77-ece8-4b78-ab81-47aed74ef573"
+
+[triggers]
+crons = ["17 * * * *"]
